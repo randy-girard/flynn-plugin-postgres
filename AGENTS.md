@@ -11,6 +11,15 @@ The store is per API process (web scales to 2), so its database list can be
 stale: SQL against an instance uses the instance's own listing, not the store.
 Tenant resource env never carries `FLYNN_POSTGRES_PRIMARY_URL`.
 No in-place resize: pg:upgrade follows, waits, then promotes.
+`cli.job_token` is true (NEW-88): `flynn pg:<task>` runs
+`/bin/flynn-postgres-api task ...` as a plugin CLI job with
+`FLYNN_PLUGIN_TOKEN`/`FLYNN_PLUGIN_URL`, and the API accepts the
+controller-proxied job caller in `cmd/flynn-postgres-api/plugin_auth.go`
+(`pluginJobAllowed`) only for the task routes on resources attached to the
+job's app. A new task route needs a case there and in
+`plugin_job_auth_test.go`; tasks call the API with `pluginAPIRequest`
+(`pkg/pluginjob.SetAuth`). The check peeks only the small follow and
+maintenance JSON bodies; it must not read any other body.
 
 Unit tests are an in-memory state machine. Do not require a running Postgres.
 

@@ -323,15 +323,32 @@ the login may not create fails the restore only if a restored object needs it.
 The restore spools the dump to a temporary file, because it reads the table of
 contents before the data.
 
+### Plugin CLI jobs and tenants
+
+`flynn-plugin.json` sets `cli.job_token`. `flynn pg:info`, `pg:create`,
+`pg:follow`, `pg:wait`, `pg:promote`, `pg:unfollow`, `pg:upgrade`,
+`pg:maintenance`, `pg:dump`, `pg:backups` and `pg:restore` run
+`/bin/flynn-postgres-api task ...` on your app in the plugin's current image
+with a token the controller mints for that one job (`FLYNN_PLUGIN_TOKEN`); the
+task calls the API through the controller (`FLYNN_PLUGIN_URL`) and never holds
+the plugin's key. The API accepts that caller (`pkg/pluginjob`) only for the
+task routes and only on the postgres resources attached to the job's app: a
+follower only for that app, and maintenance only for a list of those
+resources, not `--all`. `pg:psql` runs in the resource's image, which the
+controller picks. So an app owner who is not a cluster admin can run all of
+these; no pg action reads `${resource.X}`, so none needs the instance's own
+release. `flynn-host pg:maintenance` and the provider, attach, env and admin
+routes still need the plugin key. See Flynn's [plugin docs](https://github.com/randy-girard/flynn/blob/main/docs/content/plugins.md#plugin-cli-jobs).
+
 ### Running maintenance
 
 `flynn pg:maintenance [--all] [<instances>]` upgrades the resources attached
 to the current app (with one, the name is optional) and `flynn-host
 pg:maintenance <name>|<list>|--all` any resource on the cluster. Both run
-`/bin/flynn-postgres-api task maintenance` in the plugin's current image with only the plugin API key:
-the `flynn` form on your app (it reads the key from the `postgres-plugin` release, so it
-needs a cluster admin login; the plugin app itself is a datastore app, where
-one-off jobs are refused), the `flynn-host` form on `postgres-plugin`. A resource that is already current is reported and left
+`/bin/flynn-postgres-api task maintenance` in the plugin's current image: the
+`flynn` form on your app (the plugin app itself is a datastore app, where
+one-off jobs are refused) as a plugin CLI job, the `flynn-host` form on
+`postgres-plugin` with the plugin API key. A resource that is already current is reported and left
 running. `flynn-*-api` refuses any subcommand it does not know (exit 2) instead
 of starting the API server.
 

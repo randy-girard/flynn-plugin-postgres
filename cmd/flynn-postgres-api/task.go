@@ -11,13 +11,17 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	"github.com/randy-girard/flynn/pkg/pluginjob"
 )
 
+// pluginAPIBase is the API a task calls: the controller's proxy in a plugin
+// CLI job (FLYNN_PLUGIN_URL, NEW-88), POSTGRES_PLUGIN_URL, or the plugin.
 func pluginAPIBase() string {
+	def := "http://postgres-plugin.discoverd"
 	if u := strings.TrimSpace(os.Getenv("POSTGRES_PLUGIN_URL")); u != "" {
-		return strings.TrimRight(u, "/")
+		def = u
 	}
-	return "http://postgres-plugin.discoverd"
+	return pluginjob.APIBase(def)
 }
 
 func runPluginTask(args []string) error {
