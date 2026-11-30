@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"io"
 	"net/url"
 	"os"
@@ -168,7 +169,7 @@ var runPG = func(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, s
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
 	if err := c.Run(); err != nil {
-		msg := postgres.RedactSecret(strings.TrimSpace(stderr.String()), cmd.Password)
+		msg := tenantbackup.RedactSecret(strings.TrimSpace(stderr.String()), cmd.Password)
 		return fmt.Errorf("%s: %s: %s", cmd.Args[0], err, msg)
 	}
 	return nil

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -362,11 +363,11 @@ type jobBackups struct {
 
 func (b *jobBackups) View(string) (backupView, error) { return backupView{}, nil }
 
-func (b *jobBackups) Create(ref string) (postgres.BackupResult, error) {
+func (b *jobBackups) Create(ref string) (tenantbackup.Result, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.created = append(b.created, ref)
-	return postgres.BackupResult{Timestamp: "20261111T120000Z"}, nil
+	return tenantbackup.Result{Timestamp: "20261111T120000Z"}, nil
 }
 
 func (b *jobBackups) Restore(ref, timestamp string) error {

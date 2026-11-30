@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"io"
 	"net"
 	"net/http"
@@ -93,7 +94,9 @@ func main() {
 	h.autoStartClusterUpgrades()
 	go h.metricsLoop()
 	h.startFailoverWatch()
-	h.startBackupSchedule()
+	if h.client != nil {
+		h.backupScheduler().Start()
+	}
 	if err := http.Serve(ln, h); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		shutdown.Fatal(err)
 	}
@@ -113,11 +116,11 @@ type handler struct {
 	appReleaseEnv    func(string) map[string]string
 	liveApps         followerAppLister
 	backupAPI        backupAPI
-	backupLeader     func() bool
 	backupResources  func() ([]*ct.Resource, error)
-	backupStatuses   func() (map[string]postgres.BackupStatus, error)
+	backupStatuses   func() (map[string]tenantbackup.Status, error)
 	backupHost       func(*ct.Resource) string
-	backupInflight   sync.Map
+	backupSched      *tenantbackup.Scheduler
+	backupSchedOnce  sync.Once
 	// switching holds instance IDs with a promote or unfollow running.
 	switching      sync.Map
 	availability   func() (string, error)

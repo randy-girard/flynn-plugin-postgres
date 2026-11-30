@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -109,13 +110,13 @@ type jsonBackups struct{}
 
 func (jsonBackups) View(string) (backupView, error) {
 	return backupView{
-		Destination: postgres.BackupDestination{Backend: "s3", Bucket: "flynn-backups", Allowed: true},
+		Destination: tenantbackup.Destination{Backend: "s3", Bucket: "flynn-backups", Allowed: true},
 		Miss:        true,
-		Backups:     []postgres.BackupDump{{Timestamp: "20261111T160405Z", Databases: []string{"appdb"}}},
+		Backups:     []tenantbackup.Dump{{Timestamp: "20261111T160405Z", Databases: []string{"appdb"}}},
 	}, nil
 }
-func (jsonBackups) Create(string) (postgres.BackupResult, error) {
-	return postgres.BackupResult{}, nil
+func (jsonBackups) Create(string) (tenantbackup.Result, error) {
+	return tenantbackup.Result{}, nil
 }
 func (jsonBackups) Restore(string, string) error { return nil }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,15 +18,15 @@ import (
 )
 
 type backupView struct {
-	Destination postgres.BackupDestination `json:"destination"`
-	Miss        bool                       `json:"miss"`
-	Status      postgres.BackupStatus      `json:"status"`
-	Backups     []postgres.BackupDump      `json:"backups"`
+	Destination tenantbackup.Destination `json:"destination"`
+	Miss        bool                     `json:"miss"`
+	Status      tenantbackup.Status      `json:"status"`
+	Backups     []tenantbackup.Dump      `json:"backups"`
 }
 
 type backupAPI interface {
 	View(ref string) (backupView, error)
-	Create(ref string) (postgres.BackupResult, error)
+	Create(ref string) (tenantbackup.Result, error)
 	Restore(ref, timestamp string) error
 }
 
@@ -104,7 +105,7 @@ func (h *handler) writeBackupView(w http.ResponseWriter, ref string) {
 	api := h.currentBackups()
 	if api == nil {
 		dashui.WriteJSON(w, 200, backupView{
-			Destination: postgres.BackupDestination{Backend: "postgres", Allowed: false},
+			Destination: tenantbackup.Destination{Backend: "postgres", Allowed: false},
 			Miss:        true,
 		})
 		return
@@ -115,7 +116,7 @@ func (h *handler) writeBackupView(w http.ResponseWriter, ref string) {
 		return
 	}
 	if view.Backups == nil {
-		view.Backups = []postgres.BackupDump{}
+		view.Backups = []tenantbackup.Dump{}
 	}
 	dashui.WriteJSON(w, 200, view)
 }
@@ -154,9 +155,9 @@ func (h *handler) writeBackupRestore(w http.ResponseWriter, ref, timestamp strin
 func writeBackupError(w http.ResponseWriter, err error) {
 	code := http.StatusBadRequest
 	switch {
-	case errors.Is(err, postgres.ErrBackupBusy):
+	case errors.Is(err, tenantbackup.ErrBusy):
 		code = http.StatusConflict
-	case errors.Is(err, postgres.ErrNotFound), errors.Is(err, postgres.ErrBackupNotListed):
+	case errors.Is(err, postgres.ErrNotFound), errors.Is(err, tenantbackup.ErrNotListed):
 		code = http.StatusNotFound
 	}
 	dashui.WriteJSON(w, code, map[string]string{"error": err.Error()})
@@ -179,10 +180,10 @@ func (l liveBackups) View(ref string) (backupView, error) {
 	if err != nil {
 		return backupView{}, err
 	}
-	status := newHTTPStatus()
+	status := tenantbackup.NewHTTPStatus()
 	st, err := status.Get(target.ResourceID)
-	if errors.Is(err, errBackupStatusMissing) {
-		st = postgres.BackupStatus{ResourceID: target.ResourceID}
+	if errors.Is(err, tenantbackup.ErrStatusMissing) {
+		st = tenantbackup.Status{ResourceID: target.ResourceID}
 		err = nil
 	}
 	if err != nil {
@@ -194,27 +195,28 @@ func (l liveBackups) View(ref string) (backupView, error) {
 	}
 	return backupView{
 		Destination: dest,
-		Miss:        postgres.BackupMiss(st.LastSuccessAt, time.Now().UTC()),
+		Miss:        tenantbackup.Miss(st.LastSuccessAt, time.Now().UTC()),
 		Status:      st,
 		Backups:     dumps,
 	}, nil
 }
 
-func (l liveBackups) Create(ref string) (postgres.BackupResult, error) {
+func (l liveBackups) Create(ref string) (tenantbackup.Result, error) {
 	target, err := l.h.resolveBackupTarget(ref)
 	if err != nil {
-		return postgres.BackupResult{}, err
+		return tenantbackup.Result{}, err
 	}
 	dest, err := l.h.backupDestination()
 	if err != nil {
-		return postgres.BackupResult{}, err
+		return tenantbackup.Result{}, err
 	}
-	return postgres.RunBackup(context.Background(), postgres.BackupInput{
+	return tenantbackup.RunBackup(context.Background(), tenantbackup.Input{
+		Policy:      postgres.BackupPolicy,
 		Target:      target,
 		Now:         time.Now().UTC(),
 		Destination: dest,
-		Blobs:       newHTTPBlobs(),
-		Status:      newHTTPStatus(),
+		Blobs:       tenantbackup.NewHTTPBlobs(),
+		Status:      tenantbackup.NewHTTPStatus(),
 		Dump:        execDump{},
 	})
 }
@@ -224,56 +226,57 @@ func (l liveBackups) Restore(ref, timestamp string) error {
 	if err != nil {
 		return err
 	}
-	status := newHTTPStatus()
+	status := tenantbackup.NewHTTPStatus()
 	if strings.TrimSpace(timestamp) == "" {
 		dumps, err := status.ListDumps(target.ResourceID)
 		if err != nil {
 			return err
 		}
 		if len(dumps) == 0 {
-			return postgres.ErrBackupNotListed
+			return tenantbackup.ErrNotListed
 		}
 		timestamp = dumps[0].Timestamp
 	}
-	return postgres.RunRestore(context.Background(), postgres.BackupInput{
+	return tenantbackup.RunRestore(context.Background(), tenantbackup.Input{
+		Policy: postgres.BackupPolicy,
 		Target: target,
-		Blobs:  newHTTPBlobs(),
+		Blobs:  tenantbackup.NewHTTPBlobs(),
 		Status: status,
 		Dump:   execDump{},
 	}, timestamp)
 }
 
-func (h *handler) backupDestination() (postgres.BackupDestination, error) {
+func (h *handler) backupDestination() (tenantbackup.Destination, error) {
 	if h.appReleaseEnv != nil {
 		if env := h.appReleaseEnv("blobstore"); env != nil {
-			return postgres.BackupDestinationFromEnv(env), nil
+			return tenantbackup.DestinationFromEnv(env), nil
 		}
 	}
 	if h.client == nil {
-		return postgres.BackupDestination{}, fmt.Errorf("backup is not configured")
+		return tenantbackup.Destination{}, fmt.Errorf("backup is not configured")
 	}
 	rel, err := h.client.GetAppRelease("blobstore")
 	if err != nil || rel == nil {
 		if err == nil {
 			err = fmt.Errorf("blobstore release is empty")
 		}
-		return postgres.BackupDestination{Backend: "postgres", Allowed: false}, err
+		return tenantbackup.Destination{Backend: "postgres", Allowed: false}, err
 	}
-	return postgres.BackupDestinationFromEnv(rel.Env), nil
+	return tenantbackup.DestinationFromEnv(rel.Env), nil
 }
 
-func (h *handler) resolveBackupTarget(ref string) (postgres.BackupTarget, error) {
+func (h *handler) resolveBackupTarget(ref string) (tenantbackup.Target, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return postgres.BackupTarget{}, postgres.ErrNotFound
+		return tenantbackup.Target{}, postgres.ErrNotFound
 	}
 	list, err := h.postgresResources()
 	if err != nil {
-		return postgres.BackupTarget{}, err
+		return tenantbackup.Target{}, err
 	}
 	res := matchPostgresResource(list, ref)
 	if res == nil {
-		return postgres.BackupTarget{}, postgres.ErrNotFound
+		return tenantbackup.Target{}, postgres.ErrNotFound
 	}
 	app := ""
 	role := ""
@@ -293,7 +296,7 @@ func (h *handler) resolveBackupTarget(ref string) (postgres.BackupTarget, error)
 			role = relRole
 		}
 	}
-	return postgres.BackupTarget{
+	return tenantbackup.Target{
 		ResourceID:   res.ID,
 		OwnerAccount: res.OwnerAccount,
 		App:          app,
@@ -398,6 +401,10 @@ func backupHostID(jobs []*ct.Job) string {
 	return ""
 }
 
+// purgeTenantBackups deletes every catalogued object and catalog row of
+// the resource being deprovisioned, before the controller drops it. A
+// timestamp whose object delete fails keeps its row (DATA-30); the error is
+// logged and does not block the delete.
 func (h *handler) purgeTenantBackups(inst *postgres.Instance) {
 	if h == nil || inst == nil {
 		return
@@ -405,16 +412,8 @@ func (h *handler) purgeTenantBackups(inst *postgres.Instance) {
 	if h.log == nil {
 		h.log = log15.New()
 	}
-	ref := ""
-	if inst != nil {
-		ref = firstNonEmpty(inst.App, inst.ID)
-	}
+	ref := firstNonEmpty(inst.App, inst.ID)
 	if ref == "" || h.client == nil {
-		return
-	}
-	view, err := liveBackups{h}.View(ref)
-	if err != nil {
-		h.log.Error("list tenant backups before delete", "err", err, "ref", ref)
 		return
 	}
 	target, err := h.resolveBackupTarget(ref)
@@ -422,21 +421,58 @@ func (h *handler) purgeTenantBackups(inst *postgres.Instance) {
 		h.log.Error("resolve tenant backup before delete", "err", err, "ref", ref)
 		return
 	}
-	blobs := newHTTPBlobs()
-	status := newHTTPStatus()
-	ctx := context.Background()
-	for _, dump := range view.Backups {
-		for _, db := range dump.Databases {
-			key, err := postgres.BackupObjectKey(target.OwnerAccount, target.ResourceID, dump.Timestamp, db)
-			if err != nil {
-				continue
-			}
-			if err := blobs.Delete(ctx, key); err != nil {
-				h.log.Error("delete tenant backup object", "err", err, "key", key)
-			}
-		}
-		if err := status.DeleteDump(target.ResourceID, dump.Timestamp); err != nil {
-			h.log.Error("delete tenant backup catalog", "err", err)
-		}
+	if err := tenantbackup.DeleteAll(context.Background(), tenantbackup.Input{
+		Policy: postgres.BackupPolicy,
+		Target: target,
+		Blobs:  tenantbackup.NewHTTPBlobs(),
+		Status: tenantbackup.NewHTTPStatus(),
+	}); err != nil {
+		h.log.Error("delete tenant backups before delete", "err", err, "ref", ref)
 	}
+}
+
+// backupScheduler is the shared daily schedule (flynn/pkg/tenantbackup).
+// Followers and deposed primaries are not backup sources.
+func (h *handler) backupScheduler() *tenantbackup.Scheduler {
+	h.backupSchedOnce.Do(func() {
+		h.backupSched = &tenantbackup.Scheduler{
+			Service:   "postgres-backup",
+			Resources: h.postgresResources,
+			Statuses: func() (map[string]tenantbackup.Status, error) {
+				if h.backupStatuses != nil {
+					return h.backupStatuses()
+				}
+				return tenantbackup.NewHTTPStatus().StatusMap()
+			},
+			Host: func(res *ct.Resource) (string, bool) {
+				if !resourceIsPrimary(res) {
+					return "", false
+				}
+				return h.hostFor(res, res.Env["FLYNN_POSTGRES"]), true
+			},
+			Run: func(id string) (tenantbackup.Result, error) {
+				api := h.currentBackups()
+				if api == nil {
+					return tenantbackup.Result{}, fmt.Errorf("backup is not configured")
+				}
+				return api.Create(id)
+			},
+			Discoverd: postgres.NewDiscoverdClient,
+		}
+		if h.log != nil {
+			h.backupSched.Log = h.log
+		}
+	})
+	return h.backupSched
+}
+
+func resourceIsPrimary(res *ct.Resource) bool {
+	if res == nil {
+		return false
+	}
+	role := res.Env["FLYNN_POSTGRES_ROLE"]
+	if role == "" {
+		role = res.Env["POSTGRES_ROLE"]
+	}
+	return tenantbackup.PrimaryRole(role)
 }

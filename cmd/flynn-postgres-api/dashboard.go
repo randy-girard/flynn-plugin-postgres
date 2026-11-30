@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"html"
 	"io"
 	"net/http"
@@ -940,7 +941,7 @@ func (h *handler) dashBackup(w http.ResponseWriter, _ *http.Request, sess *dashu
 		writeDash(w, sess, "Backup", b.String())
 		return
 	}
-	unavailable, _ := json.Marshal(postgres.ErrBackupBackend.Error())
+	unavailable, _ := json.Marshal(tenantbackup.ErrBackend.Error())
 	appName := backupPageApp(sess)
 	var restoreBase string
 	named := 0
