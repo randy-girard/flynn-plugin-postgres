@@ -8,6 +8,7 @@ import (
 	"github.com/julienschmidt/httprouter"
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/datastoreguard"
 	"github.com/randy-girard/flynn/pkg/httphelper"
 )
 
@@ -37,7 +38,7 @@ func (h *handler) afterDrop() func(*postgres.Instance) error {
 		if h == nil || !h.live() || old == nil || strings.TrimSpace(old.App) == "" {
 			return nil
 		}
-		if err := RefuseIfReferenced(h.client, old.App); err != nil {
+		if err := datastoreguard.RefuseIfReferenced(datastoreguard.NewControllerSource(h.client), old.App); err != nil {
 			if h.log != nil {
 				h.log.Error("upgrade after-drop kept data", "app", old.App, "err", err)
 			}

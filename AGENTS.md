@@ -39,6 +39,10 @@ Cluster, test, and CI steps are the `flynn-environment` skill in the sibling Fly
 
 A behavior change or bug fix starts with a test that fails for the missing behavior. Run that test, then change the code until it and the rest of the unit tests pass.
 
+## Shared helpers
+
+The datastore delete guard (`pg:upgrade` after-drop and the orphan follower reap) is `flynn/pkg/datastoreguard` with `NewControllerSource` over the plugin's controller client, not a local `keepdata.go`. `shared_helpers_test.go` (`pkg/plugincheck.SharedHelperCopies`) fails if a copy of it or of the `flynn/pkg/appliancehttp` key helpers comes back. A fix to either belongs in Flynn, then bump the Flynn pin here. Postgres instances do not use `APPLIANCE_KEY` yet.
+
 ## Dashboard SSO
 
 SSO verification is `github.com/randy-girard/flynn/pkg/pluginui` called from `internal/dashui` (set `dashui.PluginName` to the manifest name; a test checks it). Tests that use `DASHBOARD_SSO_OPTIONAL=1` pass permissions in `X-Flynn-Dashboard-Permissions`; write checks refuse an empty set. Register state-changing routes with `wrapWrite` (a test enforces it).

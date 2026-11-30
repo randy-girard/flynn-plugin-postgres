@@ -9,6 +9,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/datastoreguard"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/httphelper"
 )
@@ -767,7 +768,7 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 		if !orphanFollowerRelease(rel) {
 			continue
 		}
-		if who, refErr := ReferencingApp(c, app.Name); refErr != nil {
+		if who, refErr := datastoreguard.ReferencingApp(datastoreguard.NewControllerSource(c), app.Name); refErr != nil {
 			return deleted, refErr
 		} else if who != "" {
 			continue

@@ -197,6 +197,11 @@ each follower against that primary. The new follower takes over the old
 follower's name and is scaled back up to its original process count; if the
 switch fails, both apps are restored to their previous names and scale.
 Runtime sizing is a name string; an upgrade of a custom-sized instance keeps its CPU and memory (from the old release).
+The old primary is deleted only when no other app still points at it, checked
+by the shared `flynn/pkg/datastoreguard` (also used by the orphan follower
+cleanup): an app counts when it belongs to the instance's owner account or
+is attached to a resource that points at the instance. Another tenant's env
+that merely names the instance does not keep it.
 
 The colon form (`flynn pg:psql`) is canonical. The space form (`flynn pg psql`)
 is a fallback.
