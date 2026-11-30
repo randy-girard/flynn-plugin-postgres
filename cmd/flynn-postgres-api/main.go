@@ -20,6 +20,7 @@ import (
 	"github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/httphelper"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 	"github.com/randy-girard/flynn/pkg/shutdown"
 )
 
@@ -162,7 +163,9 @@ func newHandler(store *postgres.Store) *handler {
 	h.router.POST("/databases/:id/unfollow", h.unfollow)
 	h.router.POST("/databases/:id/attach", h.attach)
 	h.router.POST("/databases/:id/detach", h.detach)
-	h.router.POST("/databases/:id/env-set", h.envSet)
+	h.router.POST("/databases/:id/env-set", pluginkit.EnvSetHandler(func(id, app string, updates map[string]*string) error {
+		return h.store.CheckEnvSet(id, app, updates)
+	}, writeAPIError))
 	h.router.POST("/databases/:id/upgrade", h.upgrade)
 	h.router.GET("/databases/:id/backups", h.listBackups)
 	h.router.POST("/databases/:id/backups", h.createBackup)
@@ -653,27 +656,6 @@ func (h *handler) detach(w http.ResponseWriter, r *http.Request, p httprouter.Pa
 		return
 	}
 	if err := h.store.Detach(p.ByName("id"), body.App); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *handler) envSet(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
-	var body struct {
-		App  string            `json:"app"`
-		Vars map[string]string `json:"vars"`
-	}
-	if err := decode(r, &body); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	updates := make(map[string]*string, len(body.Vars))
-	for k, v := range body.Vars {
-		val := v
-		updates[k] = &val
-	}
-	if err := h.store.CheckEnvSet(p.ByName("id"), body.App, updates); err != nil {
 		writeAPIError(w, err)
 		return
 	}

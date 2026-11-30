@@ -12,6 +12,7 @@ import (
 	"github.com/randy-girard/flynn/pkg/datastoreguard"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/httphelper"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // instanceReadyTimeout is how long pg:wait will poll for the new postgres
@@ -886,7 +887,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 		if inst == nil || inst.Role == postgres.RoleFollower {
 			continue
 		}
-		if !maintenanceSelected(only, inst.App, inst.ID) {
+		if !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
 			continue
 		}
 		rel, err := h.client.GetAppRelease(inst.App)
@@ -935,7 +936,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 		if inst == nil || swapping[inst.ID] || swapping[inst.App] || swapping[inst.LeaderID] {
 			continue
 		}
-		if !maintenanceSelected(only, inst.App, inst.ID) {
+		if !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
 			continue
 		}
 		if inst.Role != postgres.RoleFollower {

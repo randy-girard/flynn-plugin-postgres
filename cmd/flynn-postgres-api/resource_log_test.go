@@ -8,23 +8,24 @@ import (
 	ct "github.com/randy-girard/flynn/controller/types"
 	logagg "github.com/randy-girard/flynn/logaggregator/types"
 	"github.com/randy-girard/flynn/logaggregator/utils"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 	"github.com/randy-girard/flynn/pkg/syslog/rfc5424"
 )
 
 func TestTopologyResourceAppsOnlyIsolated(t *testing.T) {
 	src := &postgres.Instance{App: "postgresql-concave-78237"}
-	got := topologyResourceApps(src, "app-one", "postgresql-orchid-06245")
+	got := pluginkit.TopologyApps(postgres.IsolatedInstanceApp, src.App, "app-one", "postgresql-orchid-06245")
 	if len(got) != 2 || got[0] != "postgresql-concave-78237" || got[1] != "postgresql-orchid-06245" {
 		t.Fatalf("%v", got)
 	}
-	if topologyResourceApps(nil, "postgres-plugin", "") != nil {
+	if pluginkit.TopologyApps(postgres.IsolatedInstanceApp, "postgres-plugin", "") != nil {
 		t.Fatal("plugin app is not an instance")
 	}
 }
 
 func TestBuildResourceSyslogIsFlynnSystemLine(t *testing.T) {
 	line := postgres.FormatTopologyLine("postgresql-concave-78237", "swap-start", "from=postgresql-concave-78237 reason=image-refresh action=create-replica")
-	msg := buildResourceSyslog(&resourceLogTarget{
+	msg := resourceLog.Message(&pluginkit.LogTarget{
 		AppID:       "app-uuid-1",
 		JobID:       "host-a-jobuuid",
 		JobName:     "postgres.2702",
@@ -33,7 +34,7 @@ func TestBuildResourceSyslogIsFlynnSystemLine(t *testing.T) {
 	if string(msg.AppName) != "app-uuid-1" {
 		t.Fatalf("app %q", msg.AppName)
 	}
-	if string(msg.Hostname) != resourceLogHostname {
+	if string(msg.Hostname) != "postgres-plugin" {
 		t.Fatalf("hostname %q must not steal flynn-host cursors", msg.Hostname)
 	}
 	if string(msg.ProcID) != "postgres.host-a-jobuuid" {
@@ -75,7 +76,7 @@ func TestRunningPostgresJobPrefersUp(t *testing.T) {
 			{Type: "postgres", State: ct.JobStateUp, ID: "host-a-uuid", UUID: "uuid", Name: "postgres.2702"},
 		},
 	}}
-	job := runningPostgresJob(c, "postgresql-concave-78237")
+	job := pluginkit.RunningJob(c, "postgresql-concave-78237", postgres.ProcessName)
 	if job == nil || job.Name != "postgres.2702" {
 		t.Fatalf("%+v", job)
 	}

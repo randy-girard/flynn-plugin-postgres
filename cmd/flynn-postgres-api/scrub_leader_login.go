@@ -10,6 +10,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // scrubFollowerAttachmentsFn is the maintenance step; tests replace it.
@@ -62,7 +63,7 @@ func (h *handler) scrubFollowerAttachments(only map[string]struct{}) []string {
 			continue
 		}
 		app := strings.TrimSpace(r.Env["FLYNN_POSTGRES"])
-		if !postgres.IsolatedInstanceApp(app) || !maintenanceSelected(only, app) {
+		if !postgres.IsolatedInstanceApp(app) || !pluginkit.MaintenanceSelected(only, app) {
 			continue
 		}
 		fol := h.knownInstance(app)

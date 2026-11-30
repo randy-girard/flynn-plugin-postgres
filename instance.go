@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // ResourceIDEnv is stamped on the isolated instance release so deprovision can
@@ -1127,13 +1129,14 @@ func (s *Store) Resize(string, string) error {
 	return ErrNoResize
 }
 
-// CheckEnvSet applies RejectAttachedURLSet for the app's current attachment.
+// CheckEnvSet applies pluginkit.RejectAttachedEnvChange for the app's
+// current attachment: its keys can be neither set nor unset until detach.
 func (s *Store) CheckEnvSet(id, app string, updates map[string]*string) error {
 	env, err := s.EnvForApp(id, app)
 	if err != nil {
 		return err
 	}
-	return RejectAttachedURLSet(env, updates)
+	return pluginkit.RejectAttachedEnvChange(env, updates)
 }
 
 func (s *Store) attachLocked(inst *Instance, app, as string, newProvision bool) map[string]string {

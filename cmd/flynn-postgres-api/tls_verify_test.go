@@ -113,7 +113,7 @@ func TestRewriteReleaseIdentityReissuesCertForAdoptedName(t *testing.T) {
 		postgres.EnvTLSServerCert: bundle.ServerCert,
 		postgres.EnvTLSServerKey:  bundle.ServerKey,
 	}}
-	next, err := rewriteReleaseIdentity(rel, "postgresql-temp-22222", "postgresql-orig-33333")
+	next, err := instanceAdoption().RewriteRelease(rel, "postgresql-temp-22222", "postgresql-orig-33333")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestRewriteReleaseIdentityReissuesCertForAdoptedName(t *testing.T) {
 	if !certNames(t, next.Env[postgres.EnvTLSServerCert], "leader.postgresql-orig-33333.discoverd") {
 		t.Fatal("reissued certificate does not name the adopted host")
 	}
-	plain, err := rewriteReleaseIdentity(&ct.Release{Env: map[string]string{"FLYNN_POSTGRES": "postgresql-temp-22222"}}, "postgresql-temp-22222", "postgresql-orig-33333")
+	plain, err := instanceAdoption().RewriteRelease(&ct.Release{Env: map[string]string{"FLYNN_POSTGRES": "postgresql-temp-22222"}}, "postgresql-temp-22222", "postgresql-orig-33333")
 	if err != nil {
 		t.Fatal(err)
 	}

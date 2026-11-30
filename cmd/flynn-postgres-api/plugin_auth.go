@@ -13,6 +13,7 @@ import (
 	"github.com/randy-girard/flynn/pkg/httphelper"
 	"github.com/randy-girard/flynn/pkg/plugincaller"
 	"github.com/randy-girard/flynn/pkg/pluginjob"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // allowUnauthenticatedAPI is nil in production, so the API fails closed.
@@ -117,7 +118,7 @@ func (h *handler) pluginJobAllowed(r *http.Request, job *plugincaller.PluginJob)
 		if !peekJSON(r, &body) {
 			return "invalid maintenance request"
 		}
-		only, everything, err := parseMaintenanceTargets(body.All, body.Instances)
+		only, everything, err := pluginkit.ParseMaintenanceTargets(body.All, body.Instances)
 		if err != nil || everything {
 			return "a plugin job may only maintain the resources attached to its app"
 		}

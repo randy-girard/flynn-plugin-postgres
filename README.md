@@ -44,7 +44,7 @@ attach sets `FLYNN_POSTGRESQL_<COLOR>_URL` unless `--as` names the attachment.
 does not set `DATABASE_URL`. The first logical database on
 a new instance is a random alphanumeric name. The same resource can attach
 to other apps under different names. Detach removes that one variable.
-`flynn env:set` of an attached `*_URL` is rejected until detach.
+`flynn env:set` or `env:unset` of a key the attachment injects (its `*_URL`) is rejected until detach.
 
 Inside one instance the owner can add databases and users. Those roles exist
 only in that instance. Two resources do not share an app, volume, superuser,

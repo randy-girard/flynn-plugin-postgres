@@ -10,6 +10,7 @@ import (
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/datastoreguard"
 	"github.com/randy-girard/flynn/pkg/httphelper"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 func (h *handler) afterFollow() func(*postgres.Instance) error {
@@ -197,7 +198,7 @@ func (h *handler) autoStartClusterUpgrades() {
 	}
 	go func() {
 		h.reapOrphanInstances()
-		if !maintenanceAuto() {
+		if !pluginkit.MaintenanceAuto() {
 			if h.log != nil {
 				h.log.Info("cluster upgrades", "skipped", "set MAINTENANCE_AUTO=true to upgrade instances when the plugin starts")
 			}
@@ -222,7 +223,7 @@ func (h *handler) beginClusterUpgradesOnly(only map[string]struct{}) (started []
 	}
 	seen := map[string]struct{}{}
 	for _, inst := range h.upgradeCandidates() {
-		if !maintenanceSelected(only, inst.App, inst.ID) {
+		if !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
 			continue
 		}
 		seen[inst.App] = struct{}{}
@@ -244,7 +245,7 @@ func (h *handler) beginClusterUpgradesOnly(only map[string]struct{}) (started []
 		}
 		started = append(started, task)
 	}
-	return started, append(skipped, maintenanceMissing(only, seen)...)
+	return started, append(skipped, pluginkit.MaintenanceMissing(only, seen)...)
 }
 
 // isolatedUpgradeCandidate is a primary postgres instance app. Tenant Flynn

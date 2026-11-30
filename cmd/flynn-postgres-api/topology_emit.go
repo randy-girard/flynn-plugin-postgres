@@ -5,6 +5,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 func topologyMessage(from, to, extra string) string {
@@ -40,7 +41,7 @@ func (h *handler) emitTopology(code string, source *postgres.Instance, fromApp, 
 			h.log.Info(desc)
 		}
 	}
-	for _, name := range topologyResourceApps(source, fromApp, toApp) {
+	for _, name := range pluginkit.TopologyApps(postgres.IsolatedInstanceApp, sourceApp(source), fromApp, toApp) {
 		writeResourceLog(h, name, line)
 		if desc != "" {
 			writeResourceLog(h, name, note)
@@ -124,4 +125,11 @@ func (h *handler) topologyAppIDs(names []string) []string {
 		add(app.ID)
 	}
 	return out
+}
+
+func sourceApp(source *postgres.Instance) string {
+	if source == nil {
+		return ""
+	}
+	return source.App
 }

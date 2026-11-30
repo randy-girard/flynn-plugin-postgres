@@ -6,27 +6,28 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 func TestParseMaintenanceTargets(t *testing.T) {
-	if _, _, err := parseMaintenanceTargets(false, ""); err == nil {
+	if _, _, err := pluginkit.ParseMaintenanceTargets(false, ""); err == nil {
 		t.Fatal("empty selection must fail")
 	}
-	_, all, err := parseMaintenanceTargets(true, "")
+	_, all, err := pluginkit.ParseMaintenanceTargets(true, "")
 	if err != nil || !all {
 		t.Fatalf("all flag: all=%v err=%v", all, err)
 	}
-	only, everything, err := parseMaintenanceTargets(false, "postgresql-timber-43178, postgresql-harbor-10001")
+	only, everything, err := pluginkit.ParseMaintenanceTargets(false, "postgresql-timber-43178, postgresql-harbor-10001")
 	if err != nil || everything || len(only) != 2 {
 		t.Fatalf("list: only=%v everything=%v err=%v", only, everything, err)
 	}
-	if !maintenanceSelected(only, "postgresql-timber-43178") {
+	if !pluginkit.MaintenanceSelected(only, "postgresql-timber-43178") {
 		t.Fatal("listed instance must be selected")
 	}
-	if maintenanceSelected(only, "postgresql-other-10002") {
+	if pluginkit.MaintenanceSelected(only, "postgresql-other-10002") {
 		t.Fatal("unlisted instance must be skipped")
 	}
-	if !maintenanceSelected(nil, "anything") {
+	if !pluginkit.MaintenanceSelected(nil, "anything") {
 		t.Fatal("nil filter is every instance")
 	}
 }

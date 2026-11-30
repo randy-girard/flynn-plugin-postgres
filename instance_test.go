@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 func TestTwoResourcesAreIsolated(t *testing.T) {
@@ -499,7 +501,7 @@ func TestEnvSetAttachedURLRejectedUntilDetach(t *testing.T) {
 	}
 	next := "postgres://elsewhere/db"
 	err = s.CheckEnvSet(inst.ID, "shop", map[string]*string{"DATABASE_URL": &next})
-	if !errors.Is(err, ErrAttachedEnv) {
+	if !errors.Is(err, pluginkit.ErrAttachedEnv) {
 		t.Fatalf("env set: %v", err)
 	}
 	cKey, _ := firstColorURL(env)
@@ -507,7 +509,7 @@ func TestEnvSetAttachedURLRejectedUntilDetach(t *testing.T) {
 		t.Fatalf("missing color: %#v", env)
 	}
 	err = s.CheckEnvSet(inst.ID, "shop", map[string]*string{cKey: &next})
-	if !errors.Is(err, ErrAttachedEnv) {
+	if !errors.Is(err, pluginkit.ErrAttachedEnv) {
 		t.Fatalf("color env set: %v", err)
 	}
 	foo := "ok"
