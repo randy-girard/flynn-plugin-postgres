@@ -15,7 +15,7 @@ func RewriteAttachmentEnv(env map[string]string, previous, promoted *Instance) {
 		return
 	}
 	newHost := instanceServiceHost(promoted)
-	if promoted.App != "" {
+	if promoted.App != "" && (UsesInstance(env, previous) || UsesInstance(env, promoted)) {
 		env["FLYNN_POSTGRES"] = promoted.App
 	}
 	if newHost == "" {
@@ -39,6 +39,17 @@ func RewriteAttachmentEnv(env map[string]string, previous, promoted *Instance) {
 			env[k] = v
 		}
 	}
+}
+
+// UsesInstance reports whether env's main postgres (FLYNN_POSTGRES) is inst,
+// by its app, its id or the service name it took over. An env that names none
+// counts as inst's.
+func UsesInstance(env map[string]string, inst *Instance) bool {
+	name := strings.TrimSpace(env["FLYNN_POSTGRES"])
+	if name == "" {
+		return true
+	}
+	return inst != nil && (name == inst.App || name == inst.ID || name == inst.StableService())
 }
 
 // RewriteReaderLogin replaces inst's own read-only follower login in *_URL

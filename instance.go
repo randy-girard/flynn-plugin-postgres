@@ -514,6 +514,10 @@ func mergeLiveInstance(dst, src *Instance) {
 	if dst.Tenant == "" {
 		dst.Tenant = src.Tenant
 	}
+	// Another API process may have run the failover that gave it the name.
+	if src.ServiceAlias != "" {
+		dst.ServiceAlias = src.ServiceAlias
+	}
 	if len(dst.Databases) == 0 && len(src.Databases) > 0 {
 		dst.Databases = append([]Database(nil), src.Databases...)
 	}

@@ -177,7 +177,9 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 	}
 	refs := []string{promoted.App, promoted.ID}
 	if previous != nil {
-		refs = append(refs, previous.App, previous.ID)
+		// StableService is the name previous took over in a failover. That
+		// resource's apps are on previous too (NEW-113).
+		refs = append(refs, previous.App, previous.ID, previous.StableService())
 	}
 	seen := map[string]bool{}
 	matched := 0

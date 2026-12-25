@@ -154,7 +154,9 @@ func rewriteReleasePostgresURLs(rel *ct.Release, previous, promoted *postgres.In
 	}
 	postgres.RewriteAttachmentEnv(rel.Env, previous, promoted)
 	postgres.RewriteReaderLogin(rel.Env, promoted)
-	applyPostgresResourceEnv(promoted, rel.Env, nil)
+	if postgres.UsesInstance(rel.Env, promoted) {
+		applyPostgresResourceEnv(promoted, rel.Env, nil)
+	}
 	stripTenantPostgresCredentials(rel.Env)
 	for name, p := range rel.Processes {
 		if p.Env == nil {
