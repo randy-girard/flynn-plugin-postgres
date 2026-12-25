@@ -99,3 +99,15 @@ func TestSwitchoverDeposesLeaderAndMovesItsFollowers(t *testing.T) {
 		t.Fatalf("upgrade promote %+v %v", res, err)
 	}
 }
+
+// An env that names no main instance is the attached one's: older resources
+// were written without FLYNN_POSTGRES.
+func TestRewriteAttachmentEnvNamesAnUnnamedEnv(t *testing.T) {
+	prev := &Instance{App: "postgresql-a-10001", ServiceHost: "leader.postgresql-a-10001.discoverd"}
+	next := &Instance{App: "postgresql-c-10003", ServiceHost: "leader.postgresql-c-10003.discoverd"}
+	env := map[string]string{"APP_SETTING": "kept"}
+	RewriteAttachmentEnv(env, prev, next)
+	if env["FLYNN_POSTGRES"] != next.App || env["APP_SETTING"] != "kept" {
+		t.Fatalf("env %#v", env)
+	}
+}

@@ -156,7 +156,10 @@ follower and the old primary is started again on its own release; the error
 says so. A promoted auto-failover follower claims the old primary's
 discoverd name instead of step 5, so `DATABASE_URL`
 (`leader.<original>.discoverd`) keeps working, the user followers are
-restarted against it, and a replacement replica is created. The retired old
+restarted against it, and a replacement replica is created. If an old primary
+that rejoined as a follower is replaced, the apps on its old name stay on the
+primary that serves that name; only apps attached to the follower itself move
+to the replacement. The retired old
 primary stays stopped with its volume (role `deposed`); destroying its
 resource (the one that first had `DATABASE_URL`) deletes it.
 
