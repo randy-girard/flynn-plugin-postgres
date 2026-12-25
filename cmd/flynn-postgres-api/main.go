@@ -139,6 +139,8 @@ type handler struct {
 	// samples is the last time each primary was seen running, with its
 	// WAL position then (failoverSamples).
 	samples failoverSamples
+	// replaceRetries spaces out the replacements of a follower that fail.
+	replaceRetries replaceRetries
 	// adoptSeen is the release each instance app was last adopted from.
 	adoptSeen map[string]string
 	adoptMu   sync.Mutex

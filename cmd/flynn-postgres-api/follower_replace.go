@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -80,12 +82,59 @@ func (h *handler) followerStreaming(fol *postgres.Instance) bool {
 	return ok && recovering
 }
 
+// Waits between two tries to replace the same follower. A try copies the whole
+// database, or deploys a tenant app that failed to deploy before.
+const (
+	replaceRetryMin = 5 * time.Minute
+	replaceRetryMax = time.Hour
+)
+
+type replaceRetry struct {
+	at   time.Time
+	wait time.Duration
+}
+
+// replaceRetries holds the followers whose last replacement failed.
+type replaceRetries struct {
+	mu    sync.Mutex
+	byApp map[string]replaceRetry
+}
+
+func (r *replaceRetries) note(app string, now time.Time, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err == nil {
+		delete(r.byApp, app)
+		return
+	}
+	wait := min(max(2*r.byApp[app].wait, replaceRetryMin), replaceRetryMax)
+	if r.byApp == nil {
+		r.byApp = map[string]replaceRetry{}
+	}
+	r.byApp[app] = replaceRetry{at: now.Add(wait), wait: wait}
+}
+
+func (r *replaceRetries) waiting(app string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return now.Before(r.byApp[app].at)
+}
+
 // recreateFollower starts a new streaming replica, rewrites the old follower's
-// controller attachments onto it, then drops the old isolated app.
+// controller attachments onto it, then drops the old isolated app. An app that
+// does not deploy leaves both followers up: its URL names the old one, and the
+// resource names the new one. The next try finishes with that new one
+// (DATA-22).
 func (h *handler) recreateFollower(old, primary *postgres.Instance) error {
 	if h == nil || h.store == nil || old == nil || primary == nil {
 		return nil
 	}
+	err := h.replaceFollower(old, primary)
+	h.replaceRetries.note(old.App, h.now(), err)
+	return err
+}
+
+func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
 	primary, err := h.store.Get(firstNonEmptyLocal(primary.ID, primary.App))
 	if err != nil || primary == nil {
 		return err
@@ -94,42 +143,22 @@ func (h *handler) recreateFollower(old, primary *postgres.Instance) error {
 	if err != nil || old == nil {
 		return err
 	}
-	auto := old.AutoFailover
-	runtime := old.Runtime
-	tenant := firstNonEmptyLocal(old.Tenant, primary.Tenant, primary.App)
-	_ = h.store.SetAutoFailover(old.ID, false)
-	nf, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
-		Follow:       firstNonEmptyLocal(primary.ID, primary.App),
-		Mode:         postgres.ModeStreaming,
-		Runtime:      runtime,
-		AutoFailover: auto,
-		Tenant:       tenant,
-		// cutoverAttachedApps rewrites only the host; the old follower's
-		// tenants keep authenticating with the same reader login.
-		ReaderUser:     old.ReaderUser,
-		ReaderPassword: old.ReaderPassword,
-	})
+	nf, err := h.startedReplacement(old, primary)
 	if err != nil {
-		_ = h.store.SetAutoFailover(old.ID, auto)
 		return err
 	}
-	rollback := func() {
-		_ = h.afterDrop()(nf)
-		h.store.Forget(nf.ID)
-		_ = h.store.SetAutoFailover(old.ID, auto)
-	}
-	if err := h.startInstance(nf); err != nil {
-		rollback()
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), postgres.DefaultUpgradeTimeout)
-	defer cancel()
-	if err := h.store.Wait(ctx, nf.ID); err != nil {
-		rollback()
-		return err
+	if nf == nil {
+		if nf, err = h.startReplacement(old, primary); err != nil {
+			return err
+		}
+	} else if !h.followerStreaming(nf) {
+		return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
 	}
 	if err := h.cutoverAttachedApps(old, nf); err != nil {
-		rollback()
+		if named, listErr := h.startedReplacement(old, primary); listErr == nil && named == nil {
+			// Nothing moved, so no later try would find nf.
+			h.dropReplacement(old, nf)
+		}
 		return err
 	}
 	if h.log != nil {
@@ -139,6 +168,69 @@ func (h *handler) recreateFollower(old, primary *postgres.Instance) error {
 	dropErr := h.afterDrop()(old)
 	h.store.Forget(old.ID)
 	return dropErr
+}
+
+// startedReplacement is the replica an earlier try made for old, if any: the
+// resource of old already names it.
+func (h *handler) startedReplacement(old, primary *postgres.Instance) (*postgres.Instance, error) {
+	list, err := h.allResources()
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range list {
+		if r == nil || !resourceMatchesInstance(r, old.App) && !resourceMatchesInstance(r, old.ID) {
+			continue
+		}
+		app := strings.TrimSpace(r.Env["FLYNN_POSTGRES"])
+		if app == "" || app == old.App {
+			continue
+		}
+		nf, err := h.store.Get(app)
+		if err != nil || nf.ID == old.ID || nf.Role != postgres.RoleFollower || nf.LeaderID != primary.ID && nf.LeaderID != primary.App {
+			continue
+		}
+		return nf, nil
+	}
+	return nil, nil
+}
+
+// startReplacement starts a replica of primary that can take over from old,
+// and waits until it has caught up.
+func (h *handler) startReplacement(old, primary *postgres.Instance) (*postgres.Instance, error) {
+	auto := old.AutoFailover
+	_ = h.store.SetAutoFailover(old.ID, false)
+	nf, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
+		Follow:       firstNonEmptyLocal(primary.ID, primary.App),
+		Mode:         postgres.ModeStreaming,
+		Runtime:      old.Runtime,
+		AutoFailover: auto,
+		Tenant:       firstNonEmptyLocal(old.Tenant, primary.Tenant, primary.App),
+		// cutoverAttachedApps rewrites only the host; the old follower's
+		// tenants keep authenticating with the same reader login.
+		ReaderUser:     old.ReaderUser,
+		ReaderPassword: old.ReaderPassword,
+	})
+	if err != nil {
+		_ = h.store.SetAutoFailover(old.ID, auto)
+		return nil, err
+	}
+	err = h.startInstance(nf)
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), postgres.DefaultUpgradeTimeout)
+		defer cancel()
+		err = h.store.Wait(ctx, nf.ID)
+	}
+	if err != nil {
+		h.dropReplacement(old, nf)
+		return nil, err
+	}
+	return nf, nil
+}
+
+func (h *handler) dropReplacement(old, nf *postgres.Instance) {
+	_ = h.afterDrop()(nf)
+	h.store.Forget(nf.ID)
+	_ = h.store.SetAutoFailover(old.ID, nf.AutoFailover)
 }
 
 func (h *handler) replaceBrokenFollowers() {
@@ -197,6 +289,9 @@ func (h *handler) skipFollowerReplace(fol *postgres.Instance) string {
 	}
 	if h.followerJobStarting(fol) {
 		return "follower starting"
+	}
+	if h.replaceRetries.waiting(folApp(fol), h.now()) {
+		return "the last replacement failed"
 	}
 	return ""
 }

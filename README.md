@@ -99,7 +99,10 @@ follower's own release: the tenant resource env has `FLYNN_POSTGRES_ROLE` and
 follower drops its role from the leader (best effort; a leader that is down
 never blocks the delete). The dashboard Users tab does not list or drop it. A
 replacement follower (`pg:upgrade`, broken-follower replacement) keeps the
-same login, so its apps' URLs keep working. A follower created before this
+same login, so its apps' URLs keep working. If an
+app does not deploy while a broken follower is replaced, both followers stay:
+the resource names the new one, and the app keeps the old one until a later try
+(after 5 minutes, then up to an hour apart) deploys it. A follower created before this
 change used the leader's app role login, and its apps' releases may still
 carry `FLYNN_POSTGRES_PRIMARY_URL` (the leader's login). `pg:maintenance`
 (and plugin start with `MAINTENANCE_AUTO=true`) repairs that once: it creates

@@ -155,6 +155,16 @@ func (h *handler) cutoverAttachedApps(previous, promoted *postgres.Instance) err
 	return err
 }
 
+func (h *handler) allResources() ([]*ct.Resource, error) {
+	if h.listAllResources != nil {
+		return h.listAllResources()
+	}
+	if h.client != nil {
+		return h.client.ResourceListAll()
+	}
+	return nil, nil
+}
+
 // cutoverAttachedAppsReport rewrites the controller resource rows of
 // previous and promoted to promoted, deploys each attached app with the new
 // env and waits for it, and returns the attachments it changed (one per row
@@ -165,13 +175,7 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 	if h == nil || promoted == nil || strings.TrimSpace(promoted.App) == "" {
 		return nil, nil
 	}
-	var list []*ct.Resource
-	var err error
-	if h.listAllResources != nil {
-		list, err = h.listAllResources()
-	} else if h.client != nil {
-		list, err = h.client.ResourceListAll()
-	}
+	list, err := h.allResources()
 	if err != nil {
 		return nil, err
 	}
