@@ -162,7 +162,11 @@ func rewriteReleasePostgresURLs(rel *ct.Release, previous, promoted *postgres.In
 		if p.Env == nil {
 			continue
 		}
+		_, named := p.Env["FLYNN_POSTGRES"]
 		postgres.RewriteAttachmentEnv(p.Env, previous, promoted)
+		if !named {
+			delete(p.Env, "FLYNN_POSTGRES") // the release's applies
+		}
 		postgres.RewriteReaderLogin(p.Env, promoted)
 		rel.Processes[name] = p
 	}

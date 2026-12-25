@@ -115,6 +115,9 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	if err != nil || leader == nil {
 		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
 	}
+	if leader, err = h.syncServedName(leader); err != nil {
+		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
+	}
 	failover := fol.AutoFailover || fol.PlatformReplica
 	var target int64
 	var haveTarget bool

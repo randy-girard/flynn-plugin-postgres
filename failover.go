@@ -41,6 +41,7 @@ func (s *Store) ConvertDeposedToFollower(deposedID, primaryID string) (*Instance
 	old.Role = RoleFollower
 	old.ReadOnly = true
 	old.LeaderID = primary.ID
+	old.ServiceAlias = "" // a follower serves no other instance's name
 	old.Mode = ModeStreaming
 	old.AutoFailover = true
 	primary.Followers = append(primary.Followers, old.ID)

@@ -146,6 +146,25 @@ func (h *handler) resolveReleaseEnv(id string) map[string]string {
 	return rel.Env
 }
 
+// syncServedName records the name inst's release says it took over in a
+// failover: another API process, with its own store, may have run it.
+func (h *handler) syncServedName(inst *postgres.Instance) (*postgres.Instance, error) {
+	if h.client == nil {
+		return inst, nil
+	}
+	rel, err := h.client.GetAppRelease(inst.App)
+	if err != nil {
+		return nil, fmt.Errorf("read the release of %s: %w", inst.App, err)
+	}
+	if rel == nil || strings.TrimSpace(rel.Env[postgres.EnvServiceAlias]) == "" {
+		return inst, nil
+	}
+	if cur := h.store.SetServiceAlias(inst.ID, rel.Env[postgres.EnvServiceAlias]); cur != nil {
+		return cur, nil
+	}
+	return inst, nil
+}
+
 func (h *handler) cutoverResourceEnv(previous, promoted *postgres.Instance) {
 	_ = h.cutoverAttachedApps(previous, promoted)
 }
@@ -164,6 +183,22 @@ func (h *handler) cutoverAttachedApps(previous, promoted *postgres.Instance) err
 func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
 	if h == nil || promoted == nil || strings.TrimSpace(promoted.App) == "" {
 		return nil, nil
+	}
+	if previous != nil && promoted.Role == postgres.RoleFollower && h.store != nil {
+		// A follower takes over the apps of the follower it replaces, never
+		// a name its primary serves. previous can be the old primary that
+		// rejoined after a failover: the apps on its name are the primary's.
+		own := *previous
+		own.ServiceAlias = ""
+		previous = &own
+		if primary, err := h.store.Get(promoted.LeaderID); err == nil && primary != nil {
+			if primary, err = h.syncServedName(primary); err != nil {
+				return nil, err
+			}
+			if served := primary.StableService(); served == previous.App || served == promoted.App {
+				return nil, nil
+			}
+		}
 	}
 	var list []*ct.Resource
 	var err error

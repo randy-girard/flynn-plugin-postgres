@@ -56,6 +56,11 @@ func (h *handler) startUpgrade(id string, opts postgres.UpgradeOptions) (*postgr
 		return nil, postgres.ErrNotFound
 	}
 	if inst, err := h.store.Get(id); err == nil && inst != nil {
+		if h.live() {
+			if inst, err = h.syncServedName(inst); err != nil {
+				return nil, err
+			}
+		}
 		h.adoptLiveFollowers(inst)
 	}
 	return h.store.StartUpgrade(id, opts)

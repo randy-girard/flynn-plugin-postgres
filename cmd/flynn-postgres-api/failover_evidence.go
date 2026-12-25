@@ -217,6 +217,9 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 		}
 		h.adoptSeen[app.ID] = app.ReleaseID
 		inst := postgres.InstanceFromEnv(app.ID, app.Name, rel.Env)
+		if inst != nil && inst.Role == postgres.RolePrimary && inst.ServiceAlias != "" {
+			h.store.SetServiceAlias(app.Name, inst.ServiceAlias)
+		}
 		if inst == nil || inst.Role != postgres.RoleFollower || (!inst.AutoFailover && !inst.PlatformReplica) {
 			continue
 		}

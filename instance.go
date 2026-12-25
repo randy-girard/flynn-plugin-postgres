@@ -529,6 +529,20 @@ func mergeLiveInstance(dst, src *Instance) {
 	}
 }
 
+// SetServiceAlias records the service name the instance took over in a
+// failover, "" for its own name, and returns the instance as it is now. It
+// does nothing for an instance the store does not have.
+func (s *Store) SetServiceAlias(id, alias string) *Instance {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.findLocked(id)
+	if inst == nil {
+		return nil
+	}
+	inst.ServiceAlias = strings.TrimSpace(alias)
+	return inst.snapshot()
+}
+
 // Get returns a copy of the instance.
 func (s *Store) Get(id string) (*Instance, error) {
 	s.mu.Lock()
