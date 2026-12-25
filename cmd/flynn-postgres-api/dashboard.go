@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +18,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginui"
 )
 
 var dashNav = [][2]string{
@@ -1924,7 +1925,10 @@ func refuseDumpGET(w http.ResponseWriter, _ *http.Request, _ httprouter.Params) 
 	http.Error(w, "dump needs POST", http.StatusMethodNotAllowed)
 }
 
-func (h *handler) dashDump(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
+// maxDumpUpload bounds a dashboard file restore; tests shorten it.
+var maxDumpUpload int64 = pluginui.MaxDumpUpload
+
+func (h *handler) dashDump(w http.ResponseWriter, r *http.Request, sess *dashui.Session) {
 	if !h.fileBackups() {
 		rejectFileBackup(w)
 		return
@@ -1934,14 +1938,9 @@ func (h *handler) dashDump(w http.ResponseWriter, _ *http.Request, sess *dashui.
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	var buf bytes.Buffer
-	if err := runDump(inst.MaintenanceURL(), &buf); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="postgres.dump"`)
-	_, _ = w.Write(buf.Bytes())
+	pluginui.ServeDump(w, r, "postgres.dump", func(ctx context.Context, out io.Writer) error {
+		return runDump(ctx, inst.MaintenanceURL(), out)
+	})
 }
 
 func (h *handler) dashRestore(w http.ResponseWriter, r *http.Request, sess *dashui.Session) {
@@ -1954,33 +1953,19 @@ func (h *handler) dashRestore(w http.ResponseWriter, r *http.Request, sess *dash
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	src, err := openPostgresDump(r)
+	src, err := pluginui.ReadDumpUpload(r, maxDumpUpload)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		pluginui.WriteUploadError(w, err)
 		return
 	}
 	defer src.Close()
-	if err := runRestore(inst.MaintenanceURL(), src); err != nil {
+	// A closed browser tab, or the dashboard's own timeout, does not stop a
+	// restore that has started.
+	if err := runRestore(context.WithoutCancel(r.Context()), inst.MaintenanceURL(), src); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	dashui.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-func openPostgresDump(r *http.Request) (io.ReadCloser, error) {
-	if r == nil {
-		return nil, fmt.Errorf("missing dump file")
-	}
-	if fh, _, err := r.FormFile("file"); err == nil {
-		return fh, nil
-	}
-	if fh, _, err := r.FormFile("dump"); err == nil {
-		return fh, nil
-	}
-	if r.Body == nil {
-		return nil, fmt.Errorf("missing dump file")
-	}
-	return io.NopCloser(r.Body), nil
 }
 
 func overviewHTML(insts []*postgres.Instance) string {

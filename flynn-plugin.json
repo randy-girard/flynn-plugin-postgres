@@ -18,6 +18,12 @@
     },
     "processes": {
       "web": {
+        "volumes": [
+          {
+            "path": "/tmp",
+            "delete_on_stop": true
+          }
+        ],
         "args": [
           "/bin/start-flynn-postgres",
           "api"

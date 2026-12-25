@@ -34,7 +34,7 @@ var runSQL = func(connURL, query string) (string, error) {
 
 // runDump is the dashboard dump of the instance URL's database
 // (PgDumpCommand: password in PGPASSWORD, not on argv).
-var runDump = func(connURL string, w io.Writer) error {
+var runDump = func(ctx context.Context, connURL string, w io.Writer) error {
 	db, err := connDatabase(connURL)
 	if err != nil {
 		return err
@@ -43,17 +43,17 @@ var runDump = func(connURL string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return runPG(context.Background(), cmd, nil, w)
+	return runPG(ctx, cmd, nil, w)
 }
 
 // runRestore is the dashboard restore into the instance URL's database
 // (restoreArchive: PgRestoreCommand, password in PGPASSWORD, not on argv).
-var runRestore = func(connURL string, r io.Reader) error {
+var runRestore = func(ctx context.Context, connURL string, r io.Reader) error {
 	db, err := connDatabase(connURL)
 	if err != nil {
 		return err
 	}
-	return restoreArchive(context.Background(), connURL, db, r)
+	return restoreArchive(ctx, connURL, db, r)
 }
 
 func createDatabaseOnInstance(inst *postgres.Instance, name string) error {

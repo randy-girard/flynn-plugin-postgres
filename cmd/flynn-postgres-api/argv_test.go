@@ -89,7 +89,7 @@ func TestRunSQLKeepsPasswordOffArgv(t *testing.T) {
 func TestRunDumpKeepsPasswordOffArgv(t *testing.T) {
 	argvFile, envFile := fakePGTools(t)
 	var buf bytes.Buffer
-	if err := runDump(argvURL("appdb"), &buf); err != nil {
+	if err := runDump(context.Background(), argvURL("appdb"), &buf); err != nil {
 		t.Fatal(err)
 	}
 	argv, env := readArgv(t, argvFile, envFile)
@@ -104,7 +104,7 @@ func TestRunDumpKeepsPasswordOffArgv(t *testing.T) {
 
 func TestRunRestoreKeepsPasswordOffArgv(t *testing.T) {
 	argvFile, envFile := fakePGTools(t)
-	if err := runRestore(argvURL("appdb"), strings.NewReader("DUMP")); err != nil {
+	if err := runRestore(context.Background(), argvURL("appdb"), strings.NewReader("DUMP")); err != nil {
 		t.Fatal(err)
 	}
 	argv, env := readArgv(t, argvFile, envFile)
@@ -190,7 +190,7 @@ func checkRestoreSkipsExtensions(t *testing.T, dir string) {
 
 func TestRunRestoreSkipsInstanceExtensions(t *testing.T) {
 	dir := fakeRestoreTools(t)
-	if err := runRestore(argvURL("appdb"), strings.NewReader("PGDMP-archive")); err != nil {
+	if err := runRestore(context.Background(), argvURL("appdb"), strings.NewReader("PGDMP-archive")); err != nil {
 		t.Fatal(err)
 	}
 	checkRestoreSkipsExtensions(t, dir)

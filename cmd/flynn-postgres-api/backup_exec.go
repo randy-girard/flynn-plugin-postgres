@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/randy-girard/flynn/pkg/pluginui"
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"io"
 	"net/url"
@@ -83,9 +84,9 @@ func (execDump) RestoreDatabase(ctx context.Context, connURL, database string, r
 
 // restoreArchive runs pg_restore (PgRestoreCommand) into database without the
 // dump's EXTENSION entries, which the instance login cannot drop or comment
-// on. The dump is spooled to a temporary file because it is read twice (TOC,
-// then data). Skipped extensions are created IF NOT EXISTS first; one the
-// login may not create is left to fail the restore if anything needs it.
+// on. The dump is read twice (TOC, then data), so it has to be a file.
+// Skipped extensions are created IF NOT EXISTS first; one the login may not
+// create is left to fail the restore if anything needs it.
 func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) error {
 	restore, err := postgres.PgRestoreCommand(connURL, database)
 	if err != nil {
@@ -96,18 +97,8 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) 
 		return err
 	}
 	defer os.RemoveAll(dir)
-	archive := filepath.Join(dir, "dump")
-	f, err := os.OpenFile(archive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	archive, err := archiveFile(dir, r)
 	if err != nil {
-		return err
-	}
-	if r != nil {
-		if _, err := io.Copy(f, r); err != nil {
-			f.Close()
-			return err
-		}
-	}
-	if err := f.Close(); err != nil {
 		return err
 	}
 	var toc bytes.Buffer
@@ -143,6 +134,26 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) 
 		return fmt.Errorf("the data is restored, but not every privilege: %w", err)
 	}
 	return nil
+}
+
+// archiveFile returns the path of the dump r: an upload is a file already,
+// any other one is copied into dir.
+func archiveFile(dir string, r io.Reader) (string, error) {
+	if up, ok := r.(*pluginui.DumpUpload); ok {
+		return up.Name(), nil
+	}
+	path := filepath.Join(dir, "dump")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
+	}
+	if r != nil {
+		if _, err := io.Copy(f, r); err != nil {
+			f.Close()
+			return "", err
+		}
+	}
+	return path, f.Close()
 }
 
 // restorePrivileges runs the dump's GRANTs one by one after the data is in

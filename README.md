@@ -296,6 +296,11 @@ The dashboard dump and restore target the instance's first database, with the
 same `pg_restore --clean --if-exists --exit-on-error --single-transaction --no-privileges` flags as a scheduled
 restore; an instance with no database of its own (only the catalog
 `postgres`) has nothing to dump or restore from the dashboard.
+The dump is streamed while `pg_dump` runs; if it fails halfway, the browser
+reports a failed download and the API log has the reason. A restore reads the
+whole upload to `/tmp` first (a volume of the API job, not memory), refuses
+more than 512 MiB with 413, and once started runs to its end, also when the
+browser tab is closed.
 
 ### Instance metrics endpoint
 
@@ -323,10 +328,6 @@ Cluster `flynn-host backup` does **not** include tenant instance volumes
 (`pg_dumpall` is the platform appliance only). Use the dashboard Backup page
 or `flynn pg:dump` / `flynn pg:restore` against this instance. Scheduled dumps run once a day, at a fixed time of day per resource (a hash of the resource id). A dump that finishes late does not move the next run: it is due again at the same time the next day, and a dump older than 25 hours is retried at once. After a failed dump the next scheduled try waits for a backoff measured from the failure time: 5 minutes at first, doubling with the time spent failing, up to 6 hours. A database whose name is not a plain identifier is skipped and listed as `skipped` in the dump response and the scheduler log; the other databases are still dumped. The instance login is a member of `pg_read_all_data`, so the dump reads tables owned by every database user.
 
-A restore (dashboard file or `pg:restore`) skips the dump's `EXTENSION` entries
-and their comments. Every instance database gets `uuid-ossp`, `pgcrypto` and
-`pg_stat_statements` from the OS `postgres` role, so the instance login can
-neither drop them (`--clean`) nor comment on them, and `--exit-on-error` would
 A restore runs in one transaction per database: if it fails, that database
 stays as it was before the restore. Until it commits, queries on the restored
 tables wait. The dump's `GRANT`s run after that, one by one: a grant to a role
@@ -334,6 +335,10 @@ that no longer exists (a removed follower's login, a dropped user) is skipped.
 Followers and users created after the dump keep their access through the
 database's default privileges.
 
+A restore (dashboard file or `pg:restore`) skips the dump's `EXTENSION` entries
+and their comments. Every instance database gets `uuid-ossp`, `pgcrypto` and
+`pg_stat_statements` from the OS `postgres` role, so the instance login can
+neither drop them (`--clean`) nor comment on them, and `--exit-on-error` would
 stop the restore at the first one. Each skipped extension is created with
 `CREATE EXTENSION IF NOT EXISTS` first (a no-op when the database has it); one
 the login may not create fails the restore only if a restored object needs it.
