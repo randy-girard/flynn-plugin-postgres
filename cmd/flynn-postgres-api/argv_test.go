@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/randy-girard/flynn-plugin-postgres"
 )
 
 const argvTestPassword = "s3cret-argv-pw"
@@ -140,12 +143,14 @@ func fakeRestoreTools(t *testing.T) string {
 		"2; 3079 16386 EXTENSION - uuid-ossp \n" +
 		"3481; 0 0 COMMENT - EXTENSION \"uuid-ossp\" \n" +
 		"220; 1259 16465 TABLE public r19 app\n" +
-		"3472; 0 16465 TABLE DATA public r19 app\n"
+		"3472; 0 16465 TABLE DATA public r19 app\n" +
+		"3473; 0 0 ACL public TABLE r19 app\n"
 	if err := os.WriteFile(filepath.Join(dir, "toc"), []byte(toc), 0600); err != nil {
 		t.Fatal(err)
 	}
 	restore := "#!/bin/sh\n" +
 		"if [ \"$1\" = -l ]; then cat '" + dir + "/toc'; exit 0; fi\n" +
+		"case \"$*\" in *\" -f \"*) exit 0;; esac\n" +
 		"printf '%s\\n' \"$@\" > '" + dir + "/restore.argv'\n" +
 		"while [ $# -gt 0 ]; do if [ \"$1\" = -L ]; then cp \"$2\" '" + dir + "/restore.list'; fi; shift; done\n" +
 		"cat > '" + dir + "/restore.stdin'\n"
@@ -197,4 +202,56 @@ func TestRestoreDatabaseSkipsInstanceExtensions(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRestoreSkipsExtensions(t, dir)
+}
+
+// DATA-20: the grants run after the restore, one by one, so one to a role
+// that is gone does not take the others or the data with it.
+func TestRestoreReappliesGrants(t *testing.T) {
+	origPG, origScript := runPG, runPGScript
+	t.Cleanup(func() { runPG, runPGScript = origPG, origScript })
+	var steps []string
+	acl := "3473; 0 0 ACL public TABLE r19 app\n"
+	runPG = func(_ context.Context, cmd postgres.PGCommand, _ io.Reader, out io.Writer) error {
+		args := strings.Join(cmd.Args, " ")
+		switch {
+		case strings.HasPrefix(args, "pg_restore -l "):
+			_, err := io.WriteString(out, "220; 1259 16465 TABLE public r19 app\n"+acl)
+			return err
+		case cmd.Args[0] == "pg_restore" && strings.Contains(args, " -f "):
+			for i, a := range cmd.Args {
+				if a == "-L" {
+					if b, err := os.ReadFile(cmd.Args[i+1]); err != nil || string(b) != acl {
+						t.Errorf("privileges list %q %v", b, err)
+					}
+				}
+			}
+			steps = append(steps, "script")
+		case cmd.Args[0] == "pg_restore":
+			steps = append(steps, "restore")
+		}
+		return nil
+	}
+	stderr := `psql:x:3: ERROR:  role "ro_old" does not exist`
+	runPGScript = func(_ context.Context, cmd postgres.PGCommand) (string, error) {
+		if args := strings.Join(cmd.Args, " "); strings.Contains(args, argvTestPassword) || strings.Contains(args, "ON_ERROR_STOP=1") {
+			t.Errorf("argv %s", args)
+		}
+		steps = append(steps, "grants")
+		return stderr, nil
+	}
+	restore := func() error {
+		steps = nil
+		return (execDump{}).RestoreDatabase(context.Background(), argvURL("appdb"), "shop", strings.NewReader("PGDMP"))
+	}
+	if err := restore(); err != nil || strings.Join(steps, ",") != "restore,script,grants" {
+		t.Fatalf("steps %v, err %v", steps, err)
+	}
+	stderr = "psql:x:4: ERROR:  permission denied for schema audit"
+	if err := restore(); err == nil || !strings.Contains(err.Error(), "data is restored") || !strings.Contains(err.Error(), "schema audit") {
+		t.Fatalf("err %v", err)
+	}
+	acl = ""
+	if err := restore(); err != nil || strings.Join(steps, ",") != "restore" {
+		t.Fatalf("no grants in the dump: steps %v, err %v", steps, err)
+	}
 }

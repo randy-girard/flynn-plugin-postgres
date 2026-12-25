@@ -76,3 +76,32 @@ func TestFilterBackupDatabasesSkipsUnsupportedName(t *testing.T) {
 		t.Fatalf("skipped = %v, want [bad-name]", skipped)
 	}
 }
+
+// DATA-11: without a transaction the first error left the live database with
+// its tables dropped and only some of them restored.
+func TestPgRestoreCommandIsSingleTransaction(t *testing.T) {
+	cmd, err := PgRestoreCommand("postgres://u:p@leader.postgresql-a-1.discoverd:5432/appdb", "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(cmd.Args, " ")
+	if !strings.Contains(args, "--single-transaction") {
+		t.Fatalf("a failed restore is not rolled back: %s", args)
+	}
+	// pg_restore refuses these together with --single-transaction.
+	if strings.Contains(args, "--jobs") || strings.Contains(args, "--create") {
+		t.Fatalf("conflicting flag: %s", args)
+	}
+}
+
+// DATA-20: the dump's GRANT to a follower login or user that is gone by now
+// stopped the restore.
+func TestPgRestoreCommandSkipsACL(t *testing.T) {
+	cmd, err := PgRestoreCommand("postgres://u:p@leader.postgresql-a-1.discoverd:5432/appdb", "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args := strings.Join(cmd.Args, " "); !strings.Contains(args, "--no-privileges") {
+		t.Fatalf("GRANTs run inside the restore: %s", args)
+	}
+}

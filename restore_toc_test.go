@@ -58,3 +58,27 @@ func TestPgRestoreListCommandNeedsNoConnection(t *testing.T) {
 		t.Fatalf("%#v", cmd)
 	}
 }
+
+func TestPrivilegesTOCList(t *testing.T) {
+	const acl = "3473; 0 0 ACL public TABLE a app\n" +
+		"3474; 0 0 ACL public COLUMN a.id app\n" +
+		"2070; 826 16490 DEFAULT ACL public DEFAULT PRIVILEGES FOR TABLES app\n"
+	toc := instanceDumpTOC + "222; 1259 16471 TABLE public \"ACL x\" app\n" + acl
+	if got := PrivilegesTOCList(toc); got != acl {
+		t.Fatalf("list %q", got)
+	}
+	if got := PrivilegesTOCList(instanceDumpTOC); got != "" {
+		t.Fatalf("a dump without grants gave %q", got)
+	}
+}
+
+func TestPrivilegeErrors(t *testing.T) {
+	missing := "psql:/tmp/x/privileges.sql:12: ERROR:  role \"ro_old\" does not exist\n"
+	if err := PrivilegeErrors(missing + "NOTICE:  no privileges were granted\n" + missing); err != nil {
+		t.Fatalf("grants to a role that is gone: %v", err)
+	}
+	err := PrivilegeErrors(missing + "psql:/tmp/x/privileges.sql:14: ERROR:  permission denied for schema audit\n")
+	if err == nil || !strings.Contains(err.Error(), "permission denied for schema audit") || strings.Contains(err.Error(), "ro_old") {
+		t.Fatalf("err %v", err)
+	}
+}

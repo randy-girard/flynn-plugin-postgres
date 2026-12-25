@@ -293,7 +293,7 @@ password too, with the password in `PGPASSWORD`. `flynn pg:psql` does the
 same: the Flynn CLI moves the `DATABASE_URL` password into `PGPASSWORD`, so the
 job's argv and its "started with command" log line carry no password.
 The dashboard dump and restore target the instance's first database, with the
-same `pg_restore --clean --if-exists --exit-on-error` flags as a scheduled
+same `pg_restore --clean --if-exists --exit-on-error --single-transaction --no-privileges` flags as a scheduled
 restore; an instance with no database of its own (only the catalog
 `postgres`) has nothing to dump or restore from the dashboard.
 
@@ -327,6 +327,13 @@ A restore (dashboard file or `pg:restore`) skips the dump's `EXTENSION` entries
 and their comments. Every instance database gets `uuid-ossp`, `pgcrypto` and
 `pg_stat_statements` from the OS `postgres` role, so the instance login can
 neither drop them (`--clean`) nor comment on them, and `--exit-on-error` would
+A restore runs in one transaction per database: if it fails, that database
+stays as it was before the restore. Until it commits, queries on the restored
+tables wait. The dump's `GRANT`s run after that, one by one: a grant to a role
+that no longer exists (a removed follower's login, a dropped user) is skipped.
+Followers and users created after the dump keep their access through the
+database's default privileges.
+
 stop the restore at the first one. Each skipped extension is created with
 `CREATE EXTENSION IF NOT EXISTS` first (a no-op when the database has it); one
 the login may not create fails the restore only if a restored object needs it.

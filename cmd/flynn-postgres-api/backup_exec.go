@@ -136,7 +136,39 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) 
 	}
 	defer in.Close()
 	restore.Args = append(restore.Args, "-L", listPath)
-	return runPG(ctx, restore, in, io.Discard)
+	if err := runPG(ctx, restore, in, io.Discard); err != nil {
+		return err
+	}
+	if err := restorePrivileges(ctx, connURL, database, dir, archive, toc.String()); err != nil {
+		return fmt.Errorf("the data is restored, but not every privilege: %w", err)
+	}
+	return nil
+}
+
+// restorePrivileges runs the dump's GRANTs one by one after the data is in
+// place. Roles created after the dump, such as a new follower's login, have
+// their access from the default privileges in the database.
+func restorePrivileges(ctx context.Context, connURL, database, dir, archive, toc string) error {
+	list := postgres.PrivilegesTOCList(toc)
+	if list == "" {
+		return nil
+	}
+	listPath, sqlPath := filepath.Join(dir, "privileges.list"), filepath.Join(dir, "privileges.sql")
+	if err := os.WriteFile(listPath, []byte(list), 0600); err != nil {
+		return err
+	}
+	if err := runPG(ctx, postgres.PgRestorePrivilegesCommand(archive, listPath, sqlPath), nil, io.Discard); err != nil {
+		return err
+	}
+	script, err := postgres.PsqlScript(connURL, database, sqlPath)
+	if err != nil {
+		return err
+	}
+	stderr, err := runPGScript(ctx, script)
+	if err != nil {
+		return err
+	}
+	return postgres.PrivilegeErrors(stderr)
 }
 
 func connDatabase(connURL string) (string, error) {
@@ -153,8 +185,20 @@ func connDatabase(connURL string) (string, error) {
 
 // runPG runs one psql, pg_dump, or pg_restore command. Tests replace it.
 var runPG = func(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout io.Writer) error {
+	_, err := execPG(ctx, cmd, stdin, stdout)
+	return err
+}
+
+// runPGScript runs a psql script that goes on after errors, and returns what
+// psql printed about them. Tests replace it.
+var runPGScript = func(ctx context.Context, cmd postgres.PGCommand) (string, error) {
+	return execPG(ctx, cmd, nil, io.Discard)
+}
+
+// execPG runs cmd and returns its stderr without the password.
+func execPG(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout io.Writer) (string, error) {
 	if len(cmd.Args) == 0 {
-		return fmt.Errorf("missing postgres command")
+		return "", fmt.Errorf("missing postgres command")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -168,11 +212,12 @@ var runPG = func(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, s
 	c.Stdout = stdout
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
-	if err := c.Run(); err != nil {
-		msg := tenantbackup.RedactSecret(strings.TrimSpace(stderr.String()), cmd.Password)
-		return fmt.Errorf("%s: %s: %s", cmd.Args[0], err, msg)
+	err := c.Run()
+	msg := tenantbackup.RedactSecret(strings.TrimSpace(stderr.String()), cmd.Password)
+	if err != nil {
+		return msg, fmt.Errorf("%s: %s: %s", cmd.Args[0], err, msg)
 	}
-	return nil
+	return msg, nil
 }
 
 func withoutEnvKey(env []string, key string) []string {

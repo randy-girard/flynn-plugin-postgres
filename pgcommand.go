@@ -3,6 +3,7 @@ package postgres
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
@@ -55,7 +56,10 @@ func PsqlStatement(connURL, database string, extra ...string) (PGCommand, error)
 
 // PgRestoreCommand builds a restore bound to one database. --clean stays
 // because the target database is explicit. --exit-on-error stops on the
-// first error. The password is not placed on argv.
+// first error, and --single-transaction then rolls back the drops too, so a
+// failed restore leaves the database as it was (DATA-11). --no-privileges
+// leaves the GRANTs to PgRestorePrivilegesCommand. The password is not placed
+// on argv.
 func PgRestoreCommand(connURL, database string) (PGCommand, error) {
 	raw, password, err := libpqCommandURL(connURL, database)
 	if err != nil {
@@ -65,9 +69,11 @@ func PgRestoreCommand(connURL, database string) (PGCommand, error) {
 		Args: []string{
 			"pg_restore",
 			"--no-owner",
+			"--no-privileges",
 			"--clean",
 			"--if-exists",
 			"--exit-on-error",
+			"--single-transaction",
 			"--dbname",
 			raw,
 		},
@@ -92,6 +98,61 @@ func PsqlURLStatement(connURL string, extra ...string) (PGCommand, error) {
 // only the file, so it needs no URL and no password.
 func PgRestoreListCommand(archive string) PGCommand {
 	return PGCommand{Args: []string{"pg_restore", "-l", archive}}
+}
+
+// PgRestorePrivilegesCommand writes the GRANT, REVOKE and ALTER DEFAULT
+// PRIVILEGES statements of archive (list is their PrivilegesTOCList) to the
+// SQL file out. A dump grants to every role that had access when it was made,
+// and one of them may be gone: a removed follower's login or a dropped user.
+// Inside the restore the first such GRANT failed it (DATA-20).
+func PgRestorePrivilegesCommand(archive, list, out string) PGCommand {
+	return PGCommand{Args: []string{"pg_restore", "--no-owner", "-L", list, "-f", out, archive}}
+}
+
+// PsqlScript runs the SQL file against database and goes on after an error.
+// The caller reads the errors from stderr (PrivilegeErrors). The password is
+// not placed on argv.
+func PsqlScript(connURL, database, file string) (PGCommand, error) {
+	raw, password, err := libpqCommandURL(connURL, database)
+	if err != nil {
+		return PGCommand{}, err
+	}
+	return PGCommand{Args: []string{"psql", raw, "-X", "-q", "-v", "ON_ERROR_STOP=0", "-f", file}, Password: password}, nil
+}
+
+// PrivilegesTOCList keeps only the privilege entries of a pg_restore -l
+// listing.
+func PrivilegesTOCList(toc string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(toc, "\n") {
+		if strings.HasPrefix(line, ";") || !tocDescribes(line, "ACL ") && !tocDescribes(line, "DEFAULT ACL ") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+var missingRoleRE = regexp.MustCompile(`ERROR:  role ".*" does not exist$`)
+
+// PrivilegeErrors returns the errors in the stderr of a PsqlScript run, apart
+// from grants to roles that no longer exist.
+func PrivilegeErrors(stderr string) error {
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, "ERROR:  ") && !missingRoleRE.MatchString(line) {
+			lines = append(lines, line[strings.Index(line, "ERROR:  "):])
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	if len(lines) > 3 {
+		lines = append(lines[:3], fmt.Sprintf("and %d more", len(lines)-3))
+	}
+	return fmt.Errorf("%s", strings.Join(lines, "; "))
 }
 
 // RestoreTOCList drops the EXTENSION entries and their comments from a
