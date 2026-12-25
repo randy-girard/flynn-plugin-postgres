@@ -90,6 +90,7 @@ func (h *handler) upgradeOptions(mode postgres.ReplicationMode, runtime string) 
 		Mode:         mode,
 		Runtime:      runtime,
 		AfterFollow:  h.afterFollow(),
+		Switch:       h.upgradeSwitch,
 		AfterPromote: h.afterPromote(),
 		AfterDrop:    h.afterDrop(),
 		AfterReplace: h.afterReplace(),
@@ -106,6 +107,8 @@ func (h *handler) imageRefreshOptions(inst *postgres.Instance) postgres.UpgradeO
 	return opts
 }
 
+// afterPromote moves the attached apps when upgradeSwitch has made the copy
+// the primary.
 func (h *handler) afterPromote() func(*postgres.PromoteResult) error {
 	return func(res *postgres.PromoteResult) error {
 		if h == nil || !h.live() || res == nil || res.Promoted == nil {
@@ -116,20 +119,6 @@ func (h *handler) afterPromote() func(*postgres.PromoteResult) error {
 			fromApp = res.PreviousLeader.App
 		}
 		h.emitTopology(postgres.CodeReplicaReady, res.Promoted, fromApp, toApp, "")
-		if res.PreviousLeader != nil {
-			if _, err := h.adoptInstanceName(res.PreviousLeader, res.Promoted); err != nil {
-				if h.log != nil {
-					h.log.Error("upgrade adopt resource name", "from", fromApp, "to", res.Promoted.App, "err", err)
-				}
-				return err
-			}
-		}
-		if err := h.promoteIsolatedJob(res.Promoted); err != nil {
-			if h.log != nil {
-				h.log.Error("upgrade after-promote stamp", "app", res.Promoted.App, "err", err)
-			}
-			return err
-		}
 		h.emitTopology(postgres.CodePromoted, res.Promoted, fromApp, toApp, "")
 		if res.PreviousLeader != nil {
 			h.emitTopology(postgres.CodeDeposed, res.PreviousLeader, fromApp, toApp, "")

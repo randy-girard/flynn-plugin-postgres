@@ -47,6 +47,9 @@ func (s *Store) SetLiveProgress(fn LiveProgressFunc) {
 func (s *Store) Progress(id string) (ReplicaProgress, error) {
 	s.mu.Lock()
 	inst := s.lookupLocked(id)
+	if inst != nil {
+		inst = inst.snapshot()
+	}
 	live := s.liveProgress
 	s.mu.Unlock()
 	if inst == nil {

@@ -40,7 +40,7 @@ func TestAdoptAppNameFailureLeavesTLSCAUnchanged(t *testing.T) {
 	f.releases["new"].Env = map[string]string{postgres.EnvTLSServerCert: "old-cert", postgres.EnvTLSCACert: "old-ca"}
 	next.TLSCA = "old-ca"
 	f.failSet = true
-	if _, err := adoptAppName(f, prev, next); err == nil {
+	if _, err := adoptAppName(f, instanceAdoption(), prev, next); err == nil {
 		t.Fatal("expected error")
 	}
 	if next.TLSCA != "old-ca" || next.App != "temp-2" || prev.App != "orig-1" {

@@ -65,16 +65,16 @@ func (h *handler) adoptInstanceName(previous, next *postgres.Instance) (string, 
 	if h == nil || h.client == nil || previous == nil || next == nil {
 		return "", nil
 	}
-	return adoptAppName(h.client, previous, next)
+	return adoptAppName(h.client, instanceAdoption(), previous, next)
 }
 
-// adoptAppName runs pluginkit.Adoption.Adopt. previous and next change only
-// on success; any error undoes every step.
-func adoptAppName(c pluginkit.AppController, previous, next *postgres.Instance) (string, error) {
+// adoptAppName runs ad.Adopt. previous and next change only on success; any
+// error undoes every step.
+func adoptAppName(c pluginkit.AppController, ad pluginkit.Adoption, previous, next *postgres.Instance) (string, error) {
 	if c == nil || previous == nil || next == nil {
 		return "", nil
 	}
-	retired, adopted, err := instanceAdoption().Adopt(c,
+	retired, adopted, err := ad.Adopt(c,
 		pluginkit.Identity{App: previous.App, ServiceHost: previous.ServiceHost, TLSCA: previous.TLSCA},
 		pluginkit.Identity{App: next.App, ServiceHost: next.ServiceHost, TLSCA: next.TLSCA})
 	if err != nil || retired == "" {

@@ -234,7 +234,8 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 // autoFailoverGrace, but only through the verified promote (DATA-03) and
 // only when fol has replayed the WAL position the primary had when it was
 // last seen running (NEW-33). With no such sighting it waits and logs once:
-// pg:promote --force is the operator's way out.
+// pg:promote --force is the operator's way out. An upgrade or a manual promote
+// stops the primary itself, in this or the other API process.
 func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instance) {
 	if h == nil || h.store == nil || down == nil || fol == nil {
 		return
@@ -253,6 +254,10 @@ func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instanc
 	now := h.now()
 	downFor := down.observeDown(fol.ID, now)
 	if downFor < autoFailoverGrace {
+		return
+	}
+	if h.switchRunning(leader.App) {
+		down.forget(fol.ID)
 		return
 	}
 	ref := stopped

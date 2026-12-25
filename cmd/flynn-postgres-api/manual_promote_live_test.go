@@ -85,7 +85,8 @@ func (r *promoteRig) index(op string) int {
 	return -1
 }
 
-// promoteCtl is the controller: apps, releases, formations and jobs.
+// promoteCtl is the controller: apps, releases, formations and jobs. The maps
+// have the first name of the app as key; its ID is id-<key>.
 type promoteCtl struct {
 	controller.Client
 	rig      *promoteRig
@@ -109,19 +110,88 @@ func (c *promoteCtl) addApp(name string, env map[string]string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.n++
-	app := &ct.App{ID: name, Name: name}
-	rel := &ct.Release{ID: "rel-" + name + "-" + strconv.Itoa(c.n), AppID: name, Env: env, Processes: map[string]ct.ProcessType{postgres.ProcessName: {}}}
+	app := &ct.App{ID: "id-" + name, Name: name}
+	rel := &ct.Release{ID: "rel-" + name + "-" + strconv.Itoa(c.n), AppID: name, Env: env, Processes: map[string]ct.ProcessType{postgres.ProcessName: {Service: name}}}
 	c.apps[name] = app
 	c.releases[rel.ID] = rel
 	c.current[name] = rel.ID
 	c.scale[name] = map[string]int{rel.ID: 1}
 }
 
-func (c *promoteCtl) GetApp(name string) (*ct.App, error) {
+// key finds an app by its ID or its current name.
+func (c *promoteCtl) key(ref string) string {
+	for key, a := range c.apps {
+		if a.ID == ref || a.Name == ref {
+			return key
+		}
+	}
+	return ref
+}
+
+// serving is the key of the app whose job registers as service name.
+func (c *promoteCtl) serving(name string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if a := c.apps[name]; a != nil {
-		return a, nil
+	var found []string
+	for app, rels := range c.scale {
+		for rel, n := range rels {
+			if n > 0 && c.releases[rel].Processes[postgres.ProcessName].Service == name {
+				found = append(found, app)
+			}
+		}
+	}
+	if len(found) > 1 {
+		c.rig.t.Errorf("%v all serve as %s", found, name)
+	}
+	if len(found) == 1 {
+		return found[0]
+	}
+	return "nobody serves " + name
+}
+
+func copyApp(a *ct.App) *ct.App {
+	cp := *a
+	cp.Meta = cloneEnv(a.Meta)
+	return &cp
+}
+
+func (c *promoteCtl) GetApp(ref string) (*ct.App, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if a := c.apps[c.key(ref)]; a != nil {
+		return copyApp(a), nil
+	}
+	return nil, controller.ErrNotFound
+}
+
+func (c *promoteCtl) UpdateApp(app *ct.App) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, a := range c.apps {
+		if a.ID != app.ID && a.Name == app.Name {
+			return errors.New("name taken")
+		}
+	}
+	c.apps[c.key(app.ID)] = copyApp(app)
+	return nil
+}
+
+func (c *promoteCtl) UpdateAppMeta(app *ct.App) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := c.apps[c.key(app.ID)]
+	if a == nil {
+		return controller.ErrNotFound
+	}
+	a.Meta = cloneEnv(app.Meta)
+	return nil
+}
+
+func (c *promoteCtl) GetFormation(app, rel string) (*ct.Formation, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n, ok := c.scale[c.key(app)][rel]; ok {
+		return &ct.Formation{Processes: map[string]int{postgres.ProcessName: n}}, nil
 	}
 	return nil, controller.ErrNotFound
 }
@@ -129,7 +199,7 @@ func (c *promoteCtl) GetApp(name string) (*ct.App, error) {
 func (c *promoteCtl) GetAppRelease(app string) (*ct.Release, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	id := c.current[app]
+	id := c.current[c.key(app)]
 	if id == "" {
 		return nil, controller.ErrNotFound
 	}
@@ -144,6 +214,7 @@ func (c *promoteCtl) GetAppRelease(app string) (*ct.Release, error) {
 
 func (c *promoteCtl) CreateRelease(app string, rel *ct.Release) error {
 	c.mu.Lock()
+	app = c.key(app)
 	if err := c.failRelease[app]; err != nil {
 		c.mu.Unlock()
 		return err
@@ -160,7 +231,7 @@ func (c *promoteCtl) CreateRelease(app string, rel *ct.Release) error {
 
 func (c *promoteCtl) SetAppRelease(app, id string) error {
 	c.mu.Lock()
-	c.current[app] = id
+	c.current[c.key(app)] = id
 	c.mu.Unlock()
 	return nil
 }
@@ -168,6 +239,7 @@ func (c *promoteCtl) SetAppRelease(app, id string) error {
 func (c *promoteCtl) ScaleAppRelease(app, id string, opts ct.ScaleOptions) error {
 	n := opts.Processes[postgres.ProcessName]
 	c.mu.Lock()
+	app = c.key(app)
 	if c.scale[app] == nil {
 		c.scale[app] = map[string]int{}
 	}
@@ -200,7 +272,7 @@ func (c *promoteCtl) JobList(app string) ([]*ct.Job, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []*ct.Job
-	for id, n := range c.scale[app] {
+	for id, n := range c.scale[c.key(app)] {
 		if n > 0 {
 			out = append(out, &ct.Job{ReleaseID: id, State: ct.JobStateUp})
 		}
@@ -236,7 +308,21 @@ func (c *promoteCtl) ResourceListAll() ([]*ct.Resource, error) {
 	return out, nil
 }
 func (c *promoteCtl) ResourceList(string) ([]*ct.Resource, error) { return c.ResourceListAll() }
-func (c *promoteCtl) DeleteApp(string) (*ct.AppDeletion, error)   { return nil, nil }
+func (c *promoteCtl) DeleteApp(ref string) (*ct.AppDeletion, error) {
+	c.mu.Lock()
+	id := c.key(ref)
+	app := c.apps[id]
+	if app != nil {
+		delete(c.apps, id)
+		delete(c.scale, id)
+	}
+	c.mu.Unlock()
+	if app == nil {
+		return nil, controller.ErrNotFound
+	}
+	c.rig.op("delete %s", app.Name)
+	return nil, nil
+}
 func (c *promoteCtl) PutResource(r *ct.Resource) error {
 	c.mu.Lock()
 	for i, have := range c.resources {
@@ -262,6 +348,7 @@ func (c *promoteCtl) GetRelease(id string) (*ct.Release, error) {
 }
 func (c *promoteCtl) DeployAppRelease(app, id string, _ <-chan struct{}) error {
 	c.mu.Lock()
+	app = c.key(app)
 	err := c.failDeploy[app]
 	if err == nil {
 		c.current[app] = id
@@ -293,10 +380,10 @@ func (c *promoteCtl) AppList() ([]*ct.App, error) {
 		return nil, nil
 	}
 	var out []*ct.App
-	for name, a := range c.apps {
-		cp := *a
-		cp.ReleaseID = c.current[name]
-		out = append(out, &cp)
+	for id, a := range c.apps {
+		cp := copyApp(a)
+		cp.ReleaseID = c.current[id]
+		out = append(out, cp)
 	}
 	return out, nil
 }
@@ -305,7 +392,7 @@ func (c *promoteCtl) GetProvider(string) (*ct.Provider, error) { return nil, con
 func (c *promoteCtl) runningRelease(app string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for id, n := range c.scale[app] {
+	for id, n := range c.scale[c.key(app)] {
 		if n > 0 {
 			return id
 		}
@@ -380,7 +467,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	manualPoll = 10 * time.Millisecond
 	waitInstanceReady = func(string, time.Duration) error { return nil }
 	runSQL = func(connURL, query string) (string, error) {
-		app := appFromURL(connURL)
+		app := rig.ctl.serving(appFromURL(connURL))
 		n := rig.node(app)
 		rig.mu.Lock()
 		defer rig.mu.Unlock()

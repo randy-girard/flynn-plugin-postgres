@@ -28,10 +28,10 @@ func TestUpgradeFollowsWaitsAndPromotes(t *testing.T) {
 	if res.Promoted.ReadOnly || res.Promoted.Role != RolePrimary {
 		t.Fatalf("promoted: %+v", res.Promoted)
 	}
-	if res.PreviousLeader.App != leader.App {
-		t.Fatal("old leader resource was removed")
+	if res.PreviousLeader.App != leader.App || res.PreviousLeader.Role != RoleDeposed {
+		t.Fatalf("previous: %+v", res.PreviousLeader)
 	}
-	rewritten, err := s.EnvForApp(leader.ID, "shop")
+	rewritten, err := s.EnvForApp(res.Promoted.ID, "shop")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,5 +370,187 @@ func TestUpgradeSyncsAdoptedNamesIntoStore(t *testing.T) {
 	nfCur, err := s.Get(res.ReplacedFollowers[0].New.ID)
 	if err != nil || nfCur.App != res.ReplacedFollowers[0].New.App {
 		t.Fatalf("store follower app %q, want %q (err=%v)", nfCur.App, res.ReplacedFollowers[0].New.App, err)
+	}
+}
+
+// DATA-21: the store kept the old primary, renamed <name>-retired1, as a
+// second instance of the resource, so addons:destroy could delete it in place
+// of the live one.
+func TestUpgradeForgetsOrRetiresPreviousLeader(t *testing.T) {
+	for _, drop := range []bool{false, true} {
+		s := NewStore()
+		leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dropped []string
+		res, err := s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+			DropPrevious: drop,
+			AfterDrop:    func(old *Instance) error { dropped = append(dropped, old.App); return nil },
+			Switch: func(fol, previous *Instance) error {
+				previous.App += "-retired1"
+				fol.App, fol.ServiceHost, fol.TLSCA = leader.App, leader.ServiceHost, "new-ca"
+				// The watch forgets an instance whose app name is gone.
+				s.Forget(fol.ID)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if all := s.All(); len(all) != 1 || all[0].ID != res.Promoted.ID {
+			t.Fatalf("drop=%v: store has %+v", drop, all)
+		}
+		cur, err := s.Get(leader.App)
+		if err != nil || cur.Role != RolePrimary || cur.TLSCA != "new-ca" || len(cur.Attachments) != 1 || cur.Attachments[0].App != "shop" {
+			t.Fatalf("drop=%v: %+v %v", drop, cur, err)
+		}
+		want := 0
+		if drop {
+			want = 1
+		}
+		if len(dropped) != want || drop && dropped[0] != leader.App+"-retired1" {
+			t.Fatalf("drop=%v: dropped %v", drop, dropped)
+		}
+	}
+}
+
+// The caller of the upgrade polls the task by the resource it asked for, and
+// the API allows this only for a resource of the caller.
+func TestUpgradeTaskFollowsTheResource(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.StartUpgrade(leader.ID, UpgradeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); !task.done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("task %+v", task)
+		}
+		if task, err = s.GetTask(task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur, err := s.Get(task.Target)
+	if err != nil || cur.Role != RolePrimary || cur.ID == leader.ID {
+		t.Fatalf("target %s: %+v %v", task.Target, cur, err)
+	}
+	if last := s.LatestUpgrade(cur.ID); last == nil || last.ID != task.ID || last.Status != TaskDone {
+		t.Fatalf("latest upgrade %+v", last)
+	}
+}
+
+// DATA-21: a failure of the switch leaves the old primary as it was.
+func TestUpgradeAfterPromoteFailureRestoresRoles(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID, AutoFailover: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dropped, copyApp string
+	_, err = s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+		Switch:       func(fol, _ *Instance) error { copyApp = fol.App; return errors.New("not writable") },
+		AfterPromote: func(*PromoteResult) error { t.Error("promoted"); return nil },
+		AfterDrop:    func(old *Instance) error { dropped = old.App; return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "not writable") {
+		t.Fatalf("err %v", err)
+	}
+	if copyApp == "" || dropped != copyApp {
+		t.Fatalf("copy %q dropped %q", copyApp, dropped)
+	}
+	cur, err := s.Get(leader.ID)
+	if err != nil || cur.Role != leader.Role || cur.ReadOnly || cur.LeaderID != "" || len(cur.Followers) != 1 {
+		t.Fatalf("leader %+v %v", cur, err)
+	}
+	if fol, err := s.Get(replica.ID); err != nil || !fol.AutoFailover || fol.LeaderID != leader.ID {
+		t.Fatalf("follower %+v %v", fol, err)
+	}
+}
+
+// After the switch the new primary serves, so a failure fails the task but
+// does not leave the followers with the old one.
+func TestUpgradeFailureAfterTheSwitchKeepsTheNewPrimary(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fols []*Instance
+	for _, auto := range []bool{true, false} {
+		fol, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID, AutoFailover: auto})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fols = append(fols, fol)
+	}
+	var promoted string
+	copies := 0
+	_, err = s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+		DropPrevious: true,
+		AfterFollow: func(fol *Instance) error {
+			if copies++; fol.AutoFailover {
+				return errors.New("no room for a replica")
+			}
+			return nil
+		},
+		AfterPromote: func(p *PromoteResult) error { promoted = p.Promoted.ID; return errors.New("shop did not deploy") },
+		AfterDrop: func(old *Instance) error {
+			if old.ID == leader.ID {
+				t.Error("deleted the old primary after a failure")
+			}
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "is upgraded and serves") || !strings.Contains(err.Error(), "shop did not deploy") || !strings.Contains(err.Error(), "no room for a replica") {
+		t.Fatalf("err %v", err)
+	}
+	if copies != 3 {
+		t.Fatalf("%d copies started, want the primary's and two followers'", copies)
+	}
+	cur, err := s.Get(promoted)
+	if err != nil || cur.Role != RolePrimary || cur.ReadOnly || len(cur.Followers) != 2 {
+		t.Fatalf("primary %+v %v", cur, err)
+	}
+	if _, err := s.Get(leader.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old primary still in the store: %v", err)
+	}
+	if auto, err := s.Get(fols[0].ID); err != nil || !auto.AutoFailover || auto.LeaderID != promoted {
+		t.Fatalf("the follower that was not replaced: %+v %v", auto, err)
+	}
+	if _, err := s.Get(fols[1].ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("replaced follower still in the store: %v", err)
+	}
+}
+
+func TestUpgradeKeepsPlatformReplicasAndPendingReplicas(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ProvisionTrusted(ProvisionRequest{Tenant: "shop", Follow: leader.ID, PlatformReplica: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReplicaPending(leader.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Upgrade(context.Background(), leader.ID, UpgradeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reps := s.PlatformReplicas(); len(reps) != 1 || reps[0].LeaderID != res.Promoted.ID {
+		t.Fatalf("platform replicas %+v", reps)
+	}
+	if cur, err := s.Get(res.Promoted.ID); err != nil || !cur.ReplicaPending {
+		t.Fatalf("%+v %v", cur, err)
 	}
 }

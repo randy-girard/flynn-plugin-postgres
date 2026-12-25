@@ -17,6 +17,9 @@ var (
 	// primary's current WAL position. pg:wait is the long wait; a promote
 	// of a follower that is still behind after this is refused.
 	manualCatchupTimeout = 20 * time.Second
+	// upgradeCatchupTimeout is the same for an upgrade. The copy took long to
+	// make, and the primary still serves.
+	upgradeCatchupTimeout = 2 * time.Minute
 	// manualVerifyTimeout is how long the restarted job has to come up
 	// out of recovery and accept a write.
 	manualVerifyTimeout = 3 * time.Minute
@@ -127,7 +130,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		}
 		target, haveTarget = opts.Target, true
 	} else {
-		target, haveTarget, err = h.followerCaughtUp(fol, leader, opts.Force)
+		target, haveTarget, err = h.followerCaughtUp(fol, leader, opts.Force, manualCatchupTimeout)
 		if err != nil {
 			return nil, err
 		}
@@ -138,6 +141,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	var leaderPrev *ct.Release
 	fenced := false
 	{
+		defer h.markSwitch(leader.App)()
 		leaderPrev, _ = h.client.GetAppRelease(leader.App)
 		if err := h.fenceIsolatedApp(leader.App); err != nil {
 			return nil, fmt.Errorf("promote refused: could not stop the current primary %s: %w; nothing was changed", leader.App, err)
@@ -373,7 +377,7 @@ func (h *handler) finishedElsewhere(inst *postgres.Instance) (string, bool) {
 
 // followerCaughtUp reads the primary's WAL position and waits until the
 // follower is a standby that has replayed it.
-func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool) (int64, bool, error) {
+func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool, timeout time.Duration) (int64, bool, error) {
 	target, ok := readPrimaryWAL(leader.MaintenanceURL())
 	if !ok {
 		if !force {
@@ -391,7 +395,7 @@ func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool) (
 		}
 		return 0, false, nil
 	}
-	deadline := time.Now().Add(manualCatchupTimeout)
+	deadline := time.Now().Add(timeout)
 	last := ""
 	for {
 		recovering, replay, fok := readReplicaRecovery(fol.MaintenanceURL())
@@ -406,7 +410,7 @@ func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool) (
 			last = fmt.Sprintf("%d bytes behind (replayed %d of %d)", target-replay, replay, target)
 		}
 		if time.Now().After(deadline) {
-			return 0, false, fmt.Errorf("promote refused: follower %s is %s primary %s after %s; run pg:wait %s and retry. Nothing was changed", fol.App, last, leader.App, manualCatchupTimeout, fol.App)
+			return 0, false, fmt.Errorf("promote refused: follower %s is %s primary %s after %s; run pg:wait %s and retry. Nothing was changed", fol.App, last, leader.App, timeout, fol.App)
 		}
 		time.Sleep(manualPoll)
 	}

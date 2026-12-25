@@ -199,10 +199,35 @@ then records it; if the check fails it stays a follower. The upstream is not
 touched, and the copy no longer receives its writes.
 
 There is no in-place resize or upgrade. `flynn pg:upgrade` (and dashboard
-Upgrade) uses logical replication, promotes a new primary, then recreates
-each follower against that primary. The new follower takes over the old
-follower's name and is scaled back up to its original process count; if the
-switch fails, both apps are restored to their previous names and scale.
+Upgrade) copies the primary, switches to the copy, then recreates each
+follower against it. The primary serves while the copy is made. The switch:
+
+1. Wait up to 2 minutes until the copy has replayed the primary's WAL position.
+2. Stop the primary and wait until the copy has applied all it received, so no
+   write the primary acknowledged is lost.
+3. Rename the old app to `<name>-retired1` and restart the copy as a primary
+   under the original name.
+4. Check within 3 minutes that it left recovery and accepts a write.
+
+If a step fails, the names go back, the old primary is started again, the copy
+is deleted, and the task fails with the reason. After step 4 the new primary
+stays: when an app then does not deploy, or a follower cannot be recreated, the
+rest still runs, and the task fails and names each problem. While a switch
+runs (or a manual promote), automatic failover leaves the stopped primary
+alone. If the API process dies in the middle, automatic failover takes over
+after 10 minutes; without an auto-failover follower, start the old app again by
+hand.
+
+The retired app stays stopped with its data for 7 days, then the plugin deletes
+it. Destroying the resource deletes it too. To free its disk earlier, run
+`flynn -a <name>-retired1 delete`. Do not scale it up: it would register under
+the name of the new primary. An image refresh
+(`pg:maintenance`) switches in the same way, and deletes the old primary at the
+end instead.
+
+A new follower takes over the old follower's name and is scaled back up to its
+original process count; if that switch fails, both apps are restored to their
+previous names and scale.
 Runtime sizing is a name string; an upgrade of a custom-sized instance keeps its CPU and memory (from the old release).
 The old primary is deleted only when no other app still points at it, checked
 by the shared `flynn/pkg/datastoreguard` (also used by the orphan follower

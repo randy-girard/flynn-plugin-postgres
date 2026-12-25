@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -40,18 +42,26 @@ type Task struct {
 // UpgradeOptions selects replication mode and optional hooks after a follower
 // resource exists (live clusters start the isolated job) or an old follower is dropped.
 type UpgradeOptions struct {
-	Mode         ReplicationMode
-	Runtime      string
-	Timeout      time.Duration
-	AfterFollow  func(*Instance) error
+	Mode        ReplicationMode
+	Runtime     string
+	Timeout     time.Duration
+	AfterFollow func(*Instance) error
+	// Switch moves the running jobs: it stops leader, makes fol the primary
+	// under leader's name and verifies it. It then changes App, ServiceHost
+	// and TLSCA of both. After an error leader serves as before, and the
+	// upgrade drops fol (DATA-21).
+	Switch func(fol, leader *Instance) error
+	// AfterPromote runs when the new primary is recorded. Its error fails the
+	// task, but the new primary stays and the followers are still recreated.
 	AfterPromote func(*PromoteResult) error
 	AfterDrop    func(*Instance) error
 	// AfterReplace rewrites tenant attachments from an old follower onto the
 	// new replica, then drops the old isolated app. If nil, AfterDrop is used.
 	AfterReplace func(old, nf *Instance) error
 	// DropPrevious deletes the old primary after the new one is serving and
-	// attachments have been rewritten. Image refresh uses this so plugin:update
-	// does not leave two writables. Engine upgrades leave the old app scaled to 0.
+	// attachments have been rewritten. Image refresh uses this. An engine
+	// upgrade leaves the old app, stopped and renamed <name>-retired1, for the
+	// reaper (pluginkit.RetiredGrace).
 	DropPrevious bool
 }
 
@@ -236,10 +246,11 @@ func (s *Store) StartUpgrade(id string, opts UpgradeOptions) (*Task, error) {
 	s.upgradeByLeader[leader.ID] = task.ID
 	leaderID := leader.ID
 	nFollowers := len(s.followerIDsLocked(leader))
+	taskID, started := task.ID, task.snapshot()
 	s.mu.Unlock()
 
-	go s.runUpgrade(leaderID, task.ID, opts, nFollowers)
-	return task.snapshot(), nil
+	go s.runUpgrade(leaderID, taskID, opts, nFollowers)
+	return started, nil
 }
 
 func (s *Store) runUpgrade(leaderID, taskID string, opts UpgradeOptions, nFollowers int) {
@@ -300,7 +311,8 @@ func (s *Store) followerIDsLocked(leader *Instance) []string {
 
 // Upgrade promotes a new primary on the current image, then recreates each
 // existing follower so it replicates from the new primary. Followers are never
-// promoted. The old primary remains as its own resource.
+// promoted. The new primary takes the place of the old one, which the store
+// forgets.
 func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*UpgradeResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -316,7 +328,10 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 		return nil, ErrNotPrimary
 	}
 	leaderID := leader.ID
-	oldFollowers := append([]string(nil), s.followerIDsLocked(leader)...)
+	var oldFollowers []*Instance
+	for _, fid := range s.followerIDsLocked(leader) {
+		oldFollowers = append(oldFollowers, s.findLocked(fid).snapshot())
+	}
 	mode := opts.Mode
 	if mode == "" {
 		mode = ModeLogical
@@ -346,100 +361,159 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 		return nil, err
 	}
 	s.markUpgrade(leaderID, TaskPromoting, "", fol.ID)
-	promo, err := s.Promote(fol.ID)
-	if err != nil {
-		s.dropUpgradeFollower(fol, opts)
-		return nil, err
-	}
-	newPrimary := promo.Promoted
-	if opts.DropPrevious && promo.PreviousLeader != nil {
-		s.mu.Lock()
-		if old := s.lookupLocked(promo.PreviousLeader.ID); old != nil {
-			old.Role = RoleDeposed
-			old.ReadOnly = true
-			old.LeaderID = newPrimary.ID
-			promo.PreviousLeader = old.snapshot()
+	if opts.Switch != nil {
+		previous, err := s.Get(leaderID)
+		if err == nil {
+			err = opts.Switch(fol, previous)
 		}
-		s.mu.Unlock()
-	}
-	if opts.AfterPromote != nil {
-		if err := opts.AfterPromote(promo); err != nil {
+		if err != nil {
+			s.dropUpgradeFollower(fol, opts)
 			return nil, err
 		}
+		s.recordSwitch(fol, previous)
+	}
+	promo, err := s.Switchover(fol.ID)
+	if err != nil {
+		if opts.Switch == nil {
+			s.dropUpgradeFollower(fol, opts)
+		}
+		return nil, err
+	}
+	newPrimary, previous := promo.Promoted, promo.PreviousLeader
+	s.succeed(previous, newPrimary)
+	defer s.Forget(previous.ID)
+	// The new primary serves. A failure from here on does not stop the rest.
+	var errs []error
+	if opts.AfterPromote != nil {
+		if err := opts.AfterPromote(promo); err != nil {
+			errs = append(errs, err)
+		}
 		s.syncAdoptedName(newPrimary)
-		s.syncAdoptedName(promo.PreviousLeader)
+		s.syncAdoptedName(previous)
 	}
 	res := &UpgradeResult{
 		Follower:       fol,
 		Promoted:       newPrimary,
-		PreviousLeader: promo.PreviousLeader,
+		PreviousLeader: previous,
 		Rewritten:      promo.Rewritten,
 	}
 	if len(oldFollowers) > 0 {
 		s.markUpgrade(leaderID, TaskReplacingFollowers, "", fol.ID)
 	}
-	for _, oldID := range oldFollowers {
-		old, err := s.Get(oldID)
-		if err != nil {
-			return nil, err
+	for _, old := range oldFollowers {
+		if err := s.replaceUpgradeFollower(ctx, old, newPrimary.ID, runtime, opts, res); err != nil {
+			errs = append(errs, fmt.Errorf("replace follower %s: %w", old.App, err))
 		}
-		followRuntime := old.Runtime
-		if runtime != "" {
-			followRuntime = runtime
-		}
-		auto := old.AutoFailover
-		s.mu.Lock()
-		if cur := s.lookupLocked(oldID); cur != nil {
-			cur.AutoFailover = false
-		}
-		s.mu.Unlock()
-		nf, _, err := s.ProvisionTrusted(ProvisionRequest{
-			Follow:         newPrimary.ID,
-			Mode:           ModeStreaming,
-			Runtime:        followRuntime,
-			AutoFailover:   auto,
-			Tenant:         old.Tenant,
-			ReaderUser:     old.ReaderUser,
-			ReaderPassword: old.ReaderPassword,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if opts.AfterFollow != nil {
-			if err := opts.AfterFollow(nf); err != nil {
-				s.dropUpgradeFollower(nf, opts)
-				return nil, err
-			}
-		}
-		if err := s.Wait(ctx, nf.ID); err != nil {
-			s.dropUpgradeFollower(nf, opts)
-			return nil, err
-		}
-		if opts.AfterReplace != nil {
-			if err := opts.AfterReplace(old, nf); err != nil {
-				return nil, err
-			}
-			s.syncAdoptedName(nf)
-		} else if opts.AfterDrop != nil {
-			if err := opts.AfterDrop(old); err != nil {
-				return nil, err
-			}
-		}
-		s.Forget(old.ID)
-		res.ReplacedFollowers = append(res.ReplacedFollowers, FollowerReplace{Old: old, New: nf})
-		res.Dropped = append(res.Dropped, old.App)
 	}
-	if opts.DropPrevious && promo.PreviousLeader != nil {
+	if opts.DropPrevious && len(errs) == 0 {
 		if opts.AfterDrop != nil {
-			if err := opts.AfterDrop(promo.PreviousLeader); err != nil {
+			if err := opts.AfterDrop(previous); err != nil {
 				return nil, err
 			}
 		}
-		s.Forget(promo.PreviousLeader.ID)
-		res.Dropped = append(res.Dropped, promo.PreviousLeader.App)
+		res.Dropped = append(res.Dropped, previous.App)
+	}
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("%s is upgraded and serves, but: %w", newPrimary.App, errors.Join(errs...))
 	}
 	s.markUpgrade(leaderID, TaskDone, "", fol.ID)
 	return res, nil
+}
+
+// replaceUpgradeFollower creates a follower of the new primary for old, a
+// follower as it was before the upgrade. When it fails old stays.
+func (s *Store) replaceUpgradeFollower(ctx context.Context, old *Instance, primaryID, runtime string, opts UpgradeOptions, res *UpgradeResult) (err error) {
+	// A primary has one failover target. old gives this up for its
+	// replacement, and gets it back when there is none.
+	setFailover := func(auto, platform bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if cur := s.lookupLocked(old.ID); cur != nil {
+			cur.AutoFailover, cur.PlatformReplica = auto, platform
+			cur.LeaderID = primaryID
+			s.linkFollowerLocked(cur)
+		}
+	}
+	setFailover(false, false)
+	defer func() {
+		if err != nil {
+			setFailover(old.AutoFailover, old.PlatformReplica)
+		}
+	}()
+	nf, _, err := s.ProvisionTrusted(ProvisionRequest{
+		Follow:          primaryID,
+		Mode:            ModeStreaming,
+		Runtime:         firstNonEmpty(runtime, old.Runtime),
+		AutoFailover:    old.AutoFailover,
+		PlatformReplica: old.PlatformReplica,
+		Tenant:          old.Tenant,
+		ReaderUser:      old.ReaderUser,
+		ReaderPassword:  old.ReaderPassword,
+	})
+	if err != nil {
+		return err
+	}
+	if opts.AfterFollow != nil {
+		if err := opts.AfterFollow(nf); err != nil {
+			s.dropUpgradeFollower(nf, opts)
+			return err
+		}
+	}
+	if err := s.Wait(ctx, nf.ID); err != nil {
+		s.dropUpgradeFollower(nf, opts)
+		return err
+	}
+	if opts.AfterReplace != nil {
+		if err := opts.AfterReplace(old, nf); err != nil {
+			return err
+		}
+		s.syncAdoptedName(nf)
+	} else if opts.AfterDrop != nil {
+		if err := opts.AfterDrop(old); err != nil {
+			return err
+		}
+	}
+	s.Forget(old.ID)
+	res.ReplacedFollowers = append(res.ReplacedFollowers, FollowerReplace{Old: old, New: nf})
+	res.Dropped = append(res.Dropped, old.App)
+	return nil
+}
+
+// recordSwitch stores the names that Switch gave the two instances. While it
+// ran, the watch can have dropped them: their apps had other names.
+func (s *Store) recordSwitch(fol, leader *Instance) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, snap := range []*Instance{leader, fol} {
+		if s.byID[snap.ID] == nil {
+			s.byID[snap.ID] = snap.snapshot()
+		}
+	}
+	s.syncAdoptedNameLocked(leader)
+	s.syncAdoptedNameLocked(fol)
+	s.linkFollowerLocked(s.byID[fol.ID])
+}
+
+// succeed gives the new primary what belongs to the resource, not to the old
+// instance: the attachments, a pending replica and the upgrade task.
+func (s *Store) succeed(previous, next *Instance) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, cur := s.byID[previous.ID], s.byID[next.ID]
+	if old == nil || cur == nil {
+		return
+	}
+	cur.Attachments = append(cur.Attachments, old.Attachments...)
+	cur.ReplicaPending = cur.ReplicaPending || old.ReplicaPending
+	s.ensureTaskMaps()
+	if tid := s.upgradeByLeader[old.ID]; tid != "" {
+		s.upgradeByLeader[cur.ID] = tid
+		if task := s.tasks[tid]; task != nil {
+			task.Target = cur.ID
+		}
+	}
+	next.Attachments = append([]Attachment(nil), cur.Attachments...)
+	next.ReplicaPending = cur.ReplicaPending
 }
 
 // dropUpgradeFollower removes a replica this upgrade created and did not
@@ -463,7 +537,7 @@ func (s *Store) markUpgrade(leaderID, status, errMsg, followerID string) {
 	}
 }
 
-// syncAdoptedName copies the app name and service host a hook gave a snapshot
+// syncAdoptedName copies the app name, service host and CA a hook gave a snapshot
 // back into the store. A name adoption renames the live app, so replicas
 // started afterwards must follow the adopted service, not the temporary one.
 func (s *Store) syncAdoptedName(snap *Instance) {
@@ -472,6 +546,10 @@ func (s *Store) syncAdoptedName(snap *Instance) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncAdoptedNameLocked(snap)
+}
+
+func (s *Store) syncAdoptedNameLocked(snap *Instance) {
 	cur := s.byID[snap.ID]
 	if cur == nil {
 		return
@@ -481,5 +559,8 @@ func (s *Store) syncAdoptedName(snap *Instance) {
 	}
 	if host := strings.TrimSpace(snap.ServiceHost); host != "" {
 		cur.ServiceHost = host
+	}
+	if ca := strings.TrimSpace(snap.TLSCA); ca != "" {
+		cur.TLSCA = snap.TLSCA
 	}
 }

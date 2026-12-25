@@ -43,7 +43,7 @@ func TestAdoptAppNameKeepsOriginalResourceName(t *testing.T) {
 	}
 	prev := &postgres.Instance{App: original.Name, ServiceHost: "leader." + original.Name + ".discoverd"}
 	next := &postgres.Instance{App: temp.Name, ServiceHost: "leader." + temp.Name + ".discoverd"}
-	retired, err := adoptAppName(c, prev, next)
+	retired, err := adoptAppName(c, instanceAdoption(), prev, next)
 	if err != nil {
 		t.Fatal(err)
 	}

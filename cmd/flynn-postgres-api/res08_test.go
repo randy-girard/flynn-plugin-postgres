@@ -93,7 +93,7 @@ func res08Setup() (*res08Adopter, *postgres.Instance, *postgres.Instance) {
 // rewritten release, otherwise the instance has zero processes.
 func TestAdoptAppNameRestartsReplacement(t *testing.T) {
 	f, prev, next := res08Setup()
-	if _, err := adoptAppName(f, prev, next); err != nil {
+	if _, err := adoptAppName(f, instanceAdoption(), prev, next); err != nil {
 		t.Fatal(err)
 	}
 	last := f.scaled[len(f.scaled)-1]
@@ -105,7 +105,7 @@ func TestAdoptAppNameRestartsReplacement(t *testing.T) {
 func TestAdoptAppNameRestoresOriginalProcessCounts(t *testing.T) {
 	f, prev, next := res08Setup()
 	f.formations = map[string]*ct.Formation{"new": {Processes: map[string]int{postgres.ProcessName: 3}}}
-	if _, err := adoptAppName(f, prev, next); err != nil {
+	if _, err := adoptAppName(f, instanceAdoption(), prev, next); err != nil {
 		t.Fatal(err)
 	}
 	last := f.scaled[len(f.scaled)-1]
@@ -117,7 +117,7 @@ func TestAdoptAppNameRestoresOriginalProcessCounts(t *testing.T) {
 func TestAdoptAppNameRollsBackOnError(t *testing.T) {
 	f, prev, next := res08Setup()
 	f.failSet = true
-	if _, err := adoptAppName(f, prev, next); err == nil {
+	if _, err := adoptAppName(f, instanceAdoption(), prev, next); err == nil {
 		t.Fatal("expected error")
 	}
 	if prev.App != "orig-1" || next.App != "temp-2" {

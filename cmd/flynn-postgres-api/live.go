@@ -507,8 +507,24 @@ func stampIsolatedRole(c isolatedReleaseClient, inst *postgres.Instance, leader 
 	if err != nil || rel == nil {
 		return err
 	}
+	env := isolatedRoleEnv(inst, rel.Env, leader)
+	if envEqual(rel.Env, env) {
+		return nil
+	}
+	next := *rel
+	next.ID = ""
+	next.Env = env
+	if err := c.CreateRelease(app.ID, &next); err != nil {
+		return err
+	}
+	return c.SetAppRelease(app.ID, next.ID)
+}
+
+// isolatedRoleEnv is a copy of an instance's release env with the markers of
+// inst's role.
+func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *postgres.Instance) map[string]string {
 	env := map[string]string{}
-	for k, v := range rel.Env {
+	for k, v := range relEnv {
 		env[k] = v
 	}
 	applyPostgresIsolatedEnv(inst, env, leader)
@@ -523,16 +539,7 @@ func stampIsolatedRole(c isolatedReleaseClient, inst *postgres.Instance, leader 
 	} else {
 		delete(env, postgres.EnvPlatformReplica)
 	}
-	if envEqual(rel.Env, env) {
-		return nil
-	}
-	next := *rel
-	next.ID = ""
-	next.Env = env
-	if err := c.CreateRelease(app.ID, &next); err != nil {
-		return err
-	}
-	return c.SetAppRelease(app.ID, next.ID)
+	return env
 }
 
 func (h *handler) promoteIsolatedJob(inst *postgres.Instance) error {
@@ -794,6 +801,9 @@ func (h *handler) reapOrphanInstances() {
 		return
 	}
 	deleted, err := reapOrphanPostgresApps(h.client)
+	retired, rerr := retiredReaper.Reap(h.client)
+	deleted = append(deleted, retired...)
+	err = errors.Join(err, rerr)
 	if h.log != nil {
 		if err != nil {
 			h.log.Error("reap orphan postgres apps", "err", err, "deleted", len(deleted))

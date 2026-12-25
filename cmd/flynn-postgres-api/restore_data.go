@@ -85,8 +85,13 @@ func restoreWithinSpace(ctx context.Context, connURL string, cmd postgres.PGComm
 		return err
 	}
 	ctx, stop := context.WithCancelCause(ctx)
-	defer stop(nil)
+	watched := make(chan struct{})
+	defer func() {
+		stop(nil)
+		<-watched
+	}()
 	go func() {
+		defer close(watched)
 		tick := time.NewTicker(restoreSpacePoll)
 		defer tick.Stop()
 		for {

@@ -315,6 +315,7 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 			}
 		}
 		startIsolatedAppDeletion(h.client, inst.App)
+		h.dropRetired(inst.App)
 	}
 	h.store.Forget(inst.ID)
 	if inst.Role == postgres.RoleFollower {
