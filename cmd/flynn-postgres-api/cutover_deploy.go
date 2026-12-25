@@ -145,6 +145,10 @@ func headReleaseID(liveID string, deps []*ct.Deployment) string {
 	return strings.TrimSpace(liveID)
 }
 
+// rewriteReleasePostgresURLs changes only what Flynn put into the tenant's
+// release. applyPostgresResourceEnv and stripTenantPostgresCredentials are for
+// the controller resource row: here they would delete the tenant's own PG*
+// and POSTGRES_* variables.
 func rewriteReleasePostgresURLs(rel *ct.Release, previous, promoted *postgres.Instance) {
 	if rel == nil {
 		return
@@ -152,16 +156,16 @@ func rewriteReleasePostgresURLs(rel *ct.Release, previous, promoted *postgres.In
 	if rel.Env == nil {
 		rel.Env = map[string]string{}
 	}
-	postgres.RewriteAttachmentEnv(rel.Env, previous, promoted)
-	postgres.RewriteReaderLogin(rel.Env, promoted)
-	applyPostgresResourceEnv(promoted, rel.Env, nil)
-	stripTenantPostgresCredentials(rel.Env)
+	if postgres.RewriteTenantEnv(rel.Env, previous, promoted) {
+		setPostgresRoleEnv(promoted, rel.Env, nil)
+		delete(rel.Env, postgres.EnvReaderUser)
+		delete(rel.Env, postgres.EnvReaderPassword)
+	}
 	for name, p := range rel.Processes {
 		if p.Env == nil {
 			continue
 		}
-		postgres.RewriteAttachmentEnv(p.Env, previous, promoted)
-		postgres.RewriteReaderLogin(p.Env, promoted)
+		postgres.RewriteTenantEnv(p.Env, previous, promoted)
 		rel.Processes[name] = p
 	}
 }

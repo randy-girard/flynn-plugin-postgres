@@ -41,6 +41,37 @@ func RewriteAttachmentEnv(env map[string]string, previous, promoted *Instance) {
 	}
 }
 
+// RewriteTenantEnv moves the env of an attached app's release from previous
+// to promoted. The release belongs to the tenant, unlike the controller
+// resource row: only values that name previous change, and nothing the
+// tenant set is deleted or added (DATA-09). It reports whether the release's
+// FLYNN_POSTGRES names one of the two, so the FLYNN_POSTGRES_* markers next
+// to it describe promoted.
+func RewriteTenantEnv(env map[string]string, previous, promoted *Instance) bool {
+	if env == nil || promoted == nil {
+		return false
+	}
+	name, had := env["FLYNN_POSTGRES"]
+	RewriteAttachmentEnv(env, previous, promoted)
+	RewriteReaderLogin(env, promoted)
+	ours := had && name != "" && (name == promoted.App || previous != nil && name == previous.App)
+	if !ours {
+		delete(env, "FLYNN_POSTGRES")
+		if had {
+			env["FLYNN_POSTGRES"] = name
+		}
+	}
+	// Apps attached by an older plugin still have the split host variables.
+	if to := instanceServiceHost(promoted); to != "" && previous != nil {
+		for _, k := range []string{"PGHOST", "POSTGRES_HOST"} {
+			if h := env[k]; h != "" && (h == instanceServiceHost(previous) || h == previous.StableServiceHost()) {
+				env[k] = to
+			}
+		}
+	}
+	return ours
+}
+
 // RewriteReaderLogin replaces inst's own read-only follower login in *_URL
 // values with its instance login once it no longer follows (a switchover
 // made it the primary): apps attached to it can write. Other URLs, and URLs

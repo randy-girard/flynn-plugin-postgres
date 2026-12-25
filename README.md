@@ -149,7 +149,9 @@ a primary; the release alone does not change the running process:
    `Rewritten` lists exactly those attachments, and `pg:promote` prints the
    apps and keys it moved (never the URLs). If a deploy fails, the promote
    reports which app; run `pg:promote <follower>` again to finish (the
-   rest is a no-op).
+   rest is a no-op). In an app's release only values on the old primary's
+   host, and the `FLYNN_POSTGRES*` markers that name it, change. `PG*` and
+   `POSTGRES_*` variables you set yourself stay as they are.
 
 If step 2 or 3 fails, the follower goes back to its previous release as a
 follower and the old primary is started again on its own release; the error

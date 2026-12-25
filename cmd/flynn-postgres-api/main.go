@@ -697,12 +697,21 @@ func applyPostgresResourceEnv(inst *postgres.Instance, env map[string]string, le
 	}
 	delete(env, "POSTGRES_URL")
 	if inst.Role == postgres.RoleFollower {
+		delete(env, "POSTGRES_PRIMARY_URL")
+	}
+	setPostgresRoleEnv(inst, env, leader)
+}
+
+// setPostgresRoleEnv sets the FLYNN_POSTGRES_* markers of inst's role and
+// removes those of its former role. It touches no other variable, so it is
+// safe on a tenant's release.
+func setPostgresRoleEnv(inst *postgres.Instance, env map[string]string, leader *postgres.Instance) {
+	if inst.Role == postgres.RoleFollower {
 		env["FLYNN_POSTGRES_ROLE"] = "follower"
 		// No FLYNN_POSTGRES_PRIMARY_URL here: it carries the leader's app
 		// role login. Only the follower's own release has it
 		// (applyPostgresIsolatedEnv).
 		delete(env, "FLYNN_POSTGRES_PRIMARY_URL")
-		delete(env, "POSTGRES_PRIMARY_URL")
 		leaderApp := ""
 		if leader != nil {
 			leaderApp = strings.TrimSpace(leader.App)

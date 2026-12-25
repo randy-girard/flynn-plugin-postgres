@@ -131,3 +131,117 @@ func TestDeployTenantPostgresEnvKeepsOldPrimaryOnFailure(t *testing.T) {
 		t.Fatal("deploy failure must abort so the old primary is not dropped")
 	}
 }
+
+// DATA-09: a cutover deleted PG* and POSTGRES_* variables the tenant set
+// itself, for example for a database outside Flynn.
+func TestDeployTenantPostgresEnvKeepsUserPGVars(t *testing.T) {
+	prev := &postgres.Instance{App: "postgresql-basin-73690", ServiceHost: "leader.postgresql-basin-73690.discoverd"}
+	next := &postgres.Instance{App: "postgresql-orchid-80127", ServiceHost: "leader.postgresql-orchid-80127.discoverd", Role: postgres.RolePrimary}
+	own := map[string]string{
+		"PGHOST": "db.example.com", "PGPORT": "6432", "PGUSER": "me", "PGPASSWORD": "mine", "PGDATABASE": "legacy", "PGSSLMODE": "verify-full",
+		"POSTGRES_USER": "me", "POSTGRES_PASSWORD": "mine", "POSTGRES_DB": "legacy", "POSTGRES_HOST": "db.example.com", "POSTGRES_PORT": "6432",
+		"POSTGRES_URL":         "postgres://me:mine@db.example.com:6432/legacy",
+		"POSTGRES_PRIMARY_URL": "postgres://me:mine@db.example.com:6432/legacy",
+	}
+	env := map[string]string{
+		"DATABASE_URL":        "postgres://u:p@leader.postgresql-basin-73690.discoverd:5432/db",
+		"FLYNN_POSTGRES":      prev.App,
+		"FLYNN_POSTGRES_ROLE": "primary",
+	}
+	for k, v := range own {
+		env[k] = v
+	}
+	worker := map[string]string{"PGHOST": "worker.example.com", "WORKER_URL": "postgres://u:p@leader.postgresql-basin-73690.discoverd:5432/db"}
+	ctrl := &fakeTenantDeploy{
+		apps: []*ct.App{{ID: "shop", Name: "shop"}},
+		releases: map[string]*ct.Release{"shop": {
+			ID: "live", Env: env, Processes: map[string]ct.ProcessType{"worker": {Env: worker}},
+		}},
+	}
+	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+		t.Fatal(err)
+	}
+	got := ctrl.releases["shop"]
+	for k, v := range own {
+		if got.Env[k] != v {
+			t.Errorf("tenant variable %s is now %q", k, got.Env[k])
+		}
+	}
+	if got.Env["FLYNN_POSTGRES"] != next.App || got.Env["DATABASE_URL"] != "postgres://u:p@leader.postgresql-orchid-80127.discoverd:5432/db" {
+		t.Errorf("attachment not moved: %v", got.Env)
+	}
+	w := got.Processes["worker"].Env
+	if len(w) != 2 || w["PGHOST"] != "worker.example.com" || w["WORKER_URL"] != "postgres://u:p@leader.postgresql-orchid-80127.discoverd:5432/db" {
+		t.Errorf("worker env %v", w)
+	}
+}
+
+// Apps attached before the split variables were dropped still carry them.
+// They follow the database instead of pointing at the stopped primary.
+func TestDeployTenantPostgresEnvMovesSplitHosts(t *testing.T) {
+	prev := &postgres.Instance{App: "postgresql-basin-73690", ServiceHost: "leader.postgresql-basin-73690.discoverd"}
+	next := &postgres.Instance{App: "postgresql-orchid-80127", ServiceHost: "leader.postgresql-orchid-80127.discoverd", Role: postgres.RolePrimary}
+	ctrl := &fakeTenantDeploy{
+		apps: []*ct.App{{ID: "shop", Name: "shop"}},
+		releases: map[string]*ct.Release{"shop": {ID: "live", Env: map[string]string{
+			"PGHOST": "leader.postgresql-basin-73690.discoverd", "PGUSER": "u", "PGPASSWORD": "p",
+			"POSTGRES_HOST": "leader.postgresql-basin-73690.discoverd",
+		}}},
+	}
+	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+		t.Fatal(err)
+	}
+	env := ctrl.releases["shop"].Env
+	if env["PGHOST"] != next.ServiceHost || env["POSTGRES_HOST"] != next.ServiceHost || env["PGUSER"] != "u" || env["PGPASSWORD"] != "p" {
+		t.Fatalf("env %v", env)
+	}
+}
+
+// An app with a second Postgres keeps that one's name and role.
+func TestDeployTenantPostgresEnvLeavesAnotherInstance(t *testing.T) {
+	prev := &postgres.Instance{App: "postgresql-basin-73690", ServiceHost: "leader.postgresql-basin-73690.discoverd"}
+	next := &postgres.Instance{App: "postgresql-orchid-80127", ServiceHost: "leader.postgresql-orchid-80127.discoverd", Role: postgres.RolePrimary}
+	ctrl := &fakeTenantDeploy{
+		apps: []*ct.App{{ID: "shop", Name: "shop"}},
+		releases: map[string]*ct.Release{"shop": {ID: "live", Env: map[string]string{
+			"FLYNN_POSTGRES":         "postgresql-other-11111",
+			"FLYNN_POSTGRES_ROLE":    "follower",
+			"FLYNN_POSTGRES_LEADER":  "postgresql-other-00000",
+			"DATABASE_URL":           "postgres://u:p@leader.postgresql-other-11111.discoverd:5432/db",
+			"FLYNN_POSTGRES_RED_URL": "postgres://u:p@leader.postgresql-basin-73690.discoverd:5432/db",
+		}}},
+	}
+	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+		t.Fatal(err)
+	}
+	env := ctrl.releases["shop"].Env
+	if env["FLYNN_POSTGRES"] != "postgresql-other-11111" || env["FLYNN_POSTGRES_ROLE"] != "follower" || env["FLYNN_POSTGRES_LEADER"] != "postgresql-other-00000" ||
+		env["DATABASE_URL"] != "postgres://u:p@leader.postgresql-other-11111.discoverd:5432/db" {
+		t.Fatalf("the other instance's variables changed: %v", env)
+	}
+	if env["FLYNN_POSTGRES_RED_URL"] != "postgres://u:p@leader.postgresql-orchid-80127.discoverd:5432/db" {
+		t.Fatalf("red URL %s", env["FLYNN_POSTGRES_RED_URL"])
+	}
+}
+
+// An app attached to the follower that was promoted loses the follower
+// markers, and the plugin's own replication and reader variables.
+func TestDeployTenantPostgresEnvUpdatesTheRole(t *testing.T) {
+	prev := &postgres.Instance{App: "postgresql-basin-73690", ServiceHost: "leader.postgresql-basin-73690.discoverd"}
+	next := &postgres.Instance{App: "postgresql-orchid-80127", ServiceHost: "leader.postgresql-orchid-80127.discoverd", Role: postgres.RolePrimary}
+	ctrl := &fakeTenantDeploy{
+		apps: []*ct.App{{ID: "shop", Name: "shop"}},
+		releases: map[string]*ct.Release{"shop": {ID: "live", Env: map[string]string{
+			"FLYNN_POSTGRES": next.App, "FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_LEADER": prev.App,
+			"FLYNN_POSTGRES_PRIMARY_URL": "postgres://u:p@leader.postgresql-basin-73690.discoverd:5432/db",
+			postgres.EnvReaderUser:       "ro", postgres.EnvReaderPassword: "ropw",
+		}}},
+	}
+	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+		t.Fatal(err)
+	}
+	env := ctrl.releases["shop"].Env
+	if len(env) != 2 || env["FLYNN_POSTGRES"] != next.App || env["FLYNN_POSTGRES_ROLE"] != "primary" {
+		t.Fatalf("env %v", env)
+	}
+}
