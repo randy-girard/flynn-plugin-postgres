@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn/pkg/pluginui"
@@ -122,14 +123,44 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) 
 		return err
 	}
 	// The data is in place. A privilege that cannot be restored must not stop
-	// the restore of the next database.
-	if err := restorePrivileges(ctx, connURL, database, dir, archive, toc.String()); err != nil {
+	// the restore of the next database, but none at all is not a restore.
+	err = whenConnected(ctx, func() error { return restorePrivileges(ctx, connURL, database, dir, archive, toc.String()) })
+	readersErr := whenConnected(ctx, func() error { return grantFollowerReaders(ctx, connURL, database) })
+	for _, err := range []error{err, readersErr} {
+		if pgConnectionFailed(err) {
+			return fmt.Errorf("the data of %s is restored, but not who may read it (GRANT); restore again when the instance has a free connection: %w", database, err)
+		}
+	}
+	if err != nil {
 		restoreLog.Warn("restored the data, but not every privilege", "database", database, "err", err)
 	}
-	if err := grantFollowerReaders(ctx, connURL, database); err != nil {
-		restoreLog.Warn("grant the followers' logins after a restore", "database", database, "err", err)
+	if readersErr != nil {
+		restoreLog.Warn("grant the followers' logins after a restore", "database", database, "err", readersErr)
 	}
 	return nil
+}
+
+// Tests shorten these.
+var (
+	connectRetryWait    = 250 * time.Millisecond
+	connectRetryTimeout = time.Minute
+)
+
+// whenConnected runs fn again while the server refuses its connection: the
+// login has 20 of them, and the app that waited for the restore wants them all.
+func whenConnected(ctx context.Context, fn func() error) error {
+	deadline := time.Now().Add(connectRetryTimeout)
+	for {
+		err := fn()
+		if err == nil || !pgConnectionFailed(err) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(connectRetryWait):
+		}
+	}
 }
 
 // archiveFile returns the path of the dump r: an upload is a file already,

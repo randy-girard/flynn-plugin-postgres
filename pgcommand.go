@@ -84,9 +84,11 @@ func pgRestoreCommand(connURL, database string, extra ...string) (PGCommand, err
 // Atomic reports whether a failed c changes nothing.
 func (c PGCommand) Atomic() bool { return slices.Contains(c.Args, "--single-transaction") }
 
-// WithApplicationName names the session of c in pg_stat_activity. The
-// connection URL must be the value of --dbname.
-func (c PGCommand) WithApplicationName(name string) (PGCommand, error) {
+// WithRestoreSession names the session of c in pg_stat_activity, and lets the
+// server end it soon after the client is gone: by default postgres first
+// finishes the statement, for example a long CREATE INDEX. The connection URL
+// must be the value of --dbname.
+func (c PGCommand) WithRestoreSession(name string) (PGCommand, error) {
 	i := slices.Index(c.Args, "--dbname") + 1
 	if i == 0 || i == len(c.Args) {
 		return PGCommand{}, fmt.Errorf("no --dbname in the command")
@@ -97,7 +99,9 @@ func (c PGCommand) WithApplicationName(name string) (PGCommand, error) {
 	}
 	q := u.Query()
 	q.Set("application_name", name)
-	u.RawQuery = q.Encode()
+	q.Set("options", strings.TrimSpace(q.Get("options")+" -c client_connection_check_interval=500ms"))
+	// libpq does not read "+" as a space.
+	u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
 	c.Args = slices.Clone(c.Args)
 	c.Args[i] = u.String()
 	return c, nil

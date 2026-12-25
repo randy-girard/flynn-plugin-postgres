@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/inconshreveable/log15"
@@ -26,7 +27,10 @@ var (
 	restoreSpacePoll     = 250 * time.Millisecond
 	restoreDeadlockTries = 5
 	restoreDeadlockWait  = time.Second
+	restoreSpaceWait     = time.Second
 )
+
+const restoreSpaceTries = 5
 
 // restoreData replaces the contents of database with the dump, in one
 // transaction (DATA-11). That takes room for a second copy of the database, and
@@ -43,10 +47,22 @@ func restoreData(ctx context.Context, connURL, database, archive, list string) e
 	}
 	run := func(cmd postgres.PGCommand) error {
 		cmd.Args = append(cmd.Args, "-L", list)
-		return restoreWithinSpace(ctx, connURL, cmd, archive)
+		err := restoreWithinSpace(ctx, connURL, cmd, archive)
+		if err == nil {
+			return nil
+		}
+		var space *restoreSpaceError
+		if cmd.Atomic() || errors.As(err, &space) && !space.started {
+			return fmt.Errorf("database %s is as it was before the restore: %w", database, err)
+		}
+		return fmt.Errorf("database %s is only partly restored: %w", database, err)
 	}
 	why := "the instance does not report its free disk space; flynn pg:maintenance updates it"
-	if _, err := instanceDiskSpace(ctx, connURL); err == nil {
+	reports, err := reportsDiskSpace(ctx, connURL)
+	if err != nil {
+		return fmt.Errorf("cannot read the free disk space of the instance, which a restore needs; try again. Nothing was changed: %w", err)
+	}
+	if reports {
 		err := run(atomic)
 		// Apps that use the tables can lock them in another order. The failed
 		// restore changed nothing, so it can start again.
@@ -66,6 +82,32 @@ func restoreData(ctx context.Context, connURL, database, archive, list string) e
 	return run(stepwise)
 }
 
+// reportsDiskSpace is false for an instance on an image from before DATA-11,
+// which has no route for it, or no server on that port. Any other failure can
+// be a lost answer of an instance that does report it.
+func reportsDiskSpace(ctx context.Context, connURL string) (bool, error) {
+	for n := 1; ; n++ {
+		_, err := instanceDiskSpace(ctx, connURL)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, errNoDiskSpaceRoute) {
+			return false, nil
+		}
+		if n == restoreSpaceTries {
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				return false, nil
+			}
+			return false, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(restoreSpaceWait):
+		}
+	}
+}
+
 // restoreWithinSpace runs one pg_restore and stops it before the data volume is
 // full. A full volume stops postgres for good.
 func restoreWithinSpace(ctx context.Context, connURL string, cmd postgres.PGCommand, archive string) error {
@@ -75,12 +117,12 @@ func restoreWithinSpace(ctx context.Context, connURL string, cmd postgres.PGComm
 	}
 	defer in.Close()
 	if d, err := instanceDiskSpace(ctx, connURL); err == nil && d.Low() {
-		return errRestoreSpace(d, "Nothing was changed")
+		return &restoreSpaceError{disk: d}
 	}
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
 	session := "flynn-restore-" + hex.EncodeToString(id)
-	cmd, err = cmd.WithApplicationName(session)
+	cmd, err = cmd.WithRestoreSession(session)
 	if err != nil {
 		return err
 	}
@@ -101,11 +143,7 @@ func restoreWithinSpace(ctx context.Context, connURL string, cmd postgres.PGComm
 			case <-tick.C:
 			}
 			if d, err := instanceDiskSpace(ctx, connURL); err == nil && d.Low() {
-				outcome := "The database is as it was"
-				if !cmd.Atomic() {
-					outcome = "The database is only partly restored"
-				}
-				stop(errRestoreSpace(d, outcome))
+				stop(&restoreSpaceError{disk: d, started: true})
 				return
 			}
 		}
@@ -113,7 +151,8 @@ func restoreWithinSpace(ctx context.Context, connURL string, cmd postgres.PGComm
 	err = runPG(ctx, cmd, in, io.Discard)
 	var full *restoreSpaceError
 	if err != nil && errors.As(context.Cause(ctx), &full) {
-		// The server goes on with its current statement after the client is gone.
+		// The server ends the session itself soon after the client is gone, also
+		// when there is no connection left for this.
 		endRestoreSession(connURL, session)
 		return full
 	}
@@ -122,16 +161,12 @@ func restoreWithinSpace(ctx context.Context, connURL string, cmd postgres.PGComm
 
 type restoreSpaceError struct {
 	disk    postgres.DiskSpace
-	outcome string
-}
-
-func errRestoreSpace(d postgres.DiskSpace, outcome string) error {
-	return &restoreSpaceError{d, outcome}
+	started bool
 }
 
 func (e *restoreSpaceError) Error() string {
-	return fmt.Sprintf("not enough disk space: a restore needs room for the old and the new data at once and leaves %d MiB free, but the volume has %d of %d MiB left. %s. Drop the tables that the dump replaces, or restore into a larger instance",
-		e.disk.Reserve()>>20, e.disk.Free>>20, e.disk.Total>>20, e.outcome)
+	return fmt.Sprintf("not enough disk space: a restore needs room for the old and the new data at once and leaves %d MiB free, but the volume has %d of %d MiB left. Drop the tables that the dump replaces, or restore into a larger instance",
+		e.disk.Reserve()>>20, e.disk.Free>>20, e.disk.Total>>20)
 }
 
 // endRestoreSession ends the restore's session on the server. Tests replace it.
@@ -154,6 +189,8 @@ var instanceDiskSpace = func(ctx context.Context, connURL string) (postgres.Disk
 	return getDiskSpace(ctx, "http://"+net.JoinHostPort(u.Hostname(), postgres.DefaultMetricsPort)+postgres.DiskSpacePath)
 }
 
+var errNoDiskSpaceRoute = errors.New("the instance does not report its free disk space")
+
 func getDiskSpace(ctx context.Context, url string) (postgres.DiskSpace, error) {
 	var d postgres.DiskSpace
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -165,6 +202,9 @@ func getDiskSpace(ctx context.Context, url string) (postgres.DiskSpace, error) {
 		return d, err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return d, errNoDiskSpaceRoute
+	}
 	if res.StatusCode != http.StatusOK {
 		return d, fmt.Errorf("%s: %s", url, res.Status)
 	}

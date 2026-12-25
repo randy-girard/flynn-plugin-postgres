@@ -123,16 +123,16 @@ func TestPgRestoreStepwiseCommand(t *testing.T) {
 	}
 }
 
-func TestWithApplicationNameKeepsTheURL(t *testing.T) {
+func TestRestoreSessionKeepsTheURL(t *testing.T) {
 	cmd, err := PgRestoreCommand("postgres://u:p@h:5432/d?sslmode=verify-full&sslrootcert=%2Fa%20b", "shop")
 	if err != nil {
 		t.Fatal(err)
 	}
-	named, err := cmd.WithApplicationName("flynn-restore-1")
+	named, err := cmd.WithRestoreSession("flynn-restore-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := named.Args[len(named.Args)-1]; got != "postgres://u@h:5432/shop?application_name=flynn-restore-1&sslmode=verify-full&sslrootcert=%2Fa+b" {
+	if got := named.Args[len(named.Args)-1]; got != "postgres://u@h:5432/shop?application_name=flynn-restore-1&options=-c%20client_connection_check_interval%3D500ms&sslmode=verify-full&sslrootcert=%2Fa%20b" {
 		t.Fatalf("url %s", got)
 	}
 	if strings.Contains(strings.Join(cmd.Args, " "), "application_name") {
