@@ -81,8 +81,8 @@ A follower can only follow a resource owned by or attached to the requesting
 app; another tenant's resource fails with "not found", and the controller
 ignores a caller-supplied `app` or `tenant`.
 
-Each follower gets its own login (`ro_<id>`), different from the leader's app
-role (platform replicas and the temporary `pg:upgrade` copy are never attached
+Each follower gets its own login (`ro_<id>`, a name no other user can take),
+different from the leader's app role (platform replicas and the temporary `pg:upgrade` copy are never attached
 and have none). Apps attached to the follower get only that login in their `*_URL`. It
 can read every table and sequence in `public` (now and later ones the app role
 creates) and cannot write. Streaming replication copies the role table, so the

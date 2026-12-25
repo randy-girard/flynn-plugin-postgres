@@ -368,9 +368,14 @@ func TestCollectUsersHidesFollowerReader(t *testing.T) {
 		return leader.AppUser + "\n" + fol.ReaderUser + "\nreporting\n", nil
 	}
 	users := h.collectUsers(&dashui.Session{AppID: "web", AppName: "web"})
+	assertReaderHidden(t, users, fol.ReaderUser)
+}
+
+func assertReaderHidden(t *testing.T, users []userView, reader string) {
+	t.Helper()
 	sawOther := false
 	for _, u := range users {
-		if strings.EqualFold(u.Name, fol.ReaderUser) {
+		if strings.EqualFold(u.Name, reader) {
 			t.Fatal("Users tab lists the follower's own login")
 		}
 		if u.Name == "reporting" {
@@ -379,5 +384,52 @@ func TestCollectUsersHidesFollowerReader(t *testing.T) {
 	}
 	if !sawOther {
 		t.Fatalf("other users missing: %+v", users)
+	}
+}
+
+// restartedHandler knows the leader but not its follower, like an API
+// process that restarted or did not provision the follower (DATA-19).
+func restartedHandler(t *testing.T) (*handler, *postgres.Instance) {
+	t.Helper()
+	store := postgres.NewStore()
+	h := newHandler(store)
+	h.client = deleteCtl{newSizeCtl(t, true)}
+	h.imageID = "00000000-0000-0000-0000-0000000000aa"
+	leader, _, err := store.Provision(postgres.ProvisionRequest{App: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.client.(deleteCtl).CreateApp(&ct.App{Name: leader.App})
+	return h, leader
+}
+
+const otherReader = "ro_00112233aabbccdd"
+
+func TestCollectUsersHidesFollowerReaderAfterRestart(t *testing.T) {
+	h, leader := restartedHandler(t)
+	orig := runSQL
+	t.Cleanup(func() { runSQL = orig })
+	runSQL = func(string, string) (string, error) {
+		return leader.AppUser + "\n" + otherReader + "\nreporting\n", nil
+	}
+	assertReaderHidden(t, h.collectUsers(&dashui.Session{AppID: "web", AppName: "web"}), otherReader)
+}
+
+func TestDropUserRefusesFollowerReaderAfterRestart(t *testing.T) {
+	h, leader := restartedHandler(t)
+	orig := runSQL
+	t.Cleanup(func() { runSQL = orig })
+	runSQL = func(_, query string) (string, error) {
+		t.Errorf("ran %s", query)
+		return "", nil
+	}
+	for _, name := range []string{otherReader, strings.ToUpper(otherReader)} {
+		if err := h.dropUserOnInstance(leader.ID, name, ""); err == nil || !strings.Contains(err.Error(), "follower") {
+			t.Fatalf("drop %s: %v", name, err)
+		}
+	}
+	// Nobody can take the name either: it would be hidden and undroppable.
+	if err := h.createUserOnInstance(leader.ID, otherReader, "pw", ""); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("create: %v", err)
 	}
 }

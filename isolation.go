@@ -118,6 +118,9 @@ func CreateUserSQL(name, password string) (string, error) {
 	if err := ValidUserName(name); err != nil {
 		return "", err
 	}
+	if ReservedReaderName(name) {
+		return "", fmt.Errorf("%s is reserved for a follower's login", name)
+	}
 	if strings.TrimSpace(password) == "" {
 		return "", fmt.Errorf("password is required")
 	}

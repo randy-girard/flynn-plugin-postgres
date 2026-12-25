@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -802,6 +803,9 @@ func (s *Store) AddUser(id, name, password, database string) error {
 	if err := ValidUserName(name); err != nil {
 		return err
 	}
+	if ReservedReaderName(name) {
+		return fmt.Errorf("%s is reserved for a follower's login", name)
+	}
 	if strings.TrimSpace(password) == "" {
 		return errors.New("password is required")
 	}
@@ -1534,9 +1538,23 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+var readerNameRE = regexp.MustCompile(`(?i)^ro_[0-9a-f]{16}$`)
+
+// ReservedReaderName reports whether name has the form of a generated
+// follower login (ro_<instance id>). No other user may take such a name.
+func ReservedReaderName(name string) bool {
+	return readerNameRE.MatchString(strings.TrimSpace(name))
+}
+
 // IsFollowerReader reports whether name is a follower's own login (NEW-06).
 // The role lives on the leader too, so the dashboard must not drop it there.
+// The name alone decides for generated logins: this store may not know the
+// follower, after an API restart or when another replica provisioned it
+// (DATA-19).
 func (s *Store) IsFollowerReader(name string) bool {
+	if ReservedReaderName(name) {
+		return true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.followerReaderLocked(name)
