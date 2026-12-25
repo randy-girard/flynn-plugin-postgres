@@ -152,9 +152,13 @@ func rewriteReleasePostgresURLs(rel *ct.Release, previous, promoted *postgres.In
 	if rel.Env == nil {
 		rel.Env = map[string]string{}
 	}
+	named := strings.TrimSpace(rel.Env["FLYNN_POSTGRES"]) != ""
 	postgres.RewriteAttachmentEnv(rel.Env, previous, promoted)
+	if !named {
+		delete(rel.Env, "FLYNN_POSTGRES") // the app's resources say which it uses
+	}
 	postgres.RewriteReaderLogin(rel.Env, promoted)
-	if postgres.UsesInstance(rel.Env, promoted) {
+	if named && postgres.UsesInstance(rel.Env, promoted) {
 		applyPostgresResourceEnv(promoted, rel.Env, nil)
 	}
 	stripTenantPostgresCredentials(rel.Env)

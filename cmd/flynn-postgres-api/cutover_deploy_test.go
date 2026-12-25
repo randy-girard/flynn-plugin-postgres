@@ -131,3 +131,30 @@ func TestDeployTenantPostgresEnvKeepsOldPrimaryOnFailure(t *testing.T) {
 		t.Fatal("deploy failure must abort so the old primary is not dropped")
 	}
 }
+
+// An app release holds its URLs and names no main postgres (pkg/resname).
+// Moving its second postgres must not name one.
+func TestCutoverNamesNoMainPostgres(t *testing.T) {
+	prev := &postgres.Instance{ID: "a", App: "postgresql-a-10001", ServiceHost: "leader.postgresql-a-10001.discoverd"}
+	next := &postgres.Instance{ID: "c", App: "postgresql-c-10003", ServiceHost: "leader.postgresql-c-10003.discoverd", Role: postgres.RolePrimary}
+	const other = "postgres://u:p@leader.postgresql-x-10009.discoverd:5432/db"
+	rel := &ct.Release{Env: map[string]string{
+		"DATABASE_URL":            other,
+		"FLYNN_POSTGRES_BLUE_URL": "postgres://u:p@leader.postgresql-a-10001.discoverd:5432/db",
+	}}
+	rewriteReleasePostgresURLs(rel, prev, next)
+	if len(rel.Env) != 2 || rel.Env["DATABASE_URL"] != other || rel.Env["FLYNN_POSTGRES_BLUE_URL"] != "postgres://u:p@leader.postgresql-c-10003.discoverd:5432/db" {
+		t.Errorf("env %v", rel.Env)
+	}
+}
+
+// A URL can end in the host: it names no port, database or option.
+func TestCutoverRewritesAURLThatEndsInTheHost(t *testing.T) {
+	prev := &postgres.Instance{App: "postgresql-a-10001"}
+	next := &postgres.Instance{App: "postgresql-c-10003"}
+	env := map[string]string{"DATABASE_URL": "postgres://u:p@leader.postgresql-a-10001.discoverd"}
+	postgres.RewriteAttachmentEnv(env, prev, next)
+	if got := env["DATABASE_URL"]; got != "postgres://u:p@leader.postgresql-c-10003.discoverd" {
+		t.Errorf("DATABASE_URL %s", got)
+	}
+}
