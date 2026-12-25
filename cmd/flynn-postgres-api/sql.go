@@ -84,7 +84,7 @@ func (h *handler) createLogicalDatabase(id, name string) error {
 	if err := postgres.ValidDatabaseName(name); err != nil {
 		return err
 	}
-	inst, err := h.store.Get(id)
+	inst, err := h.refreshInstance(id)
 	if err != nil {
 		return err
 	}
@@ -250,7 +250,7 @@ func (h *handler) createUserOnInstance(id, name, password, database string) erro
 	if err := postgres.ValidUserName(name); err != nil {
 		return err
 	}
-	inst, err := h.store.Get(id)
+	inst, err := h.refreshInstance(id)
 	if err != nil {
 		return err
 	}
@@ -273,7 +273,7 @@ func (h *handler) dropUserOnInstance(id, name, database string) error {
 	if err := postgres.ValidUserName(name); err != nil {
 		return err
 	}
-	inst, err := h.store.Get(id)
+	inst, err := h.refreshInstance(id)
 	if err != nil {
 		return err
 	}

@@ -220,6 +220,15 @@ failover or unfollow runs per database at a time, across both API processes
 (a lock in discoverd); a second one is refused and changes nothing. A process
 that loses its lock, or discoverd, stops at the next step.
 
+Each API process keeps its own list of instances. `pg:info`,
+`addons:create --follow`, `addons:destroy`, and creating or dropping a database
+or a user first read the instance's role, leader and login from its release;
+the first three also read its followers from the controller. So they give the
+same answer on both processes. If the controller does not answer, they fail
+with a retryable 503 and change nothing. A destroyed follower stops blocking its
+leader at once, while the controller still deletes its app. The failover check
+brings the lists of both processes up to date every 5 seconds.
+
 `pg:unfollow` restarts the follower as a standalone writable copy (no
 `standby.signal`, no `primary_conninfo`), checks it accepts a write, and only
 then records it; if the check fails it stays a follower. The upstream keeps

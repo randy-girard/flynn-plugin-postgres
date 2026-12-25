@@ -90,34 +90,28 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	if err != nil {
 		return nil, err
 	}
-	if fol.Role != postgres.RoleFollower || strings.TrimSpace(fol.LeaderID) == "" {
+	names := []string{fol.App}
+	leader := h.leaderOf(fol)
+	if leader != nil {
+		names = []string{leader.App, fol.App}
+	} else if fol.Role == postgres.RoleFollower {
+		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
+	}
+	check, release, err := h.claim(names...)
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: %w", err)
+	}
+	defer release()
+	if fol, err = h.seeFinished(fol); err != nil {
+		return nil, err
+	}
+	if fol.Role != postgres.RoleFollower {
 		if h.alreadyWritable(fol) {
 			// A retry: finish moving the retired primary's apps.
 			res := &postgres.PromoteResult{Promoted: fol, PreviousLeader: h.retiredBy(fol)}
 			return res, h.switchoverApps(res)
 		}
 		return nil, postgres.ErrNotFollower
-	}
-	leader, err := h.store.Get(fol.LeaderID)
-	if err != nil || leader == nil {
-		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
-	}
-	check, release, err := h.claim(leader.App, fol.App)
-	if err != nil {
-		return nil, fmt.Errorf("promote refused: %w", err)
-	}
-	defer release()
-	if alias, done := h.finishedElsewhere(fol); done {
-		// Another API process already promoted it; record that here.
-		record := h.store.Switchover
-		if alias != "" {
-			record = h.store.PromoteKeepingService
-		}
-		res, err := record(fol.ID)
-		if err != nil {
-			return nil, err
-		}
-		return res, h.switchoverApps(res)
 	}
 	if err := h.checkRoles(leader.App, fol.App); err != nil {
 		return nil, fmt.Errorf("promote refused: %w", err)
@@ -279,33 +273,32 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 	if !h.live() || before == nil {
 		return h.finishUnfollow(before)
 	}
-	following := before.Role == postgres.RoleFollower && strings.TrimSpace(before.LeaderID) != ""
-	if !following && !h.alreadyWritable(before) {
-		return nil, postgres.ErrNotFollower
-	}
 	names := []string{before.App}
-	if following {
+	leader := h.leaderOf(before)
+	if leader != nil {
 		// A promote of another follower restarts this one.
-		if leader, err := h.store.Get(before.LeaderID); err == nil {
-			names = append(names, leader.App)
-		}
+		names = append(names, leader.App)
 	}
 	check, release, err := h.claim(names...)
 	if err != nil {
 		return nil, fmt.Errorf("unfollow refused: %w", err)
 	}
 	defer release()
-	if !following {
-		return h.finishCopyLogin(before)
+	now, err := h.seeFinished(before)
+	if err != nil {
+		return nil, err
 	}
-	if _, done := h.finishedElsewhere(before); done {
-		leader := h.leaderOf(before)
-		inst, err := h.store.Unfollow(id)
-		if err != nil {
-			return nil, err
+	if now.Role != postgres.RoleFollower || strings.TrimSpace(now.LeaderID) == "" {
+		if !h.alreadyWritable(now) {
+			return nil, postgres.ErrNotFollower
 		}
-		h.dropFollowerReader(before, leader)
-		return h.finishCopyLogin(inst)
+		if leader != nil {
+			if up := h.store.Known(leader.ID); up != nil && up.Role == postgres.RolePrimary {
+				// The process that ran the unfollow may have stopped before this.
+				h.dropFollowerReader(before, up)
+			}
+		}
+		return h.finishCopyLogin(now)
 	}
 	next := *before
 	next.Role = postgres.RoleStandalone
@@ -394,19 +387,26 @@ func (h *handler) alreadyWritable(inst *postgres.Instance) bool {
 	return err == nil && writableNow(inst, rel)
 }
 
-// finishedElsewhere is a store follower whose release already says primary
-// and whose job is out of recovery: the other API process (web runs two,
-// each with its own store) promoted or unfollowed it. alias is the
-// release's service alias (a failover-style promote).
-func (h *handler) finishedElsewhere(inst *postgres.Instance) (string, bool) {
-	if h == nil || h.client == nil || inst == nil {
-		return "", false
+// seeFinished is inst, a follower in this store, as its release and its former
+// leader's say, when the other API process (web runs two, each with its own
+// store) promoted or unfollowed it. Only the leader's release tells which: a
+// promote retires the leader. A release that says primary while the server is
+// still a standby is a change that stopped halfway; inst then stays a follower.
+// The caller has claimed both.
+func (h *handler) seeFinished(inst *postgres.Instance) (*postgres.Instance, error) {
+	if inst.Role != postgres.RoleFollower {
+		return inst, nil
 	}
 	rel, err := h.client.GetAppRelease(inst.App)
 	if err != nil || !writableNow(inst, rel) {
-		return "", false
+		return inst, nil
 	}
-	return strings.TrimSpace(rel.Env[postgres.EnvServiceAlias]), true
+	if leader := h.leaderOf(inst); leader != nil {
+		if _, err := h.readInstance(leader); err != nil && !errors.Is(err, postgres.ErrNotFound) {
+			return nil, err
+		}
+	}
+	return h.refreshFrom(inst, rel), nil
 }
 
 // followerCaughtUp reads the primary's WAL position and waits until the

@@ -7,6 +7,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // autoFailoverMaxGap is the longest pause between two sightings of a down
@@ -189,13 +190,17 @@ func (h *handler) failoverTick(down *failoverDowntime, isLeader bool) {
 // from the controller into this process's store. The store is per API
 // process, so the lease holder may never have served the follower it must
 // promote (the other process provisioned it, or plugin:update restarted
-// both). Each app's release is read again only when it changes.
+// both). It also brings the instances that this store has up to date, and
+// drops the ones that are gone (DATA-55): the watch must not promote a copy
+// that the other process unfollowed. Each app's release is read again only when
+// it changes.
 func (h *handler) adoptFailoverTargets(c appListReleaser) {
 	if h == nil || h.store == nil || c == nil {
 		return
 	}
+	known := h.store.All()
 	apps, err := c.AppList()
-	if err != nil {
+	if err != nil || len(apps) == 0 {
 		return
 	}
 	h.adoptMu.Lock()
@@ -204,11 +209,17 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 		h.adoptSeen = map[string]string{}
 	}
 	live := make(map[string]struct{}, len(apps))
+	names := make(map[string]struct{}, len(apps))
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+		if app == nil || !postgres.IsolatedInstanceApp(app.Name) || instanceDeleting(app) {
 			continue
 		}
 		live[app.ID] = struct{}{}
+		names[app.Name] = struct{}{}
+		if s, err := pluginkit.SwitchOf(app); err == nil && s != nil {
+			// A switch renames the apps in more than one step.
+			names[s.Temp], names[s.Original] = struct{}{}, struct{}{}
+		}
 		if app.ReleaseID != "" && h.adoptSeen[app.ID] == app.ReleaseID {
 			continue
 		}
@@ -221,17 +232,29 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 			// A switch is about to rename it.
 			continue
 		}
+		cur := h.store.Known(app.Name)
+		if cur != nil && h.changing(cur) {
+			continue
+		}
 		h.adoptSeen[app.ID] = app.ReleaseID
 		if inst == nil {
 			continue
 		}
-		if inst.Role != postgres.RoleFollower || (!inst.AutoFailover && !inst.PlatformReplica) {
-			// After an upgrade in the other process the server has a new CA.
+		inst.App = app.Name
+		if cur != nil {
 			h.store.Refresh(inst)
+			_ = h.store.SetReplicaPending(cur.ID, inst.ReplicaPending)
 			continue
 		}
-		inst.App = app.Name
+		if inst.Role != postgres.RoleFollower || (!inst.AutoFailover && !inst.PlatformReplica) {
+			continue
+		}
 		h.store.Adopt(inst)
+	}
+	for _, inst := range known {
+		if _, ok := names[inst.App]; !ok && postgres.IsolatedInstanceApp(inst.App) && !h.changing(inst) {
+			h.forgetInstance(inst)
+		}
 	}
 	for id := range h.adoptSeen {
 		if _, ok := live[id]; !ok {

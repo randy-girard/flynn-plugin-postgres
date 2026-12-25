@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 	"github.com/randy-girard/flynn/pkg/pluginkit/pluginkittest"
 )
@@ -194,8 +196,29 @@ type promoteCtl struct {
 	failScale map[string]error
 	// failUpdate is asked before each update of an app.
 	failUpdate func(app *ct.App) error
-	// failPut makes PutResource fail.
-	failPut error
+	// failPut, failGetRelease and failList make PutResource, GetAppRelease
+	// and AppList fail.
+	failPut, failGetRelease, failList error
+	// slowDelete leaves a deleted app in the list, as the controller does
+	// until its background job has run.
+	slowDelete bool
+	// onCreateApp and onDeleteApp run before an app is created or deleted.
+	onCreateApp  func(*ct.App)
+	onDeleteApp  func(string)
+	releaseReads atomic.Int64
+}
+
+func (c *promoteCtl) ListDBRuntimes() (*dbruntime.Catalog, error) { return &dbruntime.Catalog{}, nil }
+
+func (c *promoteCtl) CreateApp(app *ct.App) error {
+	if c.onCreateApp != nil {
+		c.onCreateApp(app)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	app.ID = "id-" + app.Name
+	c.apps[app.Name] = copyApp(app)
+	return nil
 }
 
 func (c *promoteCtl) addApp(name string, env map[string]string) {
@@ -309,8 +332,12 @@ func (c *promoteCtl) FormationList(app string) (out []*ct.Formation, err error) 
 }
 
 func (c *promoteCtl) GetAppRelease(app string) (*ct.Release, error) {
+	c.releaseReads.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failGetRelease != nil {
+		return nil, c.failGetRelease
+	}
 	id := c.current[c.key(app)]
 	if id == "" {
 		return nil, controller.ErrNotFound
@@ -421,11 +448,17 @@ func (c *promoteCtl) ResourceListAll() ([]*ct.Resource, error) {
 }
 func (c *promoteCtl) ResourceList(string) ([]*ct.Resource, error) { return c.ResourceListAll() }
 func (c *promoteCtl) DeleteApp(ref string) (*ct.AppDeletion, error) {
+	if c.onDeleteApp != nil {
+		c.onDeleteApp(ref)
+	}
 	c.mu.Lock()
 	id := c.key(ref)
 	app := c.apps[id]
 	if app != nil {
-		delete(c.apps, id)
+		if !c.slowDelete {
+			delete(c.apps, id)
+			delete(c.current, id)
+		}
 		delete(c.scale, id)
 	}
 	c.mu.Unlock()
@@ -492,6 +525,9 @@ func (c *promoteCtl) resource(id string) *ct.Resource {
 func (c *promoteCtl) AppList() ([]*ct.App, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failList != nil {
+		return nil, c.failList
+	}
 	if !c.listApps {
 		return nil, nil
 	}

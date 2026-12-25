@@ -35,6 +35,7 @@ func newSizeCtl(t *testing.T, allowCustom bool) *sizeCtl {
 }
 
 func (f *sizeCtl) ListDBRuntimes() (*dbruntime.Catalog, error) { c := f.cat; return &c, nil }
+func (f *sizeCtl) AppList() ([]*ct.App, error)                 { return f.apps, nil }
 func (f *sizeCtl) CreateApp(app *ct.App) error {
 	if app.ID == "" {
 		app.ID = app.Name

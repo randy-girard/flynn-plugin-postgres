@@ -384,6 +384,7 @@ func (h *handler) createPlatformReplica(primary *postgres.Instance) error {
 		return nil
 	}
 	inst, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
+		Starting:        true,
 		Tenant:          firstNonEmptyLocal(primary.Tenant, primary.App),
 		Follow:          firstNonEmptyLocal(primary.ID, primary.App),
 		Runtime:         primary.Runtime,
@@ -396,7 +397,7 @@ func (h *handler) createPlatformReplica(primary *postgres.Instance) error {
 		h.store.Forget(inst.ID)
 		return err
 	}
-	_ = h.store.SetReplicaPending(primary.ID, false)
+	h.clearReplicaPending(primary.ID)
 	return nil
 }
 
@@ -463,12 +464,12 @@ func (h *handler) ensureAutoFailoverReplica(primary *postgres.Instance) error {
 	if fol := autoFailoverFollowerOf(h, primary); fol != nil {
 		if skip := h.skipFollowerReplace(fol); skip != "" {
 			if h.followerStreaming(fol) {
-				_ = h.store.SetReplicaPending(primary.ID, false)
+				h.clearReplicaPending(primary.ID)
 			}
 			return nil
 		}
 		if h.followerStreaming(fol) {
-			_ = h.store.SetReplicaPending(primary.ID, false)
+			h.clearReplicaPending(primary.ID)
 			return nil
 		}
 		recovering, _, ok := queryFollowerReplay(fol.MaintenanceURL())

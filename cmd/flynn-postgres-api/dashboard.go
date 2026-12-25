@@ -143,7 +143,7 @@ func pruneGoneIsolated(forget func(*postgres.Instance), getApp func(string) erro
 		if inst == nil {
 			continue
 		}
-		if postgres.IsolatedInstanceApp(inst.App) {
+		if postgres.IsolatedInstanceApp(inst.App) && !inst.Starting {
 			if err := getApp(inst.App); appGone(err) {
 				if forget != nil {
 					forget(inst)
@@ -1580,7 +1580,7 @@ func (h *handler) removeFollower(id string) error {
 		}
 		return fmt.Errorf("only a follower can be removed this way")
 	}
-	startIsolatedAppDeletion(h.client, id)
+	h.deleteInstanceApp(id)
 	return nil
 }
 
@@ -1595,7 +1595,7 @@ func (h *handler) deleteIsolatedReplica(inst *postgres.Instance) {
 	if name == "" {
 		return
 	}
-	startIsolatedAppDeletion(h.client, name)
+	h.deleteInstanceApp(name)
 }
 
 func replicaCanBeRemoved(role string) bool {

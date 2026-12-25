@@ -308,6 +308,9 @@ func (h *handler) startInstance(inst *postgres.Instance) error {
 	if h == nil {
 		return fmt.Errorf("missing handler")
 	}
+	if inst != nil && h.store != nil {
+		defer h.store.Started(inst.ID)
+	}
 	var leader *postgres.Instance
 	if inst != nil && inst.LeaderID != "" && h.store != nil {
 		leader, _ = h.store.Get(inst.LeaderID)

@@ -496,7 +496,7 @@ func TestFollowerReaderIsProtectedWhileTheFollowersAreUnknown(t *testing.T) {
 	}
 	for _, c := range []controller.Client{failingAppList{ctl}, failingRelease{ctl}} {
 		h.client = c
-		if err := h.dropUserOnInstance(leader.ID, otherReader, ""); err == nil || !strings.Contains(err.Error(), "follower") {
+		if err := h.dropUserOnInstance(leader.ID, otherReader, ""); err == nil || !strings.Contains(err.Error(), "follower") && !errors.Is(err, errControllerUnavailable) {
 			t.Errorf("%T: drop %v", c, err)
 		}
 		assertReaderHidden(t, h.collectUsers(&dashui.Session{AppID: "web", AppName: "web"}), otherReader)

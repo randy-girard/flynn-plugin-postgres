@@ -127,8 +127,11 @@ type Instance struct {
 	ReaderPassword string
 	// NextPassword goes into the instance's release as EnvNextPassword.
 	NextPassword string `json:"-"`
-	Nodes        int
-	Runtime      string
+	// Starting is set while this process creates the instance's app. Until
+	// then a missing app does not mean that the instance was deleted.
+	Starting bool `json:"-"`
+	Nodes    int
+	Runtime  string
 	// Disk is the data volume size in bytes from the provider config
 	// (addons:create --disk or the runtime's disk). Zero sizes the volume
 	// from the published runtime, or the leader's volume for a follower.
@@ -211,6 +214,9 @@ type ProvisionRequest struct {
 	// its predecessor's tenants already use.
 	ReaderUser     string
 	ReaderPassword string
+	// Starting says that the caller creates the app next and then calls
+	// Started, or Forget when that fails.
+	Starting bool
 }
 
 // PromoteResult is a promoted follower plus the previous leader, which remains.
@@ -385,6 +391,7 @@ func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, 
 		Memory:            req.Memory,
 		EngineVersion:     EngineVersion(),
 		Role:              RolePrimary,
+		Starting:          req.Starting,
 	}
 	inst.ServiceHost = "leader." + inst.App + ".discoverd"
 	if hostOf(inst.ServiceHost) == PlatformApplianceHost {
@@ -581,26 +588,83 @@ func (s *Store) Adopt(inst *Instance) *Instance {
 	return live.snapshot()
 }
 
-// Refresh updates what an upgrade in another API process changes on an instance
-// that this store knows: the CA, the host, the service alias and the engine.
-// inst is from the current release of its app.
-func (s *Store) Refresh(inst *Instance) {
+// Known is the instance this store has, without asking the controller.
+func (s *Store) Known(ref string) *Instance {
+	ref = strings.TrimSpace(ref)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur := s.findLocked(inst.App)
-	if cur == nil {
-		return
+	inst := s.findLocked(ref)
+	if ref == "" || inst == nil {
+		return nil
 	}
-	mergeLiveInstance(cur, inst)
-	if inst.Role == RolePrimary && cur.Role == RolePrimary {
-		cur.ServiceAlias = inst.ServiceAlias
+	return inst.snapshot()
+}
+
+// Started records that the instance's app exists.
+func (s *Store) Started(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inst := s.findLocked(id); inst != nil {
+		inst.Starting = false
 	}
-	if inst.ServiceHost != "" {
-		cur.ServiceHost = inst.ServiceHost
+}
+
+// Refresh makes the store say what live, read from the instance's release,
+// says about the role, the leader and the logins (DATA-55). Adopt only fills
+// gaps. What a release does not have stays: the ID, the tenant, the
+// attachments, the users, and that a primary is an unfollowed copy.
+func (s *Store) Refresh(live *Instance) *Instance {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.findLocked(live.App)
+	if inst == nil {
+		if inst = s.byID[live.ID]; inst == nil {
+			inst = live.snapshot()
+			s.byID[inst.ID] = inst
+		}
 	}
-	if inst.EngineVersion != "" {
-		cur.EngineVersion = inst.EngineVersion
+	mergeLiveInstance(inst, live)
+	if live.ServiceHost != "" {
+		inst.ServiceHost = live.ServiceHost
 	}
+	if live.AppUser != "" && live.AppPassword != "" {
+		inst.AppUser, inst.AppPassword = live.AppUser, live.AppPassword
+	}
+	if live.ReaderUser != "" {
+		inst.ReaderUser, inst.ReaderPassword = live.ReaderUser, live.ReaderPassword
+	}
+	if live.EngineVersion != "" {
+		inst.EngineVersion = live.EngineVersion
+	}
+	if live.Role != RolePrimary || inst.Role != RoleStandalone {
+		inst.Role = live.Role
+	}
+	inst.ReadOnly = live.ReadOnly
+	inst.AutoFailover = live.AutoFailover
+	inst.PlatformReplica = live.PlatformReplica
+	inst.ServiceAlias = live.ServiceAlias
+	// The watch also sets it for a primary that waits for a host.
+	inst.ReplicaPending = inst.ReplicaPending || live.ReplicaPending
+	leaderID := live.LeaderID
+	if leader := s.findLocked(leaderID); leader != nil {
+		leaderID = leader.ID
+	}
+	if inst.Role != RoleFollower || inst.LeaderID != leaderID {
+		for _, other := range s.byID {
+			if other != nil {
+				other.Followers = removeFollowerRef(other.Followers, inst)
+			}
+		}
+	}
+	inst.LeaderID = leaderID
+	if inst.Role != RoleFollower {
+		inst.Mode = ""
+		inst.LagBytes, inst.BackupCopied, inst.BackupTotal, inst.CatchupMax = 0, 0, 0, 0
+	} else if inst.Mode == "" {
+		inst.Mode = ModeStreaming
+	}
+	s.linkFollowerLocked(inst)
+	return inst.snapshot()
 }
 
 func (s *Store) linkFollowerLocked(fol *Instance) {
@@ -648,7 +712,8 @@ func (s *Store) FollowerApps(id string) []string {
 	}
 	inst.Followers = kept
 	for _, other := range s.byID {
-		if other == nil || other.ID == inst.ID {
+		// A retired primary names the one that replaced it.
+		if other == nil || other.ID == inst.ID || other.Role == RoleDeposed {
 			continue
 		}
 		if other.LeaderID == inst.ID || other.LeaderID == inst.App {
@@ -682,7 +747,7 @@ func (s *Store) ReconcileFollowers(id string, liveApps []string) {
 		if fol == nil {
 			return false
 		}
-		return keep[fol.App] || keep[fol.ID]
+		return fol.Starting || keep[fol.App] || keep[fol.ID]
 	}
 	kept := inst.Followers[:0]
 	for _, fid := range inst.Followers {
@@ -701,7 +766,7 @@ func (s *Store) ReconcileFollowers(id string, liveApps []string) {
 		if other == nil || other.ID == inst.ID {
 			continue
 		}
-		if other.LeaderID != inst.ID && other.LeaderID != inst.App {
+		if other.Role == RoleDeposed || other.LeaderID != inst.ID && other.LeaderID != inst.App {
 			continue
 		}
 		if liveFollower(other, other.App) {

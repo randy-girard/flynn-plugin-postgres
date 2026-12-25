@@ -61,7 +61,7 @@ func (h *handler) startUpgrade(id string, opts postgres.UpgradeOptions) (*postgr
 	if h == nil || h.store == nil {
 		return nil, postgres.ErrNotFound
 	}
-	if inst, err := h.store.Get(id); err == nil && inst != nil {
+	if inst, err := h.refreshInstance(id); err == nil && inst != nil {
 		h.adoptLiveFollowers(inst)
 	}
 	if h.live() {
@@ -156,6 +156,10 @@ func (h *handler) recreateFollower(old, primary *postgres.Instance) error {
 	if h == nil || h.store == nil || old == nil || primary == nil {
 		return nil
 	}
+	if _, running := h.replacing.LoadOrStore(old.App, struct{}{}); running {
+		return nil
+	}
+	defer h.replacing.Delete(old.App)
 	err := h.replaceFollower(old, primary)
 	h.replaceRetries.note(old.App, h.now(), err)
 	return err
@@ -291,6 +295,7 @@ func (h *handler) startReplacement(old, primary *postgres.Instance) (*postgres.I
 	auto := old.AutoFailover
 	_ = h.store.SetAutoFailover(old.ID, false)
 	nf, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
+		Starting:     true,
 		Follow:       firstNonEmptyLocal(primary.ID, primary.App),
 		Mode:         postgres.ModeStreaming,
 		Runtime:      old.Runtime,

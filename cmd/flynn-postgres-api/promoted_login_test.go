@@ -33,6 +33,7 @@ func newLoginRig(t *testing.T, autoFailover bool) *loginRig {
 	t.Helper()
 	rig, leader, fol := newPromoteRig(t, autoFailover)
 	withTenant(t, rig, leader, fol)
+	rig.h.backupResources = func() ([]*ct.Resource, error) { return nil, nil }
 	r := &loginRig{promoteRig: rig, leader: leader, fol: fol, passwords: map[string]map[string]string{
 		leader.App: {leader.AppUser: leader.AppPassword, fol.ReaderUser: fol.ReaderPassword},
 		fol.App:    {leader.AppUser: leader.AppPassword, fol.ReaderUser: fol.ReaderPassword},
@@ -304,6 +305,10 @@ func TestOtherProcessFinishesTheLoginOfACrashedUnfollow(t *testing.T) {
 			}
 			copies++
 			r.wantCopyLogin(t)
+			readerDrops.Wait()
+			if want := r.leader.App + " " + r.fol.ReaderUser; len(r.dropped) == 0 || r.dropped[0] != want {
+				t.Fatalf("crash at %q, written=%v: the copy still has a login on its former leader", ctl.op, after)
+			}
 		}
 		if finished {
 			break

@@ -131,8 +131,13 @@ type handler struct {
 	backupSchedOnce  sync.Once
 	// locks and records are shared by all API processes, through discoverd.
 	// Without them nothing changes a primary.
-	locks          *pluginkit.Locks
-	records        postgres.InstanceRecords
+	locks   *pluginkit.Locks
+	records postgres.InstanceRecords
+	// switching holds the apps that this process has claimed (claim).
+	switching sync.Map
+	// replacing holds the apps of followers that a new one takes over from.
+	replacing      sync.Map
+	releases       instanceReleases
 	availability   func() (string, error)
 	failoverLeader func() bool
 	jobs           func(string) ([]*ct.Job, error)
@@ -234,7 +239,20 @@ func (h *handler) provision(w http.ResponseWriter, r *http.Request, _ httprouter
 	if strings.TrimSpace(body.App) != "" {
 		body.Tenant = body.App
 	}
+	if strings.TrimSpace(body.Follow) != "" {
+		// The other API process may have promoted this leader, or made or
+		// deleted a follower of it.
+		leader, err := h.refreshInstance(body.Follow)
+		if err == nil {
+			_, err = h.refreshFollowers(leader)
+		}
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	}
 	inst, env, err := h.store.Provision(postgres.ProvisionRequest{
+		Starting:     h.live(),
 		Tenant:       body.Tenant,
 		App:          body.App,
 		As:           body.As,
@@ -283,20 +301,25 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 		writeAPIError(w, postgres.ErrNotFound)
 		return
 	}
-	inst, err := h.store.Get(id)
-	if err != nil {
-		if errors.Is(err, postgres.ErrNotFound) {
-			if postgres.IsolatedInstanceApp(id) {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			writeAPIError(w, err)
+	known := h.store.Known(id)
+	inst, err := h.refreshInstance(id)
+	if errors.Is(err, postgres.ErrNotFound) {
+		if known != nil {
+			// Its app is gone already. Its login on the leader may not be.
+			inst, err = known, nil
+		} else if postgres.IsolatedInstanceApp(id) {
+			w.WriteHeader(http.StatusOK)
 			return
 		}
+	}
+	var names []string
+	if err == nil {
+		names, err = h.refreshFollowers(inst)
+	}
+	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	names := h.followerApps(inst)
 	platform := map[string]bool{}
 	if h.store != nil {
 		for _, fol := range h.store.PlatformReplicas() {
@@ -311,7 +334,7 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 	}
 	for name := range platform {
 		if h.live() && h.client != nil {
-			startIsolatedAppDeletion(h.client, name)
+			h.deleteInstanceApp(name)
 		}
 		if h.store != nil {
 			h.store.Forget(name)
@@ -324,7 +347,7 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 				h.dropFollowerReader(inst, leader)
 			}
 		}
-		startIsolatedAppDeletion(h.client, inst.App)
+		h.deleteInstanceApp(inst.App)
 		h.dropRetired(inst.App)
 	}
 	h.store.Forget(inst.ID)
@@ -360,25 +383,27 @@ func (h *handler) followerLister() followerAppLister {
 }
 
 func (h *handler) followerApps(inst *postgres.Instance) []string {
-	if inst == nil {
+	if inst == nil || h.store == nil {
 		return nil
 	}
-	if lister := h.followerLister(); lister != nil {
-		live, err := liveFollowerAppNames(lister, inst)
-		if err == nil {
-			if h.store != nil {
-				h.store.ReconcileFollowers(inst.ID, live)
-			}
-			return live
-		}
-	}
-	if h.store == nil {
-		return nil
+	if names, err := h.refreshFollowers(inst); err == nil {
+		return names
 	}
 	return h.store.FollowerApps(inst.ID)
 }
 
 func liveFollowerAppNames(c followerAppLister, inst *postgres.Instance) ([]string, error) {
+	live, err := liveFollowers(c, inst)
+	names := make([]string, 0, len(live))
+	for _, fol := range live {
+		names = append(names, fol.App)
+	}
+	return names, err
+}
+
+// liveFollowers is the instances whose release names inst as their leader. A
+// release that cannot be read is an error: its instance may be a follower.
+func liveFollowers(c followerAppLister, inst *postgres.Instance) ([]*postgres.Instance, error) {
 	if c == nil || inst == nil {
 		return nil, nil
 	}
@@ -388,18 +413,20 @@ func liveFollowerAppNames(c followerAppLister, inst *postgres.Instance) ([]strin
 	}
 	leader := strings.TrimSpace(inst.App)
 	leaderID := strings.TrimSpace(inst.ID)
-	var names []string
-	seen := map[string]bool{}
+	var out []*postgres.Instance
 	for _, app := range apps {
 		// Only isolated instance apps replicate. A tenant app attached to a
 		// follower carries FLYNN_POSTGRES_LEADER too (an attachment key); it
 		// is not a replica. Filtering by name first also means only instance
 		// apps' releases are read, not one release per app in the cluster
 		// (NEW-36).
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) || app.Meta["flynn-plugin"] == "true" {
+		if app == nil || !postgres.IsolatedInstanceApp(app.Name) || app.Meta["flynn-plugin"] == "true" || app.Name == leader || instanceDeleting(app) {
 			continue
 		}
 		rel, err := c.GetAppRelease(app.ID)
+		if err != nil && !appGone(err) {
+			return nil, err
+		}
 		if err != nil || rel == nil || rel.Env == nil {
 			continue
 		}
@@ -415,19 +442,27 @@ func liveFollowerAppNames(c followerAppLister, inst *postgres.Instance) ([]strin
 		if !strings.EqualFold(pointsAt, leader) && !strings.EqualFold(pointsAt, leaderID) {
 			continue
 		}
-		n := strings.TrimSpace(app.Name)
-		if n == "" || n == leader || seen[n] {
-			continue
+		fol := postgres.InstanceFromEnv(app.ID, app.Name, cloneEnv(rel.Env))
+		if fol == nil {
+			fol = &postgres.Instance{ID: app.ID, Role: postgres.RoleFollower, ReadOnly: true, LeaderID: pointsAt}
 		}
-		seen[n] = true
-		names = append(names, n)
+		fol.App = app.Name
+		out = append(out, fol)
 	}
-	return names, nil
+	return out, nil
 }
 
 func (h *handler) info(w http.ResponseWriter, _ *http.Request, p httprouter.Params) {
 	id := p.ByName("id")
-	info, err := h.store.Info(id)
+	inst, err := h.refreshInstance(id)
+	if err == nil && inst.Role != postgres.RoleFollower {
+		_, err = h.refreshFollowers(inst)
+	}
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	info, err := h.store.Info(inst.ID)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -805,12 +840,12 @@ func stripTenantPostgresCredentials(env map[string]string) {
 	delete(env, "POSTGRES_URL")
 }
 
-// writeAPIError answers most failures as a 400 validation error. A leader
-// that stayed unreachable, or a retryable error relayed by the controller
+// writeAPIError answers most failures as a 400 validation error. A leader or a
+// controller that stayed unreachable, or a retryable error relayed by the controller
 // (pg:follow provisions through it), stays a retryable 503 so callers retry
 // instead of reporting a bad request.
 func writeAPIError(w http.ResponseWriter, err error) {
-	if errors.Is(err, errLeaderUnavailable) {
+	if errors.Is(err, errLeaderUnavailable) || errors.Is(err, errControllerUnavailable) {
 		httphelper.Error(w, httphelper.JSONError{Code: httphelper.ServiceUnavailableErrorCode, Message: err.Error(), Retry: true})
 		return
 	}

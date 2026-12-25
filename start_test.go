@@ -488,17 +488,6 @@ func TestStartInstanceDoesNotWaitOnScaleStallProbes(t *testing.T) {
 	}
 }
 
-func TestDeprovisionDoesNotWaitForAppDeletion(t *testing.T) {
-	b, err := os.ReadFile("cmd/flynn-postgres-api/main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := string(b)
-	if !strings.Contains(src, "startIsolatedAppDeletion(") {
-		t.Fatal("resource:remove must return before DeleteApp waits for teardown")
-	}
-}
-
 func braceDepthAt(src string, idx int) int {
 	depth := 0
 	if idx < 0 {

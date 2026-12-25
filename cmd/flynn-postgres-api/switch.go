@@ -82,7 +82,8 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 	}
 	var held []*pluginkit.Lock
 	release = func() {
-		for _, lock := range held {
+		for i, lock := range held {
+			h.switching.Delete(apps[i])
 			lock.Release()
 		}
 	}
@@ -96,6 +97,7 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 			return nil, nil, fmt.Errorf("nothing was changed: %w", err)
 		}
 		held = append(held, lock)
+		h.switching.Store(app, struct{}{})
 	}
 	return func() error {
 		for _, lock := range held {
@@ -545,6 +547,13 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 		return err
 	}
 	if kind == switchUnfollow {
+		// The former release names the leader, where its login has to go.
+		if rel, err := h.client.GetRelease(s.New.Release); err == nil {
+			if was := postgres.InstanceFromEnv(fol.ID, fol.App, cloneEnv(rel.Env)); was != nil && was.Role == postgres.RoleFollower {
+				was.App = fol.App
+				fol = h.store.Refresh(was)
+			}
+		}
 		_, err := h.finishUnfollow(fol)
 		return err
 	}
@@ -560,13 +569,11 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 	if cur, err := h.store.Get(fol.App); err != nil || cur.Role != postgres.RoleFollower || cur.LeaderID == "" {
 		// This process knows them only from their new releases. Put back what
 		// the store of the other one had.
-		h.store.Forget(fol.App)
-		h.store.Forget(leader.App)
 		leader.Role, leader.ReadOnly, leader.LeaderID = postgres.RolePrimary, false, ""
-		h.store.Adopt(leader)
+		leader = h.store.Refresh(leader)
 		fol.Role, fol.ReadOnly, fol.LeaderID = postgres.RoleFollower, true, leader.ID
 		fol.ServiceAlias, fol.AutoFailover = "", alias != ""
-		h.store.Adopt(fol)
+		h.store.Refresh(fol)
 	}
 	h.adoptLiveFollowers(leader)
 	_, err = h.finishPromote(kind, fol.App, alias != "")
