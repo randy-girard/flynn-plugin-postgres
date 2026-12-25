@@ -515,7 +515,9 @@ func stampIsolatedRole(c isolatedReleaseClient, inst *postgres.Instance, leader 
 	stampInstanceMetricsPort(env)
 	if inst.Role == postgres.RolePrimary && strings.TrimSpace(inst.ServiceAlias) != "" {
 		env[postgres.EnvServiceAlias] = inst.ServiceAlias
-	} else {
+	} else if inst.Role != postgres.RoleDeposed {
+		// A deposed primary keeps it: only a primary claims the name, and the
+		// promote that retired it moves the apps on it (finishPromote).
 		delete(env, postgres.EnvServiceAlias)
 	}
 	if inst.PlatformReplica {

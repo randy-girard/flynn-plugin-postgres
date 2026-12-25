@@ -125,6 +125,10 @@ steps) is a switchover: the follower becomes the primary, the leader's apps
 follow it, and the old primary is retired. It restarts the follower's job as
 a primary; the release alone does not change the running process:
 
+0. Read the roles, and the name the primary took over in a failover, from the
+   instances' releases. Each API process has its own memory, and another one
+   may have switched them. A promote whose primary another instance has
+   replaced, or whose release cannot be read, is refused.
 1. Read the primary's WAL position and wait up to 20 seconds for the
    follower to replay it. A follower that is still behind, not streaming,
    or already out of recovery is refused and nothing changes; run
@@ -149,17 +153,18 @@ a primary; the release alone does not change the running process:
    `Rewritten` lists exactly those attachments, and `pg:promote` prints the
    apps and keys it moved (never the URLs). If a deploy fails, the promote
    reports which app; run `pg:promote <follower>` again to finish (the
-   rest is a no-op).
+   rest is a no-op). Any API process can finish it, also after a restart: it
+   finds the retired primary by its release (`FLYNN_POSTGRES_ROLE=deposed`,
+   `FLYNN_POSTGRES_LEADER`).
 
 If step 2 or 3 fails, the follower goes back to its previous release as a
 follower and the old primary is started again on its own release; the error
 says so. A promoted auto-failover follower claims the old primary's
 discoverd name instead of step 5, so `DATABASE_URL`
 (`leader.<original>.discoverd`) keeps working, the user followers are
-restarted against it, and a replacement replica is created. If an old primary
-that rejoined as a follower is replaced, the apps on its old name stay on the
-primary that serves that name; only apps attached to the follower itself move
-to the replacement. The retired old
+restarted against it, and a replacement replica is created. When a follower is
+replaced, only the apps attached to that follower move to the replacement,
+never apps on a name its primary serves. The retired old
 primary stays stopped with its volume (role `deposed`); destroying its
 resource (the one that first had `DATABASE_URL`) deletes it.
 

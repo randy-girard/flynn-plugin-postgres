@@ -88,35 +88,31 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	if err != nil {
 		return nil, err
 	}
-	if fol.Role != postgres.RoleFollower || strings.TrimSpace(fol.LeaderID) == "" {
-		if h.alreadyWritable(fol) {
-			// A retry: finish moving the retired primary's apps.
-			res := &postgres.PromoteResult{Promoted: fol, PreviousLeader: h.retiredBy(fol)}
-			return res, h.switchoverApps(res)
-		}
-		return nil, postgres.ErrNotFollower
-	}
 	if !h.beginSwitch(fol.ID) {
 		return nil, fmt.Errorf("a promote or unfollow of %s is already running; retry when it finishes", fol.App)
 	}
 	defer h.switching.Delete(fol.ID)
-	if alias, done := h.finishedElsewhere(fol); done {
-		// Another API process already promoted it; record that here.
-		if alias != "" {
-			return h.store.PromoteKeepingService(fol.ID)
-		}
-		res, err := h.store.Switchover(fol.ID)
-		if err != nil {
-			return nil, err
-		}
-		return res, h.switchoverApps(res)
+	if h.alreadyWritable(fol) {
+		return h.finishPromote(fol)
+	}
+	// This process's store can be older than what another process did. The
+	// releases say who follows whom now.
+	if fol, err = h.syncInstance(fol); err != nil {
+		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
+	}
+	if fol.Role != postgres.RoleFollower || strings.TrimSpace(fol.LeaderID) == "" {
+		return nil, postgres.ErrNotFollower
 	}
 	leader, err := h.store.Get(fol.LeaderID)
 	if err != nil || leader == nil {
 		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
 	}
-	if leader, err = h.syncServedName(leader); err != nil {
+	if leader, err = h.syncInstance(leader); err != nil {
 		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
+	}
+	// One that fol itself was replacing when its process died is still fol's.
+	if isReplica(leader) && leader.LeaderID != fol.ID {
+		return nil, fmt.Errorf("promote refused: %s is no longer a primary, so %s has none to replace; nothing was changed", leader.App, fol.App)
 	}
 	failover := fol.AutoFailover || fol.PlatformReplica
 	var target int64
@@ -218,20 +214,6 @@ func (h *handler) switchoverApps(res *postgres.PromoteResult) error {
 	return nil
 }
 
-// retiredBy is the deposed primary a switchover to inst retired, if this
-// process knows it.
-func (h *handler) retiredBy(inst *postgres.Instance) *postgres.Instance {
-	if h == nil || h.store == nil || inst == nil {
-		return nil
-	}
-	for _, cand := range h.store.All() {
-		if cand != nil && cand.Role == postgres.RoleDeposed && (cand.LeaderID == inst.ID || cand.LeaderID == inst.App) {
-			return cand
-		}
-	}
-	return nil
-}
-
 func (h *handler) recordPromotion(res *postgres.PromoteResult, code, reason string) error {
 	if res == nil || res.Promoted == nil {
 		return nil
@@ -276,7 +258,7 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 			return nil, fmt.Errorf("a promote or unfollow of %s is already running; retry when it finishes", before.App)
 		}
 		defer h.switching.Delete(before.ID)
-		if _, done := h.finishedElsewhere(before); done {
+		if h.alreadyWritable(before) {
 			return h.store.Unfollow(id)
 		}
 		prev, err := h.client.GetAppRelease(before.App)
@@ -332,14 +314,11 @@ func promotedCopy(fol, leader *postgres.Instance, failover bool) *postgres.Insta
 	return &next
 }
 
-// alreadyWritable is a retry of a promote or unfollow that already
-// finished: the store and the release say primary and the job is out of
+// alreadyWritable is a promote or unfollow that already finished, here or in
+// another API process: the release says primary and the job is out of
 // recovery. Anything else is not a no-op.
 func (h *handler) alreadyWritable(inst *postgres.Instance) bool {
 	if h == nil || inst == nil || h.client == nil {
-		return false
-	}
-	if inst.Role != postgres.RolePrimary && inst.Role != postgres.RoleStandalone {
 		return false
 	}
 	rel, err := h.client.GetAppRelease(inst.App)
@@ -353,25 +332,6 @@ func (h *handler) alreadyWritable(inst *postgres.Instance) bool {
 func (h *handler) beginSwitch(id string) bool {
 	_, running := h.switching.LoadOrStore(id, struct{}{})
 	return !running
-}
-
-// finishedElsewhere is a store follower whose release already says primary
-// and whose job is out of recovery: the other API process (web runs two,
-// each with its own store) promoted or unfollowed it. alias is the
-// release's service alias (a failover-style promote).
-func (h *handler) finishedElsewhere(inst *postgres.Instance) (string, bool) {
-	if h == nil || h.client == nil || inst == nil {
-		return "", false
-	}
-	rel, err := h.client.GetAppRelease(inst.App)
-	if err != nil || rel == nil || !strings.EqualFold(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_ROLE"]), "primary") {
-		return "", false
-	}
-	recovering, _, ok := readReplicaRecovery(inst.MaintenanceURL())
-	if !ok || recovering {
-		return "", false
-	}
-	return strings.TrimSpace(rel.Env[postgres.EnvServiceAlias]), true
 }
 
 // followerCaughtUp reads the primary's WAL position and waits until the

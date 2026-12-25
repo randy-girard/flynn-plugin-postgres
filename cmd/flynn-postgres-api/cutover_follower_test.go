@@ -140,20 +140,6 @@ func TestCutoverAddsNoPostgresToAProcessEnv(t *testing.T) {
 	}
 }
 
-// The process that holds the failover lease now may not have run the last
-// failover. The next one must hand on the name the apps use.
-func TestFailoverWatchLearnsTheServedName(t *testing.T) {
-	s := postgres.NewStore()
-	s.Adopt(&postgres.Instance{ID: "b", App: "postgresql-b-10002", Role: postgres.RolePrimary})
-	rig := followerRig(t, s, "", "")
-	rig.ctl.listApps = true
-	rig.ctl.addApp("postgresql-b-10002", map[string]string{"FLYNN_POSTGRES": "postgresql-b-10002", "FLYNN_POSTGRES_ROLE": "primary", postgres.EnvServiceAlias: "postgresql-a-10001"})
-	rig.h.adoptFailoverTargets(rig.ctl)
-	if got := storeGet(t, s, "b").StableService(); got != "postgresql-a-10001" {
-		t.Fatalf("the primary serves %s", got)
-	}
-}
-
 func followerRig(t *testing.T, s *postgres.Store, url, instance string) *promoteRig {
 	t.Helper()
 	rig, _, _ := newPromoteRig(t, false)

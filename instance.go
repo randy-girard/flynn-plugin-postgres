@@ -543,6 +543,31 @@ func (s *Store) SetServiceAlias(id, alias string) *Instance {
 	return inst.snapshot()
 }
 
+// SyncLiveRole records the role and the leader an instance's release has. The
+// other API process, with its own store, may have changed them.
+func (s *Store) SyncLiveRole(id string, role Role, leaderID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.findLocked(id)
+	if inst == nil || role == "" || (inst.Role == role && inst.LeaderID == leaderID) {
+		return
+	}
+	if old := s.findLocked(inst.LeaderID); old != nil {
+		old.Followers = removeID(removeID(old.Followers, inst.ID), inst.App)
+	}
+	inst.Role = role
+	inst.LeaderID = leaderID
+	inst.ReadOnly = role == RoleFollower || role == RoleDeposed
+	if role == RoleFollower {
+		inst.ServiceAlias = ""
+		s.linkFollowerLocked(inst)
+		return
+	}
+	inst.Mode = ""
+	inst.LagBytes = 0
+	inst.AutoFailover = false
+}
+
 // Get returns a copy of the instance.
 func (s *Store) Get(id string) (*Instance, error) {
 	s.mu.Lock()

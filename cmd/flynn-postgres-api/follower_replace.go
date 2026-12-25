@@ -57,7 +57,7 @@ func (h *handler) startUpgrade(id string, opts postgres.UpgradeOptions) (*postgr
 	}
 	if inst, err := h.store.Get(id); err == nil && inst != nil {
 		if h.live() {
-			if inst, err = h.syncServedName(inst); err != nil {
+			if inst, err = h.syncInstance(inst); err != nil {
 				return nil, err
 			}
 		}
