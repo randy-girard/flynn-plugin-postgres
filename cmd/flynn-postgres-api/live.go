@@ -539,6 +539,9 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	} else {
 		delete(env, postgres.EnvPlatformReplica)
 	}
+	if inst.NextPassword != "" {
+		env[postgres.EnvNextPassword] = inst.NextPassword
+	}
 	return env
 }
 

@@ -1376,7 +1376,7 @@ func (h *handler) dashReplicationResult(r *http.Request, sess *dashui.Session) (
 		if _, err := h.unfollowFollower(id); err != nil {
 			return "", err
 		}
-		return "Replication stopped. This instance was restarted as a standalone writable copy.", nil
+		return "Replication stopped. This instance was restarted as a standalone writable copy. Attach it again for a writable URL.", nil
 	case "remove":
 		if err := h.removeFollower(id); err != nil {
 			return "", err
@@ -1440,41 +1440,6 @@ func (h *handler) resolveFollowLeader(sess *dashui.Session, ref string) *postgre
 		}
 	}
 	return inst
-}
-
-func (h *handler) syncResourceEnv(sess *dashui.Session, inst *postgres.Instance) {
-	if h == nil || inst == nil || strings.TrimSpace(inst.App) == "" || h.client == nil {
-		return
-	}
-	app := sessApp(sess)
-	if sess != nil && strings.TrimSpace(sess.AppID) != "" {
-		app = sess.AppID
-	}
-	if app == "" {
-		app = strings.TrimSpace(inst.Tenant)
-	}
-	if app == "" && len(inst.Attachments) > 0 {
-		app = strings.TrimSpace(inst.Attachments[0].App)
-	}
-	if app == "" {
-		return
-	}
-	resources, err := h.appResources(app)
-	if err != nil {
-		return
-	}
-	for _, r := range resources {
-		if r == nil || r.Env == nil {
-			continue
-		}
-		if strings.TrimSpace(r.Env["FLYNN_POSTGRES"]) != inst.App {
-			continue
-		}
-		applyPostgresResourceEnv(inst, r.Env, nil)
-		stripTenantPostgresCredentials(r.Env)
-		_ = h.client.PutResource(r)
-		return
-	}
 }
 
 func sessApp(sess *dashui.Session) string {

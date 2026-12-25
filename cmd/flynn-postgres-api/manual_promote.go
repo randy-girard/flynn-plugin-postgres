@@ -109,10 +109,11 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	defer release()
 	if alias, done := h.finishedElsewhere(fol); done {
 		// Another API process already promoted it; record that here.
+		record := h.store.Switchover
 		if alias != "" {
-			return h.store.PromoteKeepingService(fol.ID)
+			record = h.store.PromoteKeepingService
 		}
-		res, err := h.store.Switchover(fol.ID)
+		res, err := record(fol.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -199,10 +200,17 @@ func (h *handler) afterManualPromote(res *postgres.PromoteResult) error {
 // switchoverApps moves the retired primary's attachments (and the promoted
 // instance's own, onto its writable login) to the promoted primary and
 // deploys each app, then sets res.Rewritten to what the controller now has.
-// A promote that kept the old discoverd name (auto-failover) has nothing to
-// move. Without a controller the store's in-memory rewrite stands.
+// A promote that kept the old discoverd name (auto-failover) has no app to
+// move; only the login that the promoted resource hands out changes. Without a
+// controller the store's in-memory rewrite stands.
 func (h *handler) switchoverApps(res *postgres.PromoteResult) error {
-	if res == nil || res.Promoted == nil || strings.TrimSpace(res.Promoted.ServiceAlias) != "" || !h.live() {
+	if res == nil || res.Promoted == nil || !h.live() {
+		return nil
+	}
+	if strings.TrimSpace(res.Promoted.ServiceAlias) != "" {
+		if err := h.syncResourceEnv(res.Promoted); err != nil {
+			return fmt.Errorf("%s is the primary, but its resource does not hand out a writable login yet: %w; run pg:promote %s again to finish", res.Promoted.App, err, res.Promoted.App)
+		}
 		return nil
 	}
 	rewritten, err := h.cutoverAttachedAppsReport(res.PreviousLeader, res.Promoted)
@@ -242,74 +250,95 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, code, reason stri
 	if res.PreviousLeader != nil && res.PreviousLeader.Role == postgres.RoleDeposed {
 		h.emitTopology(postgres.CodeDeposed, res.PreviousLeader, fromApp, toApp, reason)
 		_ = h.stampIsolatedRole(res.PreviousLeader)
-		h.syncResourceEnv(nil, res.PreviousLeader)
+		h.logSync(res.PreviousLeader)
 		h.retargetFollowerJobs(res.Promoted)
 		_ = h.ensureAutoFailoverReplica(res.Promoted)
 	}
-	h.syncResourceEnv(nil, res.Promoted)
+	h.logSync(res.Promoted)
 	return nil
+}
+
+// logSync is syncResourceEnv for a promotion, which stands when it fails.
+func (h *handler) logSync(inst *postgres.Instance) {
+	if err := h.syncResourceEnv(inst); err != nil && h.log != nil {
+		h.log.Error("the resource still describes the instance as it was before the promotion; pg:promote of the new primary again updates it", "instance", inst.App, "err", err)
+	}
 }
 
 // unfollowFollower is pg:unfollow, the API and the dashboard (DATA-03):
 // restart the follower's job standalone (no standby.signal, no
 // primary_conninfo), verify it accepts a write, then record it. The
-// upstream is not touched. A failure puts the follower back on its
-// previous release.
+// upstream is not touched, except that the follower's own login there goes. A
+// failure puts the follower back on its previous release. Then the copy gets
+// a writable login that is not the leader's (finishCopyLogin).
 func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 	if err := h.rejectPlatformReplicaControl(id); err != nil {
 		return nil, err
 	}
 	before, _ := h.store.Get(id)
-	if h.live() && before != nil && (before.Role != postgres.RoleFollower || strings.TrimSpace(before.LeaderID) == "") {
-		if h.alreadyWritable(before) {
-			return before, nil
-		}
+	if !h.live() || before == nil {
+		return h.finishUnfollow(before)
+	}
+	following := before.Role == postgres.RoleFollower && strings.TrimSpace(before.LeaderID) != ""
+	if !following && !h.alreadyWritable(before) {
 		return nil, postgres.ErrNotFollower
 	}
-	if h.live() && before != nil {
+	names := []string{before.App}
+	if following {
 		// A promote of another follower restarts this one.
-		names := []string{before.App}
 		if leader, err := h.store.Get(before.LeaderID); err == nil {
 			names = append(names, leader.App)
 		}
-		check, release, err := h.claim(names...)
-		if err != nil {
-			return nil, fmt.Errorf("unfollow refused: %w", err)
-		}
-		defer release()
-		if _, done := h.finishedElsewhere(before); done {
-			return h.store.Unfollow(id)
-		}
-		next := *before
-		next.Role = postgres.RoleStandalone
-		next.ReadOnly = false
-		next.LeaderID = ""
-		next.Mode = ""
-		next.LagBytes = 0
-		next.AutoFailover = false
-		next.ServiceAlias = ""
-		kept, err := h.runSwitch(&dbSwitch{kind: switchUnfollow, check: check, fol: before, promoted: &next})
+	}
+	check, release, err := h.claim(names...)
+	if err != nil {
+		return nil, fmt.Errorf("unfollow refused: %w", err)
+	}
+	defer release()
+	if !following {
+		return h.finishCopyLogin(before)
+	}
+	if _, done := h.finishedElsewhere(before); done {
+		leader := h.leaderOf(before)
+		inst, err := h.store.Unfollow(id)
 		if err != nil {
 			return nil, err
 		}
-		inst, err := h.finishUnfollow(before)
-		if err == nil {
-			err = kept
-		}
-		return inst, errors.Join(err, instanceAdoption().Done(h.client, before.App))
+		h.dropFollowerReader(before, leader)
+		return h.finishCopyLogin(inst)
 	}
-	return h.finishUnfollow(before)
+	next := *before
+	next.Role = postgres.RoleStandalone
+	next.ReadOnly = false
+	next.LeaderID = ""
+	next.Mode = ""
+	next.LagBytes = 0
+	next.AutoFailover = false
+	next.ServiceAlias = ""
+	if strings.TrimSpace(before.ReaderUser) != "" {
+		next.NextPassword = postgres.NewAppPassword()
+	}
+	kept, err := h.runSwitch(&dbSwitch{kind: switchUnfollow, check: check, fol: before, promoted: &next})
+	if err != nil {
+		return nil, err
+	}
+	inst, err := h.finishUnfollow(before)
+	if err == nil {
+		err = kept
+	}
+	return inst, errors.Join(err, instanceAdoption().Done(h.client, before.App))
 }
 
-// finishUnfollow records that before is standalone.
+// finishUnfollow records that before is standalone, and gives it its own login.
 func (h *handler) finishUnfollow(before *postgres.Instance) (*postgres.Instance, error) {
 	if before == nil {
 		return nil, postgres.ErrNotFound
 	}
+	leader := h.leaderOf(before)
 	inst, err := h.store.Unfollow(before.ID)
 	if errors.Is(err, postgres.ErrNotFollower) && before.Role == postgres.RolePrimary {
 		// This process knows it only from its new release.
-		return before, nil
+		return h.finishCopyLogin(before)
 	}
 	if err != nil {
 		return nil, err
@@ -318,8 +347,18 @@ func (h *handler) finishUnfollow(before *postgres.Instance) (*postgres.Instance,
 	if err := h.stampIsolatedRole(inst); err != nil {
 		return nil, err
 	}
-	h.syncResourceEnv(nil, inst)
-	return inst, nil
+	h.dropFollowerReader(before, leader)
+	return h.finishCopyLogin(inst)
+}
+
+// leaderOf is the primary that fol follows in the store of this process.
+func (h *handler) leaderOf(fol *postgres.Instance) *postgres.Instance {
+	cur, err := h.store.Get(fol.ID)
+	if err != nil || strings.TrimSpace(cur.LeaderID) == "" {
+		return nil
+	}
+	leader, _ := h.store.Get(cur.LeaderID)
+	return leader
 }
 
 func promotedCopy(fol, leader *postgres.Instance, failover bool) *postgres.Instance {
@@ -352,11 +391,7 @@ func (h *handler) alreadyWritable(inst *postgres.Instance) bool {
 		return false
 	}
 	rel, err := h.client.GetAppRelease(inst.App)
-	if err != nil || rel == nil || !strings.EqualFold(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_ROLE"]), "primary") {
-		return false
-	}
-	recovering, _, ok := readReplicaRecovery(inst.MaintenanceURL())
-	return ok && !recovering
+	return err == nil && writableNow(inst, rel)
 }
 
 // finishedElsewhere is a store follower whose release already says primary
@@ -368,11 +403,7 @@ func (h *handler) finishedElsewhere(inst *postgres.Instance) (string, bool) {
 		return "", false
 	}
 	rel, err := h.client.GetAppRelease(inst.App)
-	if err != nil || rel == nil || !strings.EqualFold(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_ROLE"]), "primary") {
-		return "", false
-	}
-	recovering, _, ok := readReplicaRecovery(inst.MaintenanceURL())
-	if !ok || recovering {
+	if err != nil || !writableNow(inst, rel) {
 		return "", false
 	}
 	return strings.TrimSpace(rel.Env[postgres.EnvServiceAlias]), true

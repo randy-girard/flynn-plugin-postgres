@@ -194,6 +194,8 @@ type promoteCtl struct {
 	failScale map[string]error
 	// failUpdate is asked before each update of an app.
 	failUpdate func(app *ct.App) error
+	// failPut makes PutResource fail.
+	failPut error
 }
 
 func (c *promoteCtl) addApp(name string, env map[string]string) {
@@ -435,6 +437,10 @@ func (c *promoteCtl) DeleteApp(ref string) (*ct.AppDeletion, error) {
 }
 func (c *promoteCtl) PutResource(r *ct.Resource) error {
 	c.mu.Lock()
+	if err := c.failPut; err != nil {
+		c.mu.Unlock()
+		return err
+	}
 	for i, have := range c.resources {
 		if have.ID == r.ID {
 			cp := *r

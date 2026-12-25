@@ -28,7 +28,7 @@ func RewriteAttachmentEnv(env map[string]string, previous, promoted *Instance) {
 		}
 	}
 	for k, v := range env {
-		if k == "DATABASE_URL" || strings.HasSuffix(k, "_URL") {
+		if k == "DATABASE_URL" || strings.HasSuffix(k, "_URL") || k == EnvFormerReader {
 			for _, old := range oldHosts {
 				v = strings.ReplaceAll(v, old+":", newHost+":")
 				v = strings.ReplaceAll(v, old+"/", newHost+"/")
@@ -96,6 +96,23 @@ func RewriteReaderLogin(env map[string]string, inst *Instance) {
 		}
 		u.User = url.UserPassword(inst.AppUser, inst.AppPassword)
 		env[k] = u.String()
+	}
+}
+
+// EnvFormerReader is, in the resource row of an instance that stopped
+// following, the read-only URL the row had before. Apps keep that URL, and a
+// detach finds an app's variable by the values in the row. The name has no
+// _URL ending: addons:attach must not hand it out.
+const EnvFormerReader = "FLYNN_POSTGRES_READER"
+
+// HandOutWritableLogin is RewriteReaderLogin for inst's resource row.
+func HandOutWritableLogin(row map[string]string, inst *Instance) {
+	before := cloneEnv(row)
+	RewriteReaderLogin(row, inst)
+	for k, v := range before {
+		if row[k] != v {
+			row[EnvFormerReader] = v
+		}
 	}
 }
 

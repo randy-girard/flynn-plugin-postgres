@@ -247,6 +247,18 @@ func FollowerReaderRoleSQL(name, password string) (string, error) {
 	), nil
 }
 
+// AppPasswordSQL changes the password of the app role that runs it. Every role
+// may change its own.
+func AppPasswordSQL(name, password string) (string, error) {
+	if !isolationIdentOK(name) {
+		return "", fmt.Errorf("app role must be letters, digits, and underscores")
+	}
+	if !readerPasswordOK(password) {
+		return "", fmt.Errorf("app password must be letters, digits, and underscores")
+	}
+	return fmt.Sprintf("ALTER ROLE %s PASSWORD %s", name, quoteLiteral(password)), nil
+}
+
 // FollowerReaderGrantSQL is run inside each leader database. It grants read
 // on what exists now and, through default privileges, on what the leader's
 // app role (owner) creates later. It never grants a write privilege.

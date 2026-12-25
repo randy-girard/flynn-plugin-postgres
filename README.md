@@ -117,10 +117,22 @@ instance release keeps its replication URL. Nothing in Flynn reads that key
 from a tenant app; an app that used it for writes should use the leader's
 own attachment (`DATABASE_URL`, or `flynn addons:attach <leader>`).
 
-Apps attached to the follower itself keep its read-only login after an
-auto-failover or unfollow; attach the promoted resource again for a
-writable URL. A manual promote (below) moves them onto the writable login.
-The leader's app role exists on the promoted host through replication.
+The follower's own login stays read-only for good. An app that has it keeps
+its URL after an auto-failover or an unfollow: it can still read, and it
+cannot write. Attach the promoted resource again
+(`flynn addons:attach <resource>`) for a writable URL: the app gets it in a
+second variable. A manual promote of a plain follower (below) moves the
+follower's apps onto the writable login itself.
+
+The writable login is the instance's app role. It owns the tables, so it has
+the same rights as on the leader. After a promote or a failover it is the login
+that the leader's apps already use. After `pg:unfollow` the leader still runs,
+so the copy's app role gets a new password: the copy's login does not open the
+leader, and the leader's login does not open the copy. The follower's login is
+removed from the leader. An instance that an older plugin version promoted or
+unfollowed still hands out the read-only login. Run `pg:promote <resource>`
+(after a failover) or `pg:unfollow <resource>` (a copy) once more to repair it.
+Neither restarts the job.
 
 A follower cannot follow another follower. Its `--as` name does not replace
 the leader URL.
@@ -210,8 +222,10 @@ that loses its lock, or discoverd, stops at the next step.
 
 `pg:unfollow` restarts the follower as a standalone writable copy (no
 `standby.signal`, no `primary_conninfo`), checks it accepts a write, and only
-then records it; if the check fails it stays a follower. The upstream is not
-touched, and the copy no longer receives its writes.
+then records it; if the check fails it stays a follower. The upstream keeps
+running, and the copy no longer receives its writes. Then the copy's app role
+gets its own password, and the resource hands out that login. If that part
+fails the command says so; run `pg:unfollow` again to finish it.
 
 There is no in-place resize or upgrade. `flynn pg:upgrade` (and dashboard
 Upgrade) copies the primary, switches to the copy, then recreates each
@@ -282,7 +296,7 @@ is a fallback.
 | `flynn pg:follow` | Create a streaming read-only follower |
 | `flynn pg:wait` | Print live copy progress and block until follower lag is zero |
 | `flynn pg:promote [--force] <follower>` | Switchover: refuse unless the follower has the primary's position, stop and retire the primary, restart the follower as the primary, verify it accepts a write, then move the primary's apps to it (`--force`: the primary cannot be read; unreceived writes are lost) |
-| `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy and verify it accepts a write |
+| `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL |
 | `flynn pg:upgrade` | Follow, wait with live progress, promote, then recreate followers |
 | `flynn pg:dump` | When remote object storage is configured, write each logical database there and print the timestamp. While the cluster blobstore is still the built-in store, the dashboard Backup tab downloads and restores a file instead. Pass the instance name when the app has more than one Postgres resource |
 | `flynn pg:backups [<resource>]` | List backup timestamps. Pass the instance name when the app has more than one Postgres resource |

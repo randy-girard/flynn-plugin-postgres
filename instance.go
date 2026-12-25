@@ -65,6 +65,11 @@ const (
 	EnvReaderPassword = "FLYNN_POSTGRES_READER_PASSWORD"
 )
 
+// EnvNextPassword is, in an instance's own release, the password its app role
+// is about to get after an unfollow (DATA-53). It is gone once POSTGRES_PASSWORD
+// has it.
+const EnvNextPassword = "FLYNN_POSTGRES_NEXT_PASSWORD"
+
 // User is a role that exists only in one instance's state.
 type User struct {
 	Name     string `json:"name"`
@@ -120,8 +125,10 @@ type Instance struct {
 	// upgrade copies, and followers made before NEW-06.
 	ReaderUser     string
 	ReaderPassword string
-	Nodes          int
-	Runtime        string
+	// NextPassword goes into the instance's release as EnvNextPassword.
+	NextPassword string `json:"-"`
+	Nodes        int
+	Runtime      string
 	// Disk is the data volume size in bytes from the provider config
 	// (addons:create --disk or the runtime's disk). Zero sizes the volume
 	// from the published runtime, or the leader's volume for a follower.
@@ -370,7 +377,7 @@ func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, 
 		Superuser:         "su_" + id,
 		SuperuserPassword: "supw_" + newID(),
 		AppUser:           "app_" + id,
-		AppPassword:       "apppw_" + newID(),
+		AppPassword:       NewAppPassword(),
 		Nodes:             DefaultNodes,
 		Runtime:           defaultRuntime(req.Runtime),
 		Disk:              req.Disk,
@@ -1554,6 +1561,9 @@ func cloneEnv(env map[string]string) map[string]string {
 	return out
 }
 
+// NewAppPassword is a new password for an instance's app role.
+func NewAppPassword() string { return "apppw_" + newID() }
+
 func newID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
@@ -1588,6 +1598,18 @@ func (s *Store) followerReaderLocked(name string) bool {
 		}
 	}
 	return false
+}
+
+// SetAppPassword records the password of the instance's app role.
+func (s *Store) SetAppPassword(id, password string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.lookupLocked(id)
+	if inst == nil {
+		return ErrNotFound
+	}
+	inst.AppPassword = strings.TrimSpace(password)
+	return nil
 }
 
 // SetReaderLogin records a follower's own read-only login (NEW-52: a

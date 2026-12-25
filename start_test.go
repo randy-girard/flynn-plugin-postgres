@@ -207,7 +207,7 @@ func TestPluginDocParsesPsql(t *testing.T) {
 		"Create a streaming read-only follower",
 		"Print live copy progress and block until follower lag is zero",
 		"Switchover: refuse unless the follower has the primary's position, stop and retire the primary",
-		"Restart the follower as a standalone writable copy and verify it accepts a write",
+		"Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL",
 		"Follow, wait with live progress, promote, then recreate followers",
 		"Write a custom-format dump of each database on this instance to object storage",
 		"List backup timestamps for this instance",

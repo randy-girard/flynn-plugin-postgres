@@ -190,8 +190,8 @@ func (h *handler) giveFollowerOwnLogin(fol, leader *postgres.Instance) error {
 	return h.store.SetReaderLogin(fol.ID, next.ReaderUser, next.ReaderPassword)
 }
 
-// setInstanceReleaseEnv adds keys to an instance app's release (no restart:
-// only the plugin reads them).
+// setInstanceReleaseEnv sets keys in an instance app's release, and removes
+// those with an empty value (no restart: only the plugin reads them).
 func setInstanceReleaseEnv(c isolatedReleaseClient, app string, set map[string]string) error {
 	if !postgres.IsolatedInstanceApp(app) {
 		return fmt.Errorf("postgres plugin must not rewrite tenant app %q", app)
@@ -212,6 +212,10 @@ func setInstanceReleaseEnv(c isolatedReleaseClient, app string, set map[string]s
 	}
 	env := cloneEnv(rel.Env)
 	for k, v := range set {
+		if v == "" {
+			delete(env, k)
+			continue
+		}
 		env[k] = v
 	}
 	if envEqual(rel.Env, env) {
