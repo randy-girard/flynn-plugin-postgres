@@ -64,6 +64,9 @@ func servePostgres() error {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		return postgres.WrapDiscoverdAuth(err)
 	}
+	// Before the first client can find this instance: the API takes one that
+	// refuses this port for an old image.
+	go serveInstanceMetrics()
 	inst := &discoverd.Instance{
 		Addr: ":5432",
 		Meta: map[string]string{"flynn-datastore": "true"},
@@ -105,7 +108,6 @@ func servePostgres() error {
 		}
 	}
 
-	go serveInstanceMetrics()
 	logInstanceTopology()
 	return <-exited
 }

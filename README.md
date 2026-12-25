@@ -363,7 +363,7 @@ that no longer exists (a removed follower's login, a dropped user) is skipped.
 Any other refused privilege is logged; the restore goes on and counts as done.
 When the app uses all connections of the instance login, the `GRANT`s wait up to
 a minute for one; after that the restore fails and says that only the data is
-back.
+back. The databases after that one in the same `pg:restore` are then not restored.
 Every follower's login gets its read access again, also in a database that the
 restore had to create. Users created after the dump keep their access through
 the database's default privileges, but not in a database that the restore had
@@ -372,7 +372,8 @@ to create.
 That transaction needs room on the data volume for the old and the new data at
 once. The API asks the instance for its free space (`GET /disk` on the metrics
 port) before and during the restore, and stops it when less than a tenth of the
-volume, at most 1 GiB, is left. The database is then as it was. An instance that
+volume, at most 1 GiB, is left. The database is then as it was; a database that
+the restore had to create stays, empty. An instance that
 does not answer is asked five times before the restore is refused. Drop the tables
 that the dump replaces, or restore into a larger instance. A restore that
 deadlocks with a running app starts again, up to five times in all.

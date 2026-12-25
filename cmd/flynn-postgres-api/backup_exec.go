@@ -54,20 +54,31 @@ func (execDump) DumpDatabase(ctx context.Context, connURL, database string, w io
 }
 
 func (execDump) RestoreDatabase(ctx context.Context, connURL, database string, r io.Reader) error {
+	created, err := ensureDatabase(ctx, connURL, database)
+	if err == nil {
+		err = restoreArchive(ctx, connURL, database, r)
+	}
+	return restoreFailed(database, created, err)
+}
+
+// ensureDatabase creates database unless it exists.
+func ensureDatabase(ctx context.Context, connURL, database string) (created bool, err error) {
 	db, err := connDatabase(connURL)
 	if err != nil {
-		return err
+		return false, err
 	}
 	stmts, err := postgres.CreateDatabaseSQL(database)
 	if err != nil {
-		return err
+		return false, err
 	}
 	create, err := postgres.PsqlStatement(connURL, db, "-c", stmts[0])
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := runPG(ctx, create, nil, io.Discard); err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
-		return err
+	err = runPG(ctx, create, nil, io.Discard)
+	created = err == nil
+	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
+		return false, err
 	}
 	// Close the database to PUBLIC whether this call or an earlier one made it.
 	var isolate []string
@@ -76,12 +87,9 @@ func (execDump) RestoreDatabase(ctx context.Context, connURL, database string, r
 	}
 	revoke, err := postgres.PsqlStatement(connURL, db, isolate...)
 	if err != nil {
-		return err
+		return created, err
 	}
-	if err := runPG(ctx, revoke, nil, io.Discard); err != nil {
-		return err
-	}
-	return restoreArchive(ctx, connURL, database, r)
+	return created, runPG(ctx, revoke, nil, io.Discard)
 }
 
 // restoreArchive runs pg_restore into database without the dump's EXTENSION
@@ -122,13 +130,14 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) 
 	if err := restoreData(ctx, connURL, database, archive, listPath); err != nil {
 		return err
 	}
-	// The data is in place. A privilege that cannot be restored must not stop
-	// the restore of the next database, but none at all is not a restore.
-	err = whenConnected(ctx, func() error { return restorePrivileges(ctx, connURL, database, dir, archive, toc.String()) })
-	readersErr := whenConnected(ctx, func() error { return grantFollowerReaders(ctx, connURL, database) })
+	// The data is in place. A privilege that the server refuses does not fail the
+	// restore, but a restore that could not run the GRANTs at all did not work.
+	deadline := time.Now().Add(connectRetryTimeout)
+	err = whenConnected(ctx, deadline, func() error { return restorePrivileges(ctx, connURL, database, dir, archive, toc.String()) })
+	readersErr := whenConnected(ctx, deadline, func() error { return grantFollowerReaders(ctx, connURL, database) })
 	for _, err := range []error{err, readersErr} {
 		if pgConnectionFailed(err) {
-			return fmt.Errorf("the data of %s is restored, but not who may read it (GRANT); restore again when the instance has a free connection: %w", database, err)
+			return &restoreChanged{"has the data of the dump, but the GRANTs that say who may read it did not run. Run them yourself, or restore again when the instance has a free connection, which also replaces everything written since this restore", err}
 		}
 	}
 	if err != nil {
@@ -148,8 +157,7 @@ var (
 
 // whenConnected runs fn again while the server refuses its connection: the
 // login has 20 of them, and the app that waited for the restore wants them all.
-func whenConnected(ctx context.Context, fn func() error) error {
-	deadline := time.Now().Add(connectRetryTimeout)
+func whenConnected(ctx context.Context, deadline time.Time, fn func() error) error {
 	for {
 		err := fn()
 		if err == nil || !pgConnectionFailed(err) || time.Now().After(deadline) {

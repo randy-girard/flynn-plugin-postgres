@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -198,10 +199,69 @@ func TestRestoreAsksAgainForTheSpace(t *testing.T) {
 	r.disk = func() (postgres.DiskSpace, error) {
 		return postgres.DiskSpace{}, errors.New("connection reset by peer")
 	}
-	if err := r.restore(); err == nil || !strings.Contains(err.Error(), "Nothing was changed") {
+	if err := r.restore(); err == nil || !strings.Contains(err.Error(), "database appdb is as it was before the restore: cannot read the free disk space") {
 		t.Fatalf("err %v", err)
 	}
 	r.want(t, "")
+	// An instance that starts refuses at first.
+	r = newRestoreRig(t)
+	n = 0
+	r.disk = func() (postgres.DiskSpace, error) {
+		if n++; n < restoreSpaceTries {
+			return postgres.DiskSpace{}, errors.New("connection reset by peer")
+		}
+		return postgres.DiskSpace{}, &url.Error{Op: "Get", Err: &net.OpError{Err: syscall.ECONNREFUSED}}
+	}
+	if err := r.restore(); err == nil {
+		t.Fatal("one refused connection makes the instance an old one")
+	}
+	r.want(t, "")
+}
+
+// The error says what is in the database now.
+func TestFailedRestoreSaysWhatIsInTheDatabase(t *testing.T) {
+	syntax := errors.New("pg_restore: exit status 1: pg_restore: error: could not execute query: ERROR:  syntax error\nCommand was: SELECT 'connection to server failed'")
+	full := errors.New(`pg_restore: exit status 1: pg_restore: error: connection to server at "leader.x.discoverd" (100.100.61.7), port 5432 failed: FATAL:  too many connections for role "app"`)
+	exists := errors.New(`psql: exit status 1: ERROR:  database "appdb" already exists`)
+	for _, tc := range []struct {
+		name         string
+		create, list error
+		old          bool
+		restore      error
+		want         string
+	}{
+		{"atomic", exists, nil, false, syntax, "database appdb is as it was before the restore: "},
+		{"atomic into a new database", nil, nil, false, syntax, "database appdb did not exist before the restore and is empty now: "},
+		{"stepwise", exists, nil, true, syntax, "database appdb is only partly restored: "},
+		{"stepwise into a new database", nil, nil, true, syntax, "database appdb is only partly restored: "},
+		{"stepwise without a connection", exists, nil, true, full, "database appdb is as it was before the restore: "},
+		{"unreadable dump", exists, errors.New("pg_restore: exit status 1: input file is too short"), false, nil, "database appdb is as it was before the restore: "},
+		{"no database", errors.New("psql: exit status 2: refused"), nil, false, nil, "database appdb is as it was before the restore: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRestoreRig(t, tc.restore)
+			if tc.old {
+				r.disk = func() (postgres.DiskSpace, error) { return postgres.DiskSpace{}, errNoDiskSpaceRoute }
+			}
+			pg := runPG
+			runPG = func(ctx context.Context, cmd postgres.PGCommand, in io.Reader, out io.Writer) error {
+				if args := strings.Join(cmd.Args, " "); strings.Contains(args, "CREATE DATABASE") {
+					return tc.create
+				} else if strings.HasPrefix(args, "pg_restore -l ") {
+					return tc.list
+				}
+				return pg(ctx, cmd, in, out)
+			}
+			err := execDump{}.RestoreDatabase(context.Background(), argvURL("maindb"), "appdb", strings.NewReader("PGDMP"))
+			cause := tc.restore
+			if cause == nil {
+				cause = cmp.Or(tc.list, tc.create)
+			}
+			if err == nil || err.Error() != tc.want+cause.Error() {
+				t.Fatalf("err %v, want %s", err, tc.want)
+			}
+		})
+	}
 }
 
 // The dump's GRANTs need a new connection after the data is in. An app that
@@ -246,7 +306,7 @@ func TestRestoreWaitsForAConnectionForThePrivileges(t *testing.T) {
 			if err != nil || granted != 1 {
 				t.Errorf("readers %v: %d grants, err %v", tc.readers, granted, err)
 			}
-		} else if err == nil || !strings.Contains(err.Error(), "data of appdb is restored") || !strings.Contains(err.Error(), "too many connections") {
+		} else if err == nil || !strings.HasPrefix(err.Error(), "database appdb has the data of the dump") || !strings.Contains(err.Error(), "too many connections") {
 			t.Errorf("readers %v: err %v", tc.readers, err)
 		}
 	}
