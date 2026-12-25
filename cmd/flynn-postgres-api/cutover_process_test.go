@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"sort"
 	"strings"
 	"testing"
 
@@ -29,7 +30,12 @@ func (c *flakyCtl) AppList() ([]*ct.App, error) {
 		return nil, errCtl
 	}
 	c.promoteCtl.listApps = true
-	return c.promoteCtl.AppList()
+	apps, err := c.promoteCtl.AppList()
+	// The decoys first.
+	sort.Slice(apps, func(i, j int) bool {
+		return strings.Contains(apps[i].Name, "decoy") && !strings.Contains(apps[j].Name, "decoy")
+	})
+	return apps, err
 }
 
 func (c *flakyCtl) GetAppRelease(app string) (*ct.Release, error) {
@@ -73,6 +79,20 @@ func (r *procRig) stamp(t *testing.T, app string, env map[string]string) {
 	r.ctl.addApp(app, next)
 }
 
+// decoys adds the apps the search for a retired primary must pass over: one
+// retired by another primary, a follower of the promoted one, and an app that
+// is no instance.
+func (r *procRig) decoys() {
+	for name, env := range map[string]map[string]string{
+		"postgresql-decoy-44444": {"FLYNN_POSTGRES_ROLE": "deposed", "FLYNN_POSTGRES_LEADER": "postgresql-other-55555"},
+		"postgresql-decoy-66666": {"FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_LEADER": r.fol.App},
+		"blog-decoy":             {"FLYNN_POSTGRES_ROLE": "deposed", "FLYNN_POSTGRES_LEADER": r.fol.App},
+	} {
+		env["FLYNN_POSTGRES"] = name
+		r.ctl.addApp(name, env)
+	}
+}
+
 // otherProcess gives the API the store of a process that knows only insts.
 func (r *procRig) otherProcess(insts ...*postgres.Instance) {
 	r.h.store = postgres.NewStore()
@@ -99,6 +119,7 @@ func TestPromoteAgainFinishesTheMoveInAnyProcess(t *testing.T) {
 		for _, where := range []string{"same process", "other process", "after a restart", "other process, follower of another"} {
 			t.Run(where+" "+served, func(t *testing.T) {
 				r := newProcRig(t, served, false)
+				r.decoys()
 				before, folBefore := *r.leader, *r.fol
 				r.ctl.failDeploy = map[string]error{"shop": errors.New("deploy timed out")}
 				if code, body := r.promote(); code == 200 || !strings.Contains(body, "again to finish") {
@@ -204,6 +225,20 @@ func TestPromoteGoesOnAfterItsProcessDied(t *testing.T) {
 	r.stamp(t, r.leader.App, map[string]string{"FLYNN_POSTGRES_ROLE": "deposed", "FLYNN_POSTGRES_LEADER": r.fol.App})
 	if code, body := r.promote(); code != 200 || !strings.Contains(r.appURL(t), "@"+r.fol.ServiceHost+":") {
 		t.Fatalf("promote %d %s; the app is on %s", code, body, r.appURL(t))
+	}
+}
+
+// A replacement that already has the name its primary serves gets none of its
+// apps either.
+func TestReplacementUnderTheServedName(t *testing.T) {
+	r := newProcRig(t, gonePostgres, false)
+	old := &postgres.Instance{ID: "a", App: gonePostgres + "-retired1", Role: postgres.RoleFollower, LeaderID: r.leader.ID}
+	nf := &postgres.Instance{ID: "n", App: gonePostgres, Role: postgres.RoleFollower, LeaderID: r.leader.ID}
+	if err := r.h.cutoverAttachedApps(old, nf); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.ctl.resources[0].Env; got["DATABASE_URL"] != r.url || got["FLYNN_POSTGRES_ROLE"] != "" {
+		t.Errorf("the primary's resource changed: %v", got)
 	}
 }
 

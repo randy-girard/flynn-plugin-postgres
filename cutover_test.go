@@ -111,3 +111,22 @@ func TestRewriteAttachmentEnvNamesAnUnnamedEnv(t *testing.T) {
 		t.Fatalf("env %#v", env)
 	}
 }
+
+// FLYNN_POSTGRES can name an instance by its app, its id, or the name it took
+// over. Another resource's instance keeps it.
+func TestRewriteAttachmentEnvMovesTheMainInstance(t *testing.T) {
+	prev := &Instance{ID: "id-b", App: "postgresql-b-10002", ServiceAlias: "postgresql-a-10001"}
+	next := &Instance{ID: "id-c", App: "postgresql-c-10003"}
+	for name, want := range map[string]string{
+		"id-b":               next.App,
+		"postgresql-b-10002": next.App,
+		"postgresql-a-10001": next.App,
+		"postgresql-x-10009": "postgresql-x-10009",
+	} {
+		env := map[string]string{"FLYNN_POSTGRES": name}
+		RewriteAttachmentEnv(env, prev, next)
+		if got := env["FLYNN_POSTGRES"]; got != want {
+			t.Errorf("%s became %s, want %s", name, got, want)
+		}
+	}
+}
