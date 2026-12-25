@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 )
 
@@ -148,6 +151,9 @@ func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
 		return err
 	}
 	if nf == nil {
+		if err := h.recordReplacedResources(old); err != nil {
+			return err
+		}
 		if nf, err = h.startReplacement(old, primary); err != nil {
 			return err
 		}
@@ -170,15 +176,71 @@ func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
 	return dropErr
 }
 
-// startedReplacement is the replica an earlier try made for old, if any: the
-// resource of old already names it.
+// replacedResourcesMeta is on the app of a follower that is being replaced:
+// the resources that named it before the move. A resource names one instance,
+// and its external ID stays that of the first one, so after the move nothing
+// else tells which follower the resource left.
+const replacedResourcesMeta = "flynn-postgres-replaced-resources"
+
+func (h *handler) recordReplacedResources(old *postgres.Instance) error {
+	if h.client == nil {
+		return nil
+	}
+	list, err := h.allResources()
+	if err != nil {
+		return err
+	}
+	app, err := h.client.GetApp(old.App)
+	if errors.Is(err, controller.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ids := replacedResources(app)
+	n := len(ids)
+	for _, r := range list {
+		if namesInstance(r, old) && !slices.Contains(ids, r.ID) {
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == n {
+		return nil
+	}
+	next := *app
+	next.Meta = cloneEnv(app.Meta)
+	next.Meta[replacedResourcesMeta] = strings.Join(ids, ",")
+	return h.client.UpdateAppMeta(&next)
+}
+
+func replacedResources(app *ct.App) []string {
+	if app == nil || app.Meta[replacedResourcesMeta] == "" {
+		return nil
+	}
+	return strings.Split(app.Meta[replacedResourcesMeta], ",")
+}
+
+func namesInstance(r *ct.Resource, inst *postgres.Instance) bool {
+	return resourceMatchesInstance(r, inst.App) || resourceMatchesInstance(r, inst.ID)
+}
+
+// startedReplacement is the replica an earlier try made for old, if any: a
+// resource that named old names it now.
 func (h *handler) startedReplacement(old, primary *postgres.Instance) (*postgres.Instance, error) {
 	list, err := h.allResources()
 	if err != nil {
 		return nil, err
 	}
+	var recorded []string
+	if h.client != nil {
+		app, err := h.client.GetApp(old.App)
+		if err != nil && !errors.Is(err, controller.ErrNotFound) {
+			return nil, err
+		}
+		recorded = replacedResources(app)
+	}
 	for _, r := range list {
-		if r == nil || !resourceMatchesInstance(r, old.App) && !resourceMatchesInstance(r, old.ID) {
+		if r == nil || !namesInstance(r, old) && !slices.Contains(recorded, r.ID) {
 			continue
 		}
 		app := strings.TrimSpace(r.Env["FLYNN_POSTGRES"])

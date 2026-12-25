@@ -17,6 +17,19 @@ type replaceCtl struct {
 	created, deleted []string
 	failScale        error
 	failPut          error
+	failMeta         error
+}
+
+func (c *replaceCtl) UpdateAppMeta(app *ct.App) error {
+	if c.failMeta != nil {
+		return c.failMeta
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if have := c.apps[app.Name]; have != nil {
+		have.Meta = app.Meta
+	}
+	return nil
 }
 
 func (c *replaceCtl) PutResource(r *ct.Resource) error {
@@ -151,6 +164,100 @@ func TestRecreateFollowerFinishesAfterRestart(t *testing.T) {
 	h.replaceBrokenFollowers()
 	if len(ctl.created) != 1 || strings.Join(ctl.deleted, ",") != fol.App {
 		t.Fatalf("created %v, deleted %v", ctl.created, ctl.deleted)
+	}
+}
+
+// The resource's ExternalID stays the first follower's ID for ever, so a
+// follower that was itself a replacement is found by the record on its app.
+func TestRecreateFollowerFinishesASecondReplacement(t *testing.T) {
+	for _, apps := range [][]string{{"shop-a", "shop-b"}, {"shop-b"}} {
+		rig, ctl, _, _ := brokenFollowerRig(t)
+		now := time.Now()
+		rig.h.clock = func() time.Time { return now }
+		ctl.resources[0].Apps = apps
+		ctl.failDeploy = nil
+		rig.h.replaceBrokenFollowers()
+		first := ctl.created[0]
+		if got := urlApp(ctl.currentRelease(t, "shop-b").Env); got != first {
+			t.Fatalf("shop-b on %s, want %s", got, first)
+		}
+
+		rig.node(first).recovery = false
+		rig.node(first).stuck = true
+		ctl.failDeploy = map[string]error{"shop-b": errors.New("web did not start")}
+		for range 3 {
+			rig.h.replaceBrokenFollowers()
+			now = now.Add(replaceRetryMax)
+		}
+		if len(ctl.created) != 2 {
+			t.Fatalf("created %v, want one more replacement", ctl.created)
+		}
+		second := ctl.created[1]
+		if got := ctl.resource("res-fol").Env["FLYNN_POSTGRES"]; got != second {
+			t.Fatalf("the resource names %s, want %s", got, second)
+		}
+		if got := urlApp(ctl.currentRelease(t, "shop-b").Env); got != first {
+			t.Fatalf("shop-b on %s, want %s", got, first)
+		}
+		if _, err := ctl.GetApp(first); err != nil {
+			t.Fatalf("%s is deleted while shop-b uses it", first)
+		}
+
+		ctl.failDeploy = nil
+		rig.h.replaceBrokenFollowers()
+		if got := urlApp(ctl.currentRelease(t, "shop-b").Env); got != second || len(ctl.created) != 2 {
+			t.Fatalf("shop-b on %s, created %v", got, ctl.created)
+		}
+		if ctl.deleted[len(ctl.deleted)-1] != first {
+			t.Fatalf("deleted %v, want %s last", ctl.deleted, first)
+		}
+	}
+}
+
+// Without the record a later try could not find the replacement again.
+func TestRecreateFollowerMovesNothingItCannotRecord(t *testing.T) {
+	rig, ctl, _, fol := brokenFollowerRig(t)
+	ctl.failMeta = errors.New("controller is down")
+	rig.h.replaceBrokenFollowers()
+	if got := ctl.resource("res-fol").Env["FLYNN_POSTGRES"]; got != fol.App || len(ctl.created) != 0 {
+		t.Fatalf("the resource names %s, want %s; created %v", got, fol.App, ctl.created)
+	}
+}
+
+// A replacement that stopped streaming must not take over the other apps.
+func TestRecreateFollowerWaitsForABrokenReplacement(t *testing.T) {
+	rig, ctl, _, fol := brokenFollowerRig(t)
+	now := time.Now()
+	rig.h.clock = func() time.Time { return now }
+	rig.h.replaceBrokenFollowers()
+	ctl.failDeploy = nil
+	rig.node(ctl.created[0]).stuck = true
+	rig.node(ctl.created[0]).recovery = false
+	leader, err := rig.store.Get(fol.LeaderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.h.recreateFollower(fol, leader); err == nil || !strings.Contains(err.Error(), "not streaming") {
+		t.Fatalf("err %v", err)
+	}
+	if got := urlApp(ctl.currentRelease(t, "shop-b").Env); got != fol.App || len(ctl.deleted) != 0 {
+		t.Fatalf("shop-b on %s, deleted %v", got, ctl.deleted)
+	}
+}
+
+// After a success the next failure of the same app starts at the short wait.
+func TestReplaceRetriesForgetSuccess(t *testing.T) {
+	var r replaceRetries
+	now := time.Now()
+	r.note("a", now, errors.New("x"))
+	r.note("a", now, errors.New("x"))
+	r.note("a", now, nil)
+	if r.waiting("a", now) {
+		t.Fatal("waits after a success")
+	}
+	r.note("a", now, errors.New("x"))
+	if r.waiting("a", now.Add(replaceRetryMin)) {
+		t.Fatal("the wait did not start again")
 	}
 }
 
