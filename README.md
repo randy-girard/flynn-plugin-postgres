@@ -219,9 +219,9 @@ after 10 minutes; without an auto-failover follower, start the old app again by
 hand.
 
 The retired app stays stopped with its data for 7 days, then the plugin deletes
-it. Destroying the resource deletes it too. To free its disk earlier, run
-`flynn -a <name>-retired1 delete`. Do not scale it up: it would register under
-the name of the new primary. An image refresh
+it. Destroying the resource deletes it too, and a cluster admin can free its
+disk earlier with `flynn -a <name>-retired1 apps:destroy`. Do not scale it up:
+it would register under the name of the new primary. An image refresh
 (`pg:maintenance`) switches in the same way, and deletes the old primary at the
 end instead.
 
