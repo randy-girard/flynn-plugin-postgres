@@ -618,6 +618,17 @@ func TestStartScriptAppliesMemorySettings(t *testing.T) {
 	}
 }
 
+// Only a new primary gets the higher lock limit. A follower copies the file of
+// its primary, and postgres stops a follower with a lower value than that.
+func TestStartScriptRaisesTheLockLimitOnlyAtInit(t *testing.T) {
+	src := string(mustRead(t, "start.sh"))
+	i, j := strings.Index(src, `initdb" -D /data`), strings.Index(src, "conf=/data/postgresql.conf")
+	const line = `echo "max_locks_per_transaction = 1024" >> /data/postgresql.conf`
+	if strings.Count(src, "echo \"max_locks_per_transaction") != 1 || i < 0 || j < i || !strings.Contains(src[i:j], line+"\n  fi\n") {
+		t.Fatal("start.sh must set max_locks_per_transaction after initdb, and nowhere else")
+	}
+}
+
 func mustRead(t *testing.T, path string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(path)

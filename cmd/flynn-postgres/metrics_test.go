@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -151,5 +152,30 @@ func TestLogInstanceTopologyWritesFlynnLine(t *testing.T) {
 	logInstanceTopology()
 	if got != "flynn-postgres source=postgresql-upland-22935 event#follower role=follower leader=postgresql-basin-73690" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDiskSpaceEndpoint(t *testing.T) {
+	orig := dataDir
+	t.Cleanup(func() { dataDir = orig })
+	dataDir = t.TempDir()
+	ts := httptest.NewServer(instanceMetricsHandler())
+	t.Cleanup(ts.Close)
+	get := func() (int, postgres.DiskSpace) {
+		res, err := http.Get(ts.URL + postgres.DiskSpacePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var d postgres.DiskSpace
+		_ = json.NewDecoder(res.Body).Decode(&d)
+		return res.StatusCode, d
+	}
+	if code, d := get(); code != http.StatusOK || d.Total == 0 || d.Free == 0 || d.Free > d.Total {
+		t.Fatalf("%d %+v", code, d)
+	}
+	dataDir += "/gone"
+	if code, _ := get(); code != http.StatusInternalServerError {
+		t.Fatalf("status %d for a volume that is gone", code)
 	}
 }

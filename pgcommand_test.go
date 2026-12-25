@@ -105,3 +105,51 @@ func TestPgRestoreCommandSkipsACL(t *testing.T) {
 		t.Fatalf("GRANTs run inside the restore: %s", args)
 	}
 }
+
+func TestPgRestorePrivilegesCommandKeepsPrivileges(t *testing.T) {
+	cmd := PgRestorePrivilegesCommand("dump", "list", "out.sql")
+	if got := strings.Join(cmd.Args, " "); got != "pg_restore --no-owner -L list -f out.sql dump" {
+		t.Fatalf("args %q", got)
+	}
+}
+
+func TestPgRestoreStepwiseCommand(t *testing.T) {
+	cmd, err := PgRestoreStepwiseCommand("postgres://u:p@h:5432/d", "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cmd.Args, " "); cmd.Atomic() || !strings.Contains(got, "--clean --if-exists --exit-on-error") || !strings.Contains(got, "--no-privileges") {
+		t.Fatalf("args %q", got)
+	}
+}
+
+func TestWithApplicationNameKeepsTheURL(t *testing.T) {
+	cmd, err := PgRestoreCommand("postgres://u:p@h:5432/d?sslmode=verify-full&sslrootcert=%2Fa%20b", "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	named, err := cmd.WithApplicationName("flynn-restore-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := named.Args[len(named.Args)-1]; got != "postgres://u@h:5432/shop?application_name=flynn-restore-1&sslmode=verify-full&sslrootcert=%2Fa+b" {
+		t.Fatalf("url %s", got)
+	}
+	if strings.Contains(strings.Join(cmd.Args, " "), "application_name") {
+		t.Fatal("changed the original")
+	}
+}
+
+func TestDiskSpaceReserve(t *testing.T) {
+	for _, c := range []struct {
+		total, free uint64
+		low         bool
+	}{
+		{20 << 30, 1 << 30, false}, {20 << 30, 1<<30 - 1, true},
+		{700 << 20, 70 << 20, false}, {700 << 20, 69 << 20, true},
+	} {
+		if got := (DiskSpace{Total: c.total, Free: c.free}).Low(); got != c.low {
+			t.Errorf("%d of %d free: low %v", c.free, c.total, got)
+		}
+	}
+}

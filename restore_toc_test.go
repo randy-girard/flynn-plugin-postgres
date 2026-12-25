@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -80,5 +81,79 @@ func TestPrivilegeErrors(t *testing.T) {
 	err := PrivilegeErrors(missing + "psql:/tmp/x/privileges.sql:14: ERROR:  permission denied for schema audit\n")
 	if err == nil || !strings.Contains(err.Error(), "permission denied for schema audit") || strings.Contains(err.Error(), "ro_old") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestPrivilegeErrorsSkipsTheGrantorSwitch(t *testing.T) {
+	if err := PrivilegeErrors(`ERROR:  permission denied to set session authorization "alice"` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrivilegeStatements(t *testing.T) {
+	script := "--\n-- PostgreSQL database dump\n--\n\nSET statement_timeout = 0;\nSELECT pg_catalog.set_config('search_path', '', false);\n\n" +
+		"--\n-- Name: TABLE \"a;b\"; Type: ACL; it's\n--\n\n" +
+		"GRANT SELECT ON TABLE public.\"a;b--c\" TO alice;\n" +
+		"SET SESSION AUTHORIZATION bob;\nGRANT SELECT ON TABLE public.d TO \"o\"\"; x\";\nRESET SESSION AUTHORIZATION;\n" +
+		"ALTER DEFAULT PRIVILEGES FOR ROLE app IN SCHEMA public GRANT SELECT ON TABLES TO alice;\n" +
+		"REVOKE ALL ON SCHEMA public FROM PUBLIC;\n"
+	batches, skipped := PrivilegeStatements(script)
+	want := []string{
+		"SET statement_timeout = 0", "SELECT pg_catalog.set_config('search_path', '', false)",
+		`GRANT SELECT ON TABLE public."a;b--c" TO alice`,
+		"SET SESSION AUTHORIZATION bob", `GRANT SELECT ON TABLE public.d TO "o""; x"`, "RESET SESSION AUTHORIZATION",
+		"ALTER DEFAULT PRIVILEGES FOR ROLE app IN SCHEMA public GRANT SELECT ON TABLES TO alice",
+		"REVOKE ALL ON SCHEMA public FROM PUBLIC",
+	}
+	if len(batches) != 1 || !slices.Equal(batches[0], want) || skipped != 0 {
+		t.Fatalf("batches %q, skipped %d", batches, skipped)
+	}
+}
+
+// The script comes from an uploaded dump.
+func TestPrivilegeStatementsTakesNothingElse(t *testing.T) {
+	for _, bad := range []string{`\! id`, "\n \\! id\n", "DROP TABLE a", "COPY a FROM PROGRAM 'id'", "SELECT 1", "GRANT \x00", "GRANT " + strings.Repeat("x", maxPrivilegeStatement)} {
+		batches, skipped := PrivilegeStatements("GRANT a TO b;\n" + bad + ";\nGRANT c TO d;")
+		if skipped != 1 || len(batches) != 1 || !slices.Equal(batches[0], []string{"GRANT a TO b", "GRANT c TO d"}) {
+			t.Errorf("%.40q: batches %.200q, skipped %d", bad, batches, skipped)
+		}
+	}
+	if batches, _ := PrivilegeStatements("SET a = 1;"); len(batches) != 0 {
+		t.Errorf("settings alone: %q", batches)
+	}
+	if _, err := PsqlStatements("postgres://u:p@h:5432/d", "shop", []string{`\! id`}); err == nil {
+		t.Error("psql would run a shell command")
+	}
+}
+
+func TestPrivilegeStatementsBatches(t *testing.T) {
+	one := "GRANT SELECT ON TABLE public." + strings.Repeat("t", 1000) + " TO alice"
+	batches, _ := PrivilegeStatements("SET a = 1;" + strings.Repeat(one+";\n", 600))
+	total := 0
+	for _, b := range batches {
+		if b[0] != "SET a = 1" {
+			t.Fatalf("batch starts with %.40q", b[0])
+		}
+		size := 0
+		for _, sql := range b[1:] {
+			size += len(sql)
+		}
+		if size > maxPrivilegeBatch {
+			t.Fatalf("batch of %d bytes", size)
+		}
+		total += len(b) - 1
+	}
+	if len(batches) < 2 || total != 600 {
+		t.Fatalf("%d batches with %d statements", len(batches), total)
+	}
+}
+
+func TestPsqlStatementsReadsNoConfigAndGoesOn(t *testing.T) {
+	cmd, err := PsqlStatements("postgres://u:p@h:5432/d", "shop", []string{"GRANT a TO b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cmd.Args, " "); !strings.HasPrefix(got, "psql postgres://u@h:5432/shop -X -q -v ON_ERROR_STOP=0 -c GRANT a TO b -c ") || cmd.Password != "p" {
+		t.Fatalf("args %q", got)
 	}
 }

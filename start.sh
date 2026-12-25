@@ -44,6 +44,11 @@ if [[ ! -s /data/PG_VERSION ]]; then
     chown -R postgres:postgres /data
   else
     as_postgres "${PG_BIN}/initdb" -D /data --auth-local=trust --auth-host=md5
+    # A restore runs in one transaction and locks every table in it. The
+    # default (64) is enough for about 700 tables. Set here only: a follower
+    # copies the file, and postgres refuses to run a follower whose value is
+    # lower than its primary's.
+    echo "max_locks_per_transaction = 1024" >> /data/postgresql.conf
   fi
 fi
 

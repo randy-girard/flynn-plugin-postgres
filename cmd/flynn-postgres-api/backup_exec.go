@@ -3,9 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"github.com/randy-girard/flynn/pkg/pluginui"
-	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"io"
 	"net/url"
 	"os"
@@ -14,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	"github.com/randy-girard/flynn/pkg/pluginui"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 )
 
 const listBackupDatabasesSQL = `SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND datname <> 'postgres' ORDER BY datname`
@@ -82,16 +83,12 @@ func (execDump) RestoreDatabase(ctx context.Context, connURL, database string, r
 	return restoreArchive(ctx, connURL, database, r)
 }
 
-// restoreArchive runs pg_restore (PgRestoreCommand) into database without the
-// dump's EXTENSION entries, which the instance login cannot drop or comment
-// on. The dump is read twice (TOC, then data), so it has to be a file.
-// Skipped extensions are created IF NOT EXISTS first; one the login may not
-// create is left to fail the restore if anything needs it.
+// restoreArchive runs pg_restore into database without the dump's EXTENSION
+// entries, which the instance login cannot drop or comment on. The dump is
+// read more than once (TOC, then data), so it has to be a file. Skipped
+// extensions are created IF NOT EXISTS first; one the login may not create is
+// left to fail the restore if anything needs it.
 func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) error {
-	restore, err := postgres.PgRestoreCommand(connURL, database)
-	if err != nil {
-		return err
-	}
 	dir, err := os.MkdirTemp("", "flynn-postgres-restore-")
 	if err != nil {
 		return err
@@ -121,17 +118,16 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) 
 		}
 		_ = runPG(ctx, create, nil, io.Discard)
 	}
-	in, err := os.Open(archive)
-	if err != nil {
+	if err := restoreData(ctx, connURL, database, archive, listPath); err != nil {
 		return err
 	}
-	defer in.Close()
-	restore.Args = append(restore.Args, "-L", listPath)
-	if err := runPG(ctx, restore, in, io.Discard); err != nil {
-		return err
-	}
+	// The data is in place. A privilege that cannot be restored must not stop
+	// the restore of the next database.
 	if err := restorePrivileges(ctx, connURL, database, dir, archive, toc.String()); err != nil {
-		return fmt.Errorf("the data is restored, but not every privilege: %w", err)
+		restoreLog.Warn("restored the data, but not every privilege", "database", database, "err", err)
+	}
+	if err := grantFollowerReaders(ctx, connURL, database); err != nil {
+		restoreLog.Warn("grant the followers' logins after a restore", "database", database, "err", err)
 	}
 	return nil
 }
@@ -157,8 +153,7 @@ func archiveFile(dir string, r io.Reader) (string, error) {
 }
 
 // restorePrivileges runs the dump's GRANTs one by one after the data is in
-// place. Roles created after the dump, such as a new follower's login, have
-// their access from the default privileges in the database.
+// place.
 func restorePrivileges(ctx context.Context, connURL, database, dir, archive, toc string) error {
 	list := postgres.PrivilegesTOCList(toc)
 	if list == "" {
@@ -171,15 +166,64 @@ func restorePrivileges(ctx context.Context, connURL, database, dir, archive, toc
 	if err := runPG(ctx, postgres.PgRestorePrivilegesCommand(archive, listPath, sqlPath), nil, io.Discard); err != nil {
 		return err
 	}
-	script, err := postgres.PsqlScript(connURL, database, sqlPath)
+	script, err := os.ReadFile(sqlPath)
 	if err != nil {
 		return err
 	}
-	stderr, err := runPGScript(ctx, script)
+	batches, skipped := postgres.PrivilegeStatements(string(script))
+	var errs []error
+	if skipped > 0 {
+		errs = append(errs, fmt.Errorf("%d statements in the dump are not privileges", skipped))
+	}
+	for _, stmts := range batches {
+		cmd, err := postgres.PsqlStatements(connURL, database, stmts)
+		if err != nil {
+			return err
+		}
+		stderr, err := runPGStatements(ctx, cmd)
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		errs = append(errs, postgres.PrivilegeErrors(stderr))
+	}
+	return errors.Join(errs...)
+}
+
+const followerReadersSQL = `SELECT rolname FROM pg_roles WHERE rolname ~ '^ro_[0-9a-f]{16}$'`
+
+// grantFollowerReaders gives the followers' logins their access to database
+// again: a follower made after the dump is not in its GRANTs, and a database
+// that the restore created has no access for anyone.
+func grantFollowerReaders(ctx context.Context, connURL, database string) error {
+	u, err := url.Parse(connURL)
+	if err != nil || u.User == nil {
+		return fmt.Errorf("missing postgres URL")
+	}
+	query, err := postgres.PsqlStatement(connURL, database, "-t", "-A", "-c", followerReadersSQL)
 	if err != nil {
 		return err
 	}
-	return postgres.PrivilegeErrors(stderr)
+	var out bytes.Buffer
+	if err := runPG(ctx, query, nil, &out); err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range strings.Fields(out.String()) {
+		connect, err := postgres.GrantReaderDatabaseSQL(name, database)
+		if err != nil {
+			return err
+		}
+		read, err := postgres.FollowerReaderGrantSQL(name, u.User.Username())
+		if err != nil {
+			return err
+		}
+		cmd, err := postgres.PsqlStatement(connURL, database, "-c", connect, "-c", read)
+		if err != nil {
+			return err
+		}
+		errs = append(errs, runPG(ctx, cmd, nil, io.Discard))
+	}
+	return errors.Join(errs...)
 }
 
 func connDatabase(connURL string) (string, error) {
@@ -200,9 +244,9 @@ var runPG = func(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, s
 	return err
 }
 
-// runPGScript runs a psql script that goes on after errors, and returns what
-// psql printed about them. Tests replace it.
-var runPGScript = func(ctx context.Context, cmd postgres.PGCommand) (string, error) {
+// runPGStatements runs a psql command that goes on after errors, and returns
+// what psql printed about them. Tests replace it.
+var runPGStatements = func(ctx context.Context, cmd postgres.PGCommand) (string, error) {
 	return execPG(ctx, cmd, nil, io.Discard)
 }
 
@@ -215,7 +259,7 @@ func execPG(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout
 		ctx = context.Background()
 	}
 	c := exec.CommandContext(ctx, cmd.Args[0], cmd.Args[1:]...)
-	c.Env = withoutEnvKey(os.Environ(), "PGPASSWORD")
+	c.Env = pgToolEnv(os.Environ())
 	if cmd.Password != "" {
 		c.Env = append(c.Env, "PGPASSWORD="+cmd.Password)
 	}
@@ -231,14 +275,18 @@ func execPG(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout
 	return msg, nil
 }
 
-func withoutEnvKey(env []string, key string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env))
+// pgToolEnv is what the postgres tools need from the API's environment, which
+// also has the cluster's keys.
+func pgToolEnv(env []string) []string {
+	var out []string
 	for _, e := range env {
-		if strings.HasPrefix(e, prefix) {
-			continue
+		key, _, _ := strings.Cut(e, "=")
+		switch {
+		case key == "PGPASSWORD":
+		case strings.HasPrefix(key, "PG"), strings.HasPrefix(key, "LC_"),
+			key == "PATH", key == "HOME", key == "LANG", key == "TMPDIR", key == "TZ", key == "LD_LIBRARY_PATH":
+			out = append(out, e)
 		}
-		out = append(out, e)
 	}
 	return out
 }

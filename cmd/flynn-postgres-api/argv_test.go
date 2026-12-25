@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -104,6 +105,11 @@ func TestRunDumpKeepsPasswordOffArgv(t *testing.T) {
 
 func TestRunRestoreKeepsPasswordOffArgv(t *testing.T) {
 	argvFile, envFile := fakePGTools(t)
+	// Only pg_restore writes the files that the test reads.
+	tools := strings.SplitN(os.Getenv("PATH"), string(os.PathListSeparator), 2)[0]
+	if err := os.WriteFile(filepath.Join(tools, "psql"), []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := runRestore(context.Background(), argvURL("appdb"), strings.NewReader("DUMP")); err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +156,7 @@ func fakeRestoreTools(t *testing.T) string {
 	}
 	restore := "#!/bin/sh\n" +
 		"if [ \"$1\" = -l ]; then cat '" + dir + "/toc'; exit 0; fi\n" +
-		"case \"$*\" in *\" -f \"*) exit 0;; esac\n" +
+		"case \"$*\" in *\" -f \"*) while [ \"$1\" != -f ]; do shift; done; : > \"$2\"; exit 0;; esac\n" +
 		"printf '%s\\n' \"$@\" > '" + dir + "/restore.argv'\n" +
 		"while [ $# -gt 0 ]; do if [ \"$1\" = -L ]; then cp \"$2\" '" + dir + "/restore.list'; fi; shift; done\n" +
 		"cat > '" + dir + "/restore.stdin'\n"
@@ -207,10 +213,12 @@ func TestRestoreDatabaseSkipsInstanceExtensions(t *testing.T) {
 // DATA-20: the grants run after the restore, one by one, so one to a role
 // that is gone does not take the others or the data with it.
 func TestRestoreReappliesGrants(t *testing.T) {
-	origPG, origScript := runPG, runPGScript
-	t.Cleanup(func() { runPG, runPGScript = origPG, origScript })
+	origPG, origStatements := runPG, runPGStatements
+	t.Cleanup(func() { runPG, runPGStatements = origPG, origStatements })
+	logged := logRestore(t)
 	var steps []string
 	acl := "3473; 0 0 ACL public TABLE r19 app\n"
+	script := "SET search_path = '';\n--\n-- Name: TABLE r19; Type: ACL\n--\nGRANT SELECT ON TABLE public.r19 TO ro_old;\nGRANT SELECT ON TABLE public.r19 TO alice;\n"
 	runPG = func(_ context.Context, cmd postgres.PGCommand, _ io.Reader, out io.Writer) error {
 		args := strings.Join(cmd.Args, " ")
 		switch {
@@ -224,6 +232,11 @@ func TestRestoreReappliesGrants(t *testing.T) {
 						t.Errorf("privileges list %q %v", b, err)
 					}
 				}
+				if a == "-f" {
+					if err := os.WriteFile(cmd.Args[i+1], []byte(script), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
 			}
 			steps = append(steps, "script")
 		case cmd.Args[0] == "pg_restore":
@@ -231,10 +244,15 @@ func TestRestoreReappliesGrants(t *testing.T) {
 		}
 		return nil
 	}
-	stderr := `psql:x:3: ERROR:  role "ro_old" does not exist`
-	runPGScript = func(_ context.Context, cmd postgres.PGCommand) (string, error) {
+	stderr := `ERROR:  role "ro_old" does not exist`
+	runPGStatements = func(_ context.Context, cmd postgres.PGCommand) (string, error) {
 		if args := strings.Join(cmd.Args, " "); strings.Contains(args, argvTestPassword) || strings.Contains(args, "ON_ERROR_STOP=1") {
 			t.Errorf("argv %s", args)
+		}
+		for _, sql := range []string{"SET search_path = ''", "GRANT SELECT ON TABLE public.r19 TO ro_old", "GRANT SELECT ON TABLE public.r19 TO alice"} {
+			if i := slices.Index(cmd.Args, sql); i < 1 || cmd.Args[i-1] != "-c" {
+				t.Errorf("%q is not an argument of its own: %q", sql, cmd.Args)
+			}
 		}
 		steps = append(steps, "grants")
 		return stderr, nil
@@ -246,12 +264,83 @@ func TestRestoreReappliesGrants(t *testing.T) {
 	if err := restore(); err != nil || strings.Join(steps, ",") != "restore,script,grants" {
 		t.Fatalf("steps %v, err %v", steps, err)
 	}
-	stderr = "psql:x:4: ERROR:  permission denied for schema audit"
-	if err := restore(); err == nil || !strings.Contains(err.Error(), "data is restored") || !strings.Contains(err.Error(), "schema audit") {
-		t.Fatalf("err %v", err)
+	if len(logged()) != 0 {
+		t.Fatalf("logged %v", logged())
+	}
+	// Another error is reported, but the data is there and RunRestore must go on
+	// with the next database.
+	stderr = "ERROR:  permission denied for schema audit"
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(logged(), "\n"); !strings.Contains(got, "not every privilege") || !strings.Contains(got, "schema audit") {
+		t.Fatalf("logged %q", got)
 	}
 	acl = ""
 	if err := restore(); err != nil || strings.Join(steps, ",") != "restore" {
 		t.Fatalf("no grants in the dump: steps %v, err %v", steps, err)
+	}
+}
+
+// The ACL text comes from an uploaded file. As a psql script it could run
+// commands in the API, which has the cluster's keys.
+func TestRestoreRunsNoShellCommandFromTheDump(t *testing.T) {
+	dir := fakeRestoreTools(t)
+	restore := "#!/bin/sh\n" +
+		"if [ \"$1\" = -l ]; then cat '" + dir + "/toc'; exit 0; fi\n" +
+		"while [ $# -gt 0 ]; do if [ \"$1\" = -f ]; then printf '%s\\n' 'GRANT SELECT ON TABLE a TO b;' '\\! touch pwned' 'GRANT SELECT ON TABLE c TO d;' > \"$2\"; fi; shift; done\n"
+	if err := os.WriteFile(filepath.Join(dir, "pg_restore"), []byte(restore), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "psql"), []byte("#!/bin/sh\nenv >> '"+dir+"/psql.env'\nprintf '%s\\n' \"$@\" >> '"+dir+"/psql.argv'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONTROLLER_KEY", "cluster-key")
+	if err := runRestore(context.Background(), argvURL("appdb"), strings.NewReader("PGDMP")); err != nil {
+		t.Fatal(err)
+	}
+	argv, _ := os.ReadFile(filepath.Join(dir, "psql.argv"))
+	if !strings.Contains(string(argv), "-c\nGRANT SELECT ON TABLE a TO b\n") {
+		t.Fatalf("the grants did not run: %q", argv)
+	}
+	for _, line := range strings.Split(string(argv), "\n") {
+		if strings.HasPrefix(line, `\`) || line == "-f" {
+			t.Errorf("psql got %q", line)
+		}
+	}
+	env, _ := os.ReadFile(filepath.Join(dir, "psql.env"))
+	if strings.Contains(string(env), "cluster-key") || !strings.Contains(string(env), "PATH=") {
+		t.Errorf("environment of psql: %q", env)
+	}
+}
+
+// Followers made after the dump, and all of them in a database that the
+// restore had to create, get their access from here.
+func TestRestoreReappliesFollowerReaderGrants(t *testing.T) {
+	orig := runPG
+	t.Cleanup(func() { runPG = orig })
+	const reader = "ro_0123456789abcdef"
+	var got []string
+	runPG = func(_ context.Context, cmd postgres.PGCommand, _ io.Reader, out io.Writer) error {
+		args := strings.Join(cmd.Args, " ")
+		if strings.Contains(args, followerReadersSQL) {
+			_, err := io.WriteString(out, reader+"\n")
+			return err
+		}
+		if strings.Contains(args, reader) {
+			got = cmd.Args
+		} else if cmd.Args[0] == "pg_restore" && len(got) > 0 {
+			t.Error("granted before the restore")
+		}
+		return nil
+	}
+	if err := (execDump{}).RestoreDatabase(context.Background(), argvURL("appdb"), "shop", strings.NewReader("PGDMP")); err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(got, "\n")
+	for _, want := range []string{"/shop", "GRANT CONNECT ON DATABASE shop TO " + reader, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + reader} {
+		if !strings.Contains(args, want) {
+			t.Errorf("no %q in %q", want, args)
+		}
 	}
 }

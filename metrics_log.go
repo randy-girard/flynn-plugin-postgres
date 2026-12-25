@@ -16,8 +16,24 @@ const MetricsPortEnv = "FLYNN_METRICS_PORT"
 // DefaultMetricsPort is used when MetricsPortEnv is unset.
 const DefaultMetricsPort = "9180"
 
-// MetricsLogPath is the only route on the instance metrics listener.
-const MetricsLogPath = "/metrics/log"
+// Routes on the instance metrics listener.
+const (
+	MetricsLogPath = "/metrics/log"
+	DiskSpacePath  = "/disk"
+)
+
+// DiskSpace is the answer of DiskSpacePath: the size of the data volume and
+// what is left of it, in bytes.
+type DiskSpace struct {
+	Total uint64 `json:"total"`
+	Free  uint64 `json:"free"`
+}
+
+// Reserve is what a restore must leave free. Postgres stops, and does not start
+// again, when it cannot write its log.
+func (d DiskSpace) Reserve() uint64 { return min(d.Total/10, 1<<30) }
+
+func (d DiskSpace) Low() bool { return d.Free < d.Reserve() }
 
 // InstanceMetricsPort is $FLYNN_METRICS_PORT, or DefaultMetricsPort.
 func InstanceMetricsPort() string {

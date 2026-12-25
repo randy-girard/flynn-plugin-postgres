@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
@@ -61,24 +62,51 @@ func PsqlStatement(connURL, database string, extra ...string) (PGCommand, error)
 // leaves the GRANTs to PgRestorePrivilegesCommand. The password is not placed
 // on argv.
 func PgRestoreCommand(connURL, database string) (PGCommand, error) {
+	return pgRestoreCommand(connURL, database, "--single-transaction")
+}
+
+// PgRestoreStepwiseCommand is PgRestoreCommand without the transaction, for an
+// instance that has no room for one: an error leaves the database half
+// restored.
+func PgRestoreStepwiseCommand(connURL, database string) (PGCommand, error) {
+	return pgRestoreCommand(connURL, database)
+}
+
+func pgRestoreCommand(connURL, database string, extra ...string) (PGCommand, error) {
 	raw, password, err := libpqCommandURL(connURL, database)
 	if err != nil {
 		return PGCommand{}, err
 	}
-	return PGCommand{
-		Args: []string{
-			"pg_restore",
-			"--no-owner",
-			"--no-privileges",
-			"--clean",
-			"--if-exists",
-			"--exit-on-error",
-			"--single-transaction",
-			"--dbname",
-			raw,
-		},
-		Password: password,
-	}, nil
+	args := append([]string{"pg_restore", "--no-owner", "--no-privileges", "--clean", "--if-exists", "--exit-on-error"}, extra...)
+	return PGCommand{Args: append(args, "--dbname", raw), Password: password}, nil
+}
+
+// Atomic reports whether a failed c changes nothing.
+func (c PGCommand) Atomic() bool { return slices.Contains(c.Args, "--single-transaction") }
+
+// WithApplicationName names the session of c in pg_stat_activity. The
+// connection URL must be the value of --dbname.
+func (c PGCommand) WithApplicationName(name string) (PGCommand, error) {
+	i := slices.Index(c.Args, "--dbname") + 1
+	if i == 0 || i == len(c.Args) {
+		return PGCommand{}, fmt.Errorf("no --dbname in the command")
+	}
+	u, err := url.Parse(c.Args[i])
+	if err != nil {
+		return PGCommand{}, fmt.Errorf("bad postgres URL")
+	}
+	q := u.Query()
+	q.Set("application_name", name)
+	u.RawQuery = q.Encode()
+	c.Args = slices.Clone(c.Args)
+	c.Args[i] = u.String()
+	return c, nil
+}
+
+// PgRestoreCheckCommand reads the whole dump and restores nothing. It fails
+// for a dump that was cut short.
+func PgRestoreCheckCommand(archive string) PGCommand {
+	return PGCommand{Args: []string{"pg_restore", "-f", "/dev/null", archive}}
 }
 
 // PsqlURLStatement runs psql against connURL's own database, which may be the
@@ -109,15 +137,110 @@ func PgRestorePrivilegesCommand(archive, list, out string) PGCommand {
 	return PGCommand{Args: []string{"pg_restore", "--no-owner", "-L", list, "-f", out, archive}}
 }
 
-// PsqlScript runs the SQL file against database and goes on after an error.
-// The caller reads the errors from stderr (PrivilegeErrors). The password is
-// not placed on argv.
-func PsqlScript(connURL, database, file string) (PGCommand, error) {
+// PsqlStatements sends each statement to the server and goes on after an
+// error. The caller reads the errors from stderr (PrivilegeErrors). The text
+// comes from an uploaded dump, so it must not reach psql as a script: psql
+// runs the shell commands (\!) in one. It sends a -c argument to the server as
+// it is, unless that starts with a backslash; PrivilegeStatements gives none
+// that does.
+func PsqlStatements(connURL, database string, stmts []string) (PGCommand, error) {
 	raw, password, err := libpqCommandURL(connURL, database)
 	if err != nil {
 		return PGCommand{}, err
 	}
-	return PGCommand{Args: []string{"psql", raw, "-X", "-q", "-v", "ON_ERROR_STOP=0", "-f", file}, Password: password}, nil
+	args := []string{"psql", raw, "-X", "-q", "-v", "ON_ERROR_STOP=0"}
+	for _, sql := range stmts {
+		if strings.HasPrefix(sql, `\`) {
+			return PGCommand{}, fmt.Errorf("not an SQL statement: %.40q", sql)
+		}
+		args = append(args, "-c", sql)
+	}
+	// psql exits with the result of the last one.
+	return PGCommand{Args: append(args, "-c", "SET client_min_messages = notice"), Password: password}, nil
+}
+
+// Limits of one PsqlStatements command. Linux takes 128 KiB in one argument.
+const (
+	maxPrivilegeStatement = 100 << 10
+	maxPrivilegeBatch     = 256 << 10
+)
+
+var (
+	privilegeRE = regexp.MustCompile(`^(GRANT|REVOKE|ALTER DEFAULT PRIVILEGES)\s`)
+	// The session settings that pg_restore puts before them.
+	privilegeSettingRE = regexp.MustCompile(`^(SET|RESET)\s|^SELECT pg_catalog\.set_config\(`)
+)
+
+// PrivilegeStatements splits the output of PgRestorePrivilegesCommand into
+// batches for PsqlStatements. Each batch starts with the session settings of
+// the dump. skipped counts what is neither a privilege nor a setting.
+func PrivilegeStatements(script string) (batches [][]string, skipped int) {
+	var settings, batch []string
+	size := 0
+	flush := func() {
+		if len(batch) > 0 {
+			batches = append(batches, append(append([]string{}, settings...), batch...))
+		}
+		batch, size = nil, 0
+	}
+	started := false
+	for _, sql := range splitStatements(script) {
+		setting := privilegeSettingRE.MatchString(sql)
+		if !setting && !privilegeRE.MatchString(sql) || len(sql) > maxPrivilegeStatement || strings.ContainsRune(sql, 0) {
+			skipped++
+			continue
+		}
+		if setting && !started {
+			settings = append(settings, sql)
+			continue
+		}
+		started = true
+		if size+len(sql) > maxPrivilegeBatch {
+			flush()
+		}
+		batch = append(batch, sql)
+		size += len(sql)
+	}
+	flush()
+	return batches, skipped
+}
+
+// splitStatements splits SQL at its semicolons, apart from those in quotes and
+// comments, and drops the comments.
+func splitStatements(script string) []string {
+	var out []string
+	var b strings.Builder
+	var quote byte
+	add := func() {
+		if sql := strings.TrimSpace(b.String()); sql != "" {
+			out = append(out, sql)
+		}
+		b.Reset()
+	}
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '-' && strings.HasPrefix(script[i:], "--"):
+			end := strings.IndexByte(script[i:], '\n')
+			if end < 0 {
+				end = len(script) - i
+			}
+			i += end - 1
+			continue
+		case c == ';':
+			add()
+			continue
+		}
+		b.WriteByte(c)
+	}
+	add()
+	return out
 }
 
 // PrivilegesTOCList keeps only the privilege entries of a pg_restore -l
@@ -134,15 +257,17 @@ func PrivilegesTOCList(toc string) string {
 	return b.String()
 }
 
-var missingRoleRE = regexp.MustCompile(`ERROR:  role ".*" does not exist$`)
+// Errors that lose nothing. A dump sets the session user for a grant that
+// another role made; the instance login may not, and makes the grant itself.
+var harmlessPrivilegeErrorRE = regexp.MustCompile(`ERROR:  (role ".*" does not exist|permission denied to set session authorization.*)$`)
 
-// PrivilegeErrors returns the errors in the stderr of a PsqlScript run, apart
-// from grants to roles that no longer exist.
+// PrivilegeErrors returns the errors in the stderr of a PsqlStatements run,
+// apart from grants to roles that no longer exist.
 func PrivilegeErrors(stderr string) error {
 	var lines []string
 	for _, line := range strings.Split(stderr, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.Contains(line, "ERROR:  ") && !missingRoleRE.MatchString(line) {
+		if strings.Contains(line, "ERROR:  ") && !harmlessPrivilegeErrorRE.MatchString(line) {
 			lines = append(lines, line[strings.Index(line, "ERROR:  "):])
 		}
 	}

@@ -275,6 +275,7 @@ func TestRestoreReadsAnUploadInPlace(t *testing.T) {
 			b, err := io.ReadAll(stdin)
 			restored = string(b)
 			return err
+		case cmd.Args[0] == "psql":
 		default:
 			t.Errorf("unexpected command %v", cmd.Args)
 		}

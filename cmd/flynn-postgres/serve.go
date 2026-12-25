@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -151,7 +152,11 @@ var instanceMetricsLog = func(line string) {
 	fmt.Fprintln(os.Stdout, line)
 }
 
-// serveInstanceMetrics serves GET /metrics/log on :$FLYNN_METRICS_PORT.
+// dataDir is the data volume. Tests replace it.
+var dataDir = "/data"
+
+// serveInstanceMetrics serves GET /metrics/log and GET /disk on
+// :$FLYNN_METRICS_PORT.
 // flynn-host scrapes it once a minute; tenant jobs cannot reach the port.
 func serveInstanceMetrics() {
 	addr := ":" + postgres.InstanceMetricsPort()
@@ -174,6 +179,16 @@ func instanceMetricsHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, line)
+	})
+	mux.HandleFunc("GET "+postgres.DiskSpacePath, func(w http.ResponseWriter, r *http.Request) {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(dataDir, &st); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		size := uint64(st.Bsize)
+		_ = json.NewEncoder(w).Encode(postgres.DiskSpace{Total: st.Blocks * size, Free: st.Bavail * size})
 	})
 	return mux
 }

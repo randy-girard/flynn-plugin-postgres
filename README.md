@@ -97,7 +97,9 @@ the follower's instance login and its replication login, but only in the
 follower's own release: the tenant resource env has `FLYNN_POSTGRES_ROLE` and
 `FLYNN_POSTGRES_LEADER`, never `FLYNN_POSTGRES_PRIMARY_URL`. Deleting the
 follower drops its role from the leader (best effort; a leader that is down
-never blocks the delete). The dashboard Users tab does not list or drop it. A
+never blocks the delete). The dashboard Users tab does not list or drop the
+login of a follower that exists; one that was left on such a leader is listed,
+and you can drop it. A
 replacement follower (`pg:upgrade`, broken-follower replacement) keeps the
 same login, so its apps' URLs keep working. If an
 app does not deploy while a broken follower is replaced, both followers stay:
@@ -293,8 +295,7 @@ password too, with the password in `PGPASSWORD`. `flynn pg:psql` does the
 same: the Flynn CLI moves the `DATABASE_URL` password into `PGPASSWORD`, so the
 job's argv and its "started with command" log line carry no password.
 The dashboard dump and restore target the instance's first database, with the
-same `pg_restore --clean --if-exists --exit-on-error --single-transaction --no-privileges` flags as a scheduled
-restore; an instance with no database of its own (only the catalog
+same `pg_restore` flags as a scheduled restore (below); an instance with no database of its own (only the catalog
 `postgres`) has nothing to dump or restore from the dashboard.
 The dump is streamed while `pg_dump` runs; if it fails halfway, the browser
 reports a failed download and the API log has the reason. A restore reads the
@@ -308,7 +309,9 @@ Every instance release has `FLYNN_METRICS_PORT=9180`. The postgres job serves
 `GET /metrics/log` on that port (9180 when unset). The response is
 `200 text/plain` with one line, collected on request with a 1.5 s timeout.
 Keys that fail to collect are omitted. The port is not a release process port
-and tenant jobs cannot reach it; flynn-host can.
+and tenant jobs cannot reach it; flynn-host and the plugin API can.
+`GET /disk` on it answers `{"total": <bytes>, "free": <bytes>}` for the data
+volume.
 
 ```text
 flynn-postgres source=postgresql-harbor-12345 addon=res-abc sample#service-available=1 sample#db_size=1024bytes sample#tables=3 sample#active-connections=2 sample#index-cache-hit-rate=0.99000
@@ -332,8 +335,29 @@ A restore runs in one transaction per database: if it fails, that database
 stays as it was before the restore. Until it commits, queries on the restored
 tables wait. The dump's `GRANT`s run after that, one by one: a grant to a role
 that no longer exists (a removed follower's login, a dropped user) is skipped.
-Followers and users created after the dump keep their access through the
-database's default privileges.
+Any other refused privilege is logged; the restore goes on and counts as done.
+Every follower's login gets its read access again, also in a database that the
+restore had to create. Users created after the dump keep their access through
+the database's default privileges, but not in a database that the restore had
+to create.
+
+That transaction needs room on the data volume for the old and the new data at
+once. The API asks the instance for its free space (`GET /disk` on the metrics
+port) before and during the restore, and stops it when less than a tenth of the
+volume, at most 1 GiB, is left. The database is then as it was. Drop the tables
+that the dump replaces, or restore into a larger instance. A restore that
+deadlocks with a running app starts again, up to five times in all.
+
+Two kinds of instances get a restore without the transaction, and a warning in
+the API log. An error then leaves the database half restored:
+
+- An instance that has not run `pg:maintenance` since the plugin has this check:
+  it does not report its free space.
+- A database with more tables than one transaction can lock. An instance made by
+  an older plugin locks about 700 tables; `start.sh` sets
+  `max_locks_per_transaction = 1024` for new ones, which is enough for more than
+  4000. Followers copy the setting. It does not change on an instance that has
+  data, because its followers would stop until they have it too.
 
 A restore (dashboard file or `pg:restore`) skips the dump's `EXTENSION` entries
 and their comments. Every instance database gets `uuid-ossp`, `pgcrypto` and
