@@ -112,7 +112,7 @@ func TestUpgradeSwitchFailureKeepsTheOldPrimary(t *testing.T) {
 			sw := o.Switch
 			o.Switch = func(fol, leader *postgres.Instance) error {
 				orig := runSQL
-				defer func() { runSQL = orig }()
+				defer func() { readerDrops.Wait(); runSQL = orig }()
 				runSQL = func(u, q string) (string, error) {
 					if q == sqlReceiveReplay {
 						return "6000|5000", nil

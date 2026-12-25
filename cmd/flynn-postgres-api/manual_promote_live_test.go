@@ -459,6 +459,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	origSQL, origWait := runSQL, waitInstanceReady
 	origCatch, origVerify, origPoll := manualCatchupTimeout, manualVerifyTimeout, manualPoll
 	t.Cleanup(func() {
+		readerDrops.Wait()
 		runSQL, waitInstanceReady = origSQL, origWait
 		manualCatchupTimeout, manualVerifyTimeout, manualPoll = origCatch, origVerify, origPoll
 	})

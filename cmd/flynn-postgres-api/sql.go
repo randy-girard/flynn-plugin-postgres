@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -503,7 +504,12 @@ func (h *handler) dropFollowerReader(fol, leader *postgres.Instance) {
 	}
 	leaderCopy := *leader
 	name := fol.ReaderUser
+	readerDrops.Add(1)
 	go func() {
+		defer readerDrops.Done()
 		_ = dropUserOnInstance(&leaderCopy, name, "")
 	}()
 }
+
+// readerDrops are the drops that still run. Tests wait for them.
+var readerDrops sync.WaitGroup

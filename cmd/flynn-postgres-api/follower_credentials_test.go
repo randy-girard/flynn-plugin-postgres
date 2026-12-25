@@ -55,7 +55,7 @@ func TestStartIsolatedFollowerCreatesReaderOnLeader(t *testing.T) {
 	leader, fol := readerFollowerPair()
 	var calls []sqlCall
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(connURL, query string) (string, error) {
 		user, db := urlUserDB(connURL)
 		calls = append(calls, sqlCall{user: user, db: db, query: query, releases: len(ctrl.releases)})
@@ -107,7 +107,7 @@ func TestStartIsolatedFollowerReaderFailureCreatesNothing(t *testing.T) {
 	ctrl := &fakeInstanceControl{}
 	leader, fol := readerFollowerPair()
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) { return "", errors.New("leader down") }
 	if err := startIsolatedInstance(ctrl, "img-1", fol, leader, nil, func(string, time.Duration) error { return nil }); err == nil {
 		t.Fatal("follow must fail when the reader role cannot be created")
@@ -175,7 +175,7 @@ func TestHTTPProvisionFollowerReturnsOwnLogin(t *testing.T) {
 	var mu sync.Mutex
 	var queries []string
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(_ string, query string) (string, error) {
 		mu.Lock()
 		queries = append(queries, query)
@@ -229,7 +229,7 @@ func TestDropFollowerReaderRunsOnLeader(t *testing.T) {
 	h := newHandler(store)
 	dropped := make(chan string, 8)
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(connURL, query string) (string, error) {
 		user, _ := urlUserDB(connURL)
 		if strings.Contains(query, "DROP ROLE IF EXISTS ro_fol") {
@@ -261,7 +261,7 @@ func TestDropFollowerReaderDoesNotBlock(t *testing.T) {
 	h := newHandler(postgres.NewStore())
 	orig := runSQL
 	block := make(chan struct{})
-	t.Cleanup(func() { close(block); runSQL = orig })
+	t.Cleanup(func() { close(block); readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) { <-block; return "", errors.New("down") }
 	done := make(chan struct{})
 	go func() {
@@ -312,7 +312,7 @@ func TestDeprovisionFollowerDropsReader(t *testing.T) {
 	writeResourceLog = func(*handler, string, string) {}
 	dropped := make(chan struct{}, 1)
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	store := postgres.NewStore()
 	h := newHandler(store)
 	h.client = ctl
@@ -364,7 +364,7 @@ func TestCollectUsersHidesFollowerReader(t *testing.T) {
 	_ = ctl.CreateApp(&ct.App{Name: leader.App})
 	_ = ctl.CreateApp(&ct.App{Name: fol.App})
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) {
 		return leader.AppUser + "\n" + fol.ReaderUser + "\nreporting\n", nil
 	}
@@ -416,7 +416,7 @@ func restartedHandler(t *testing.T) (*handler, *postgres.Instance) {
 func TestCollectUsersHidesFollowerReaderAfterRestart(t *testing.T) {
 	h, leader := restartedHandler(t)
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) {
 		return leader.AppUser + "\n" + otherReader + "\nreporting\n", nil
 	}
@@ -426,7 +426,7 @@ func TestCollectUsersHidesFollowerReaderAfterRestart(t *testing.T) {
 func TestDropUserRefusesFollowerReaderAfterRestart(t *testing.T) {
 	h, leader := restartedHandler(t)
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(_, query string) (string, error) {
 		t.Errorf("ran %s", query)
 		return "", nil
@@ -452,7 +452,7 @@ func TestLeftoverFollowerReaderCanBeDropped(t *testing.T) {
 	ctl := h.client.(deleteCtl)
 	ctl.apps = ctl.apps[:2]
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	dropped := false
 	runSQL = func(_, query string) (string, error) {
 		if strings.Contains(query, "DROP ROLE IF EXISTS "+otherReader) {
@@ -490,7 +490,7 @@ func TestFollowerReaderIsProtectedWhileTheFollowersAreUnknown(t *testing.T) {
 	h, leader := restartedHandler(t)
 	ctl := h.client.(deleteCtl)
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) {
 		return leader.AppUser + "\n" + otherReader + "\nreporting\n", nil
 	}

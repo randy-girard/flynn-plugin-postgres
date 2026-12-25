@@ -97,9 +97,14 @@ func main() {
 	if h.client != nil {
 		h.backupScheduler().Start()
 	}
-	if err := http.Serve(ln, h); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := http.Serve(ln, withRequestLog(h)); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		shutdown.Fatal(err)
 	}
+}
+
+// withRequestLog logs requests, and gives the errors of one its req_id.
+func withRequestLog(h http.Handler) http.Handler {
+	return httphelper.ContextInjector("postgres-api", httphelper.NewRequestLogger(h))
 }
 
 type handler struct {

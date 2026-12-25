@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/inconshreveable/log15"
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn/pkg/pluginui"
 	"os"
@@ -221,6 +222,35 @@ func TestDashDumpFailureIsNotAFile(t *testing.T) {
 	h.ServeHTTP(rec, dashFileRequest(context.Background(), "/dashboard/api/dump", ""))
 	if rec.Code != http.StatusBadGateway || rec.Header().Get("Content-Disposition") != "" {
 		t.Fatalf("%d %v %s", rec.Code, rec.Header(), rec.Body)
+	}
+}
+
+// A dump that fails after its first bytes ends the connection. Only the log can
+// say why, and which request it was.
+func TestLateDumpFailureIsLoggedWithItsRequest(t *testing.T) {
+	h := withRequestLog(dashFileHandler(t))
+	orig, origLog := runDump, log15.Root().GetHandler()
+	t.Cleanup(func() { runDump = orig; log15.Root().SetHandler(origLog) })
+	var lines []string
+	log15.Root().SetHandler(log15.FuncHandler(func(r *log15.Record) error {
+		lines = append(lines, string(log15.LogfmtFormat().Format(r)))
+		return nil
+	}))
+	runDump = func(_ context.Context, _ string, w io.Writer) error {
+		_, _ = io.WriteString(w, "PGDMP")
+		return errors.New("pg_dump: exit status 1")
+	}
+	func() {
+		defer func() {
+			if recover() != http.ErrAbortHandler {
+				t.Error("the browser gets a short file as a whole one")
+			}
+		}()
+		h.ServeHTTP(httptest.NewRecorder(), dashFileRequest(context.Background(), "/dashboard/api/dump", ""))
+	}()
+	got := strings.Join(lines, "")
+	if !strings.Contains(got, "dump failed after") || !strings.Contains(got, "component=postgres-api") || strings.Count(got, "req_id=") != 2 {
+		t.Fatalf("logged %s", got)
 	}
 }
 

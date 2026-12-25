@@ -31,7 +31,7 @@ func TestFollowerReaderSkipsDatabaseDroppedOutsideThePlugin(t *testing.T) {
 	leader.Databases = append(leader.Databases, postgres.Database{Name: "e2e_db_gone"})
 	var joined []string
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(connURL, query string) (string, error) {
 		_, db := urlUserDB(connURL)
 		if strings.Contains(query, pgDatabaseListQuery) {
@@ -58,7 +58,7 @@ func TestFollowerReaderSkipsDatabaseDroppedOutsideThePlugin(t *testing.T) {
 func TestFollowerReaderSkipsDatabaseDroppedDuringGrant(t *testing.T) {
 	leader, fol := readerFollowerPair()
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(connURL, query string) (string, error) {
 		_, db := urlUserDB(connURL)
 		if strings.Contains(query, pgDatabaseListQuery) {
@@ -86,7 +86,7 @@ func TestFollowerReaderRetriesWhileLeaderUnreachable(t *testing.T) {
 	refused := 3
 	var created bool
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(_ string, query string) (string, error) {
 		if refused > 0 {
 			refused--
@@ -114,7 +114,7 @@ func TestFollowerReaderUnreachableLeaderIsRetryable(t *testing.T) {
 	fastReaderRetry(t, 20*time.Millisecond)
 	leader, fol := readerFollowerPair()
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) {
 		return "", errors.New(`psql: exit status 2: psql: error: connection to server at "leader.x.discoverd" (100.100.61.7), port 5432 failed: Connection refused`)
 	}
@@ -148,7 +148,7 @@ func TestFollowerReaderDoesNotRetrySQLErrors(t *testing.T) {
 	leader, fol := readerFollowerPair()
 	calls := 0
 	orig := runSQL
-	t.Cleanup(func() { runSQL = orig })
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) {
 		calls++
 		return "", errors.New("psql: exit status 1: ERROR:  permission denied to create role")
