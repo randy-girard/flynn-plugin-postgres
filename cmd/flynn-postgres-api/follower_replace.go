@@ -157,8 +157,13 @@ func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
 		if nf, err = h.startReplacement(old, primary); err != nil {
 			return err
 		}
-	} else if !h.followerStreaming(nf) {
-		return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
+	} else {
+		// After an API restart old has it again, from its release. The primary
+		// takes one such follower, so nf could not be replaced itself.
+		_ = h.store.SetAutoFailover(old.ID, false)
+		if !h.followerStreaming(nf) {
+			return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
+		}
 	}
 	if err := h.cutoverAttachedApps(old, nf); err != nil {
 		if named, listErr := h.startedReplacement(old, primary); listErr == nil && named == nil {

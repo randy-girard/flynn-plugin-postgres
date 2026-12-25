@@ -167,6 +167,56 @@ func TestRecreateFollowerFinishesAfterRestart(t *testing.T) {
 	}
 }
 
+// The first replacement breaks before shop-b moved to it, and the API restarts:
+// both followers have auto-failover in their release then. A primary has only
+// one such follower, so no other replacement could start.
+func TestReplacementThatBreaksIsReplacedAfterRestart(t *testing.T) {
+	rig, ctl, _, _ := brokenFollowerRig(t)
+	now := time.Now()
+	rig.h.replaceBrokenFollowers()
+	first := ctl.created[0]
+	rig.node(first).recovery = false
+	rig.node(first).stuck = true
+
+	h := newHandler(postgres.NewStore())
+	h.client, h.imageID, h.availability, h.hostFits = rig.h.client, rig.h.imageID, rig.h.availability, rig.h.hostFits
+	h.store.LoadMissing = func(name string) *postgres.Instance { return loadLivePostgres(h.client, name) }
+	h.clock = func() time.Time { return now }
+	ctl.failDeploy = nil
+	for range 4 {
+		now = now.Add(replaceRetryMax)
+		h.failoverTick(newFailoverDowntime(), true)
+	}
+	if len(ctl.created) != 2 {
+		t.Fatalf("created %v, want a replacement of %s", ctl.created, first)
+	}
+	for _, app := range []string{"shop-a", "shop-b"} {
+		if got := urlApp(ctl.currentRelease(t, app).Env); got != ctl.created[1] {
+			t.Errorf("%s on %s, want %s", app, got, ctl.created[1])
+		}
+	}
+	if len(ctl.deleted) != 2 {
+		t.Errorf("deleted %v, want both broken followers", ctl.deleted)
+	}
+}
+
+// A replacement that was promoted since, or follows another primary, cannot
+// take over from the old follower.
+func TestStartedReplacementMustFollowThePrimary(t *testing.T) {
+	rig, ctl, leader, fol := brokenFollowerRig(t)
+	rig.h.replaceBrokenFollowers()
+	nf, err := rig.store.Get(ctl.created[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rig.h.startedReplacement(fol, leader); err != nil || got == nil || got.ID != nf.ID {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if got, _ := rig.h.startedReplacement(fol, &postgres.Instance{ID: "other", App: "other"}); got != nil {
+		t.Fatalf("%s follows another primary", got.App)
+	}
+}
+
 // The resource's ExternalID stays the first follower's ID for ever, so a
 // follower that was itself a replacement is found by the record on its app.
 func TestRecreateFollowerFinishesASecondReplacement(t *testing.T) {
