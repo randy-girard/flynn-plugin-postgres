@@ -245,3 +245,25 @@ func TestDeployTenantPostgresEnvUpdatesTheRole(t *testing.T) {
 		t.Fatalf("env %v", env)
 	}
 }
+
+// An automatic failover keeps the service name, so the apps' env still has the
+// first instance's name when the next cutover comes.
+func TestDeployTenantPostgresEnvMovesTheStableName(t *testing.T) {
+	previous := &postgres.Instance{App: "postgresql-aaa-11111", ServiceHost: "leader.postgresql-aaa-11111.discoverd", ServiceAlias: "postgresql-stable-00000", Role: postgres.RoleDeposed}
+	promoted := &postgres.Instance{App: "postgresql-bbb-22222", ServiceHost: "leader.postgresql-bbb-22222.discoverd", Role: postgres.RolePrimary}
+	ctrl := &fakeTenantDeploy{
+		apps: []*ct.App{{ID: "shop", Name: "shop"}},
+		releases: map[string]*ct.Release{"shop": {ID: "live", Env: map[string]string{
+			"FLYNN_POSTGRES": "postgresql-stable-00000",
+			"DATABASE_URL":   "postgres://u:p@leader.postgresql-stable-00000.discoverd:5432/db",
+			"PGHOST":         "leader.postgresql-stable-00000.discoverd",
+		}}},
+	}
+	if err := deployTenantPostgresEnv(ctrl, "shop", previous, promoted); err != nil {
+		t.Fatal(err)
+	}
+	env := ctrl.releases["shop"].Env
+	if env["FLYNN_POSTGRES"] != promoted.App || env["PGHOST"] != promoted.ServiceHost || !strings.Contains(env["DATABASE_URL"], promoted.ServiceHost) {
+		t.Fatalf("env %v", env)
+	}
+}

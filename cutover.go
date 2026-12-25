@@ -54,7 +54,8 @@ func RewriteTenantEnv(env map[string]string, previous, promoted *Instance) bool 
 	name, had := env["FLYNN_POSTGRES"]
 	RewriteAttachmentEnv(env, previous, promoted)
 	RewriteReaderLogin(env, promoted)
-	ours := had && name != "" && (name == promoted.App || previous != nil && name == previous.App)
+	// After an automatic failover the env still has the name behind the alias.
+	ours := had && name != "" && (name == promoted.App || previous != nil && (name == previous.App || name == previous.StableService()))
 	if !ours {
 		delete(env, "FLYNN_POSTGRES")
 		if had {
