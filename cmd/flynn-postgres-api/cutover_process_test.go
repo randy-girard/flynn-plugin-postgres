@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	postgres "github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
@@ -242,6 +243,24 @@ func TestReplacementUnderTheServedName(t *testing.T) {
 	}
 }
 
+// upgradeEnds waits until an upgrade is over, so that nothing of it runs on
+// in the next test.
+func upgradeEnds(t *testing.T, store *postgres.Store, id string) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		task, err := store.GetTask(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Status == postgres.TaskFailed || task.Status == postgres.TaskDone {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the upgrade is still %s", task.Status)
+		}
+	}
+}
+
 // The next process to fail over must hand on the name the apps use.
 func TestTheServedNameIsLearned(t *testing.T) {
 	for _, via := range []string{"watch", "upgrade"} {
@@ -249,8 +268,12 @@ func TestTheServedNameIsLearned(t *testing.T) {
 		if via == "watch" {
 			r.h.adoptFailoverTargets(r.flaky)
 		} else {
-			// It starts nothing: this runtime does not exist.
-			_, _ = r.h.startUpgrade(r.leader.ID, postgres.UpgradeOptions{Runtime: "no-such-runtime"})
+			// Its time is over at once.
+			task, err := r.h.startUpgrade(r.leader.ID, postgres.UpgradeOptions{Timeout: time.Nanosecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			upgradeEnds(t, r.h.store, task.ID)
 		}
 		if got := storeGet(t, r.h.store, r.leader.App).StableService(); got != gonePostgres {
 			t.Errorf("%s: the primary serves %s", via, got)
@@ -268,7 +291,7 @@ func TestServedNameNeedsAPrimaryRelease(t *testing.T) {
 		t.Errorf("the watch says a deposed instance serves %s", got.StableService())
 	}
 	r.flaky.release = r.leader.App
-	if _, err := r.h.startUpgrade(r.leader.ID, postgres.UpgradeOptions{Runtime: "no-such-runtime"}); !errors.Is(err, errCtl) {
+	if _, err := r.h.startUpgrade(r.leader.ID, postgres.UpgradeOptions{}); !errors.Is(err, errCtl) {
 		t.Errorf("upgrade without the release: %v", err)
 	}
 	if code, body := r.promote(); code == 200 || !strings.Contains(body, "nothing was changed") {
