@@ -1546,15 +1546,10 @@ func ReservedReaderName(name string) bool {
 	return readerNameRE.MatchString(strings.TrimSpace(name))
 }
 
-// IsFollowerReader reports whether name is a follower's own login (NEW-06).
-// The role lives on the leader too, so the dashboard must not drop it there.
-// The name alone decides for generated logins: this store may not know the
-// follower, after an API restart or when another replica provisioned it
-// (DATA-19).
+// IsFollowerReader reports whether name is the login of a follower in this
+// store (NEW-06). The role lives on the leader too, so the dashboard must not
+// drop it there.
 func (s *Store) IsFollowerReader(name string) bool {
-	if ReservedReaderName(name) {
-		return true
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.followerReaderLocked(name)

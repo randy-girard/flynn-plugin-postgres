@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	controller "github.com/randy-girard/flynn/controller/client"
 )
 
 // runSQL runs a single statement against a postgres URL. The password goes
@@ -278,7 +279,7 @@ func (h *handler) dropUserOnInstance(id, name, database string) error {
 	if inst.ReadOnly || inst.Role == postgres.RoleFollower {
 		return postgres.ErrReadOnly
 	}
-	if h.store.IsFollowerReader(name) {
+	if h.followerReader()(name) {
 		return fmt.Errorf("cannot drop %s: it is a follower's login", name)
 	}
 	if h.live() {
@@ -291,6 +292,61 @@ func (h *handler) dropUserOnInstance(id, name, database string) error {
 		return nil
 	}
 	return h.store.DropUser(id, name)
+}
+
+// followerReader returns a func that reports whether a login belongs to a
+// follower. This process may not know the follower, after a restart or when
+// another one provisioned it (DATA-19), so a name of that form is looked up in
+// the releases of all instances. A login that no follower has is left over from
+// one that was destroyed while its leader was down: it can be dropped.
+func (h *handler) followerReader() func(name string) bool {
+	var used map[string]bool
+	return func(name string) bool {
+		if h.store != nil && h.store.IsFollowerReader(name) {
+			return true
+		}
+		if !postgres.ReservedReaderName(name) {
+			return false
+		}
+		if used == nil {
+			var err error
+			if used, err = h.followerReaders(); err != nil {
+				if h.log != nil {
+					h.log.Error("list the followers' logins", "err", err)
+				}
+				used = nil
+				return true
+			}
+		}
+		return used[strings.ToLower(strings.TrimSpace(name))]
+	}
+}
+
+func (h *handler) followerReaders() (map[string]bool, error) {
+	if h.client == nil {
+		return nil, errors.New("no controller")
+	}
+	apps, err := h.client.AppList()
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	for _, app := range apps {
+		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+			continue
+		}
+		rel, err := h.client.GetAppRelease(app.ID)
+		if errors.Is(err, controller.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if name := strings.TrimSpace(rel.Env[postgres.EnvReaderUser]); name != "" {
+			used[strings.ToLower(name)] = true
+		}
+	}
+	return used, nil
 }
 
 // createFollowerReader creates the follower's own read-only login on its

@@ -712,6 +712,7 @@ func (h *handler) collectUsers(sess *dashui.Session) []userView {
 	})
 	var out []userView
 	seen := map[string]int{}
+	followerReader := h.followerReader()
 	add := func(u userView) {
 		u.Name = strings.TrimSpace(u.Name)
 		if u.Name == "" {
@@ -719,7 +720,7 @@ func (h *handler) collectUsers(sess *dashui.Session) []userView {
 		}
 		// A follower's own login lives on its leader too (replication
 		// copies roles). It belongs to the follower, not this list.
-		if h.store != nil && h.store.IsFollowerReader(u.Name) {
+		if followerReader(u.Name) {
 			return
 		}
 		key := strings.ToLower(u.Name)

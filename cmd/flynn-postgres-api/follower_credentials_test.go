@@ -11,6 +11,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
+	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 )
 
@@ -387,23 +388,30 @@ func assertReaderHidden(t *testing.T, users []userView, reader string) {
 	}
 }
 
+const otherReader = "ro_00112233aabbccdd"
+
 // restartedHandler knows the leader but not its follower, like an API
-// process that restarted or did not provision the follower (DATA-19).
+// process that restarted or did not provision the follower (DATA-19). The
+// follower's app has the login otherReader.
 func restartedHandler(t *testing.T) (*handler, *postgres.Instance) {
 	t.Helper()
 	store := postgres.NewStore()
 	h := newHandler(store)
-	h.client = deleteCtl{newSizeCtl(t, true)}
+	ctl := deleteCtl{newSizeCtl(t, true)}
+	h.client = ctl
 	h.imageID = "00000000-0000-0000-0000-0000000000aa"
 	leader, _, err := store.Provision(postgres.ProvisionRequest{App: "web"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = h.client.(deleteCtl).CreateApp(&ct.App{Name: leader.App})
+	const fol = "postgresql-basin-73690"
+	_ = ctl.CreateApp(&ct.App{Name: leader.App})
+	_ = ctl.CreateApp(&ct.App{Name: "web"})
+	_ = ctl.CreateApp(&ct.App{Name: fol})
+	ctl.current[leader.App] = &ct.Release{}
+	ctl.current[fol] = &ct.Release{Env: map[string]string{postgres.EnvReaderUser: otherReader}}
 	return h, leader
 }
-
-const otherReader = "ro_00112233aabbccdd"
 
 func TestCollectUsersHidesFollowerReaderAfterRestart(t *testing.T) {
 	h, leader := restartedHandler(t)
@@ -431,5 +439,66 @@ func TestDropUserRefusesFollowerReaderAfterRestart(t *testing.T) {
 	// Nobody can take the name either: it would be hidden and undroppable.
 	if err := h.createUserOnInstance(leader.ID, otherReader, "pw", ""); err == nil || !strings.Contains(err.Error(), "reserved") {
 		t.Fatalf("create: %v", err)
+	}
+	if err := h.store.AddUser(leader.ID, otherReader, "pw", ""); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("store: %v", err)
+	}
+}
+
+// The login of a follower that was destroyed while its leader was down stays
+// on the leader. It still works, so the Users tab must show it and drop it.
+func TestLeftoverFollowerReaderCanBeDropped(t *testing.T) {
+	h, leader := restartedHandler(t)
+	ctl := h.client.(deleteCtl)
+	ctl.apps = ctl.apps[:2]
+	orig := runSQL
+	t.Cleanup(func() { runSQL = orig })
+	dropped := false
+	runSQL = func(_, query string) (string, error) {
+		if strings.Contains(query, "DROP ROLE IF EXISTS "+otherReader) {
+			dropped = true
+		}
+		if strings.Contains(query, "FROM pg_roles") {
+			return leader.AppUser + "\n" + otherReader + "\n", nil
+		}
+		return "", nil
+	}
+	listed := false
+	for _, u := range h.collectUsers(&dashui.Session{AppID: "web", AppName: "web"}) {
+		listed = listed || u.Name == otherReader
+	}
+	if !listed {
+		t.Error("the Users tab hides a login that no follower has")
+	}
+	if err := h.dropUserOnInstance(leader.ID, otherReader, ""); err != nil || !dropped {
+		t.Fatalf("dropped %v, err %v", dropped, err)
+	}
+}
+
+type failingAppList struct{ deleteCtl }
+
+func (failingAppList) AppList() ([]*ct.App, error) { return nil, errors.New("controller is down") }
+
+type failingRelease struct{ deleteCtl }
+
+func (failingRelease) GetAppRelease(string) (*ct.Release, error) {
+	return nil, errors.New("controller is down")
+}
+
+// Without the list of followers any such login may be in use.
+func TestFollowerReaderIsProtectedWhileTheFollowersAreUnknown(t *testing.T) {
+	h, leader := restartedHandler(t)
+	ctl := h.client.(deleteCtl)
+	orig := runSQL
+	t.Cleanup(func() { runSQL = orig })
+	runSQL = func(string, string) (string, error) {
+		return leader.AppUser + "\n" + otherReader + "\nreporting\n", nil
+	}
+	for _, c := range []controller.Client{failingAppList{ctl}, failingRelease{ctl}} {
+		h.client = c
+		if err := h.dropUserOnInstance(leader.ID, otherReader, ""); err == nil || !strings.Contains(err.Error(), "follower") {
+			t.Errorf("%T: drop %v", c, err)
+		}
+		assertReaderHidden(t, h.collectUsers(&dashui.Session{AppID: "web", AppName: "web"}), otherReader)
 	}
 }
