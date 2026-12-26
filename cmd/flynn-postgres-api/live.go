@@ -848,20 +848,24 @@ type isolatedImageClient interface {
 	SetAppRelease(string, string) error
 }
 
-func isolatedImageStale(rel *ct.Release, imageID, storedEngine string) bool {
+// isolatedImageStale is whether an instance has to move to imageID, also when
+// it is there but lacks what a new instance gets (fill). On another engine line
+// it is an upgrade that does that.
+func isolatedImageStale(rel *ct.Release, imageID, storedEngine string, fill pluginkit.Backfill) bool {
 	if rel == nil || strings.TrimSpace(imageID) == "" || len(rel.ArtifactIDs) == 0 {
 		return false
 	}
-	if strings.TrimSpace(rel.ArtifactIDs[0]) == strings.TrimSpace(imageID) {
+	if strings.TrimSpace(rel.ArtifactIDs[0]) == strings.TrimSpace(imageID) && len(fill.Missing(rel)) == 0 {
 		return false
 	}
 	return clusterUpgradeSkip(rel, nil, storedEngine)
 }
 
 // imageRefreshAction is swap (follower promote) for a stale primary, inplace
-// bounce for a leftover replica, or skip when the squashfs already matches.
-func imageRefreshAction(inst *postgres.Instance, rel *ct.Release, imageID string) string {
-	if inst == nil || !isolatedImageStale(rel, imageID, inst.EngineVersion) {
+// bounce for a leftover replica, or skip when the squashfs already matches and
+// nothing is missing (fill).
+func imageRefreshAction(inst *postgres.Instance, rel *ct.Release, imageID string, fill pluginkit.Backfill) string {
+	if inst == nil || !isolatedImageStale(rel, imageID, inst.EngineVersion, fill) {
 		return "skip"
 	}
 	if inst.Role == postgres.RoleFollower {
@@ -870,12 +874,25 @@ func imageRefreshAction(inst *postgres.Instance, rel *ct.Release, imageID string
 	return "swap"
 }
 
+// backfill is what an instance made by an older plugin can lack: the limits of
+// its runtime (NEW-75). It has no admin HTTP, so it needs no key.
+func (h *handler) backfill() (pluginkit.Backfill, error) {
+	return pluginkit.NewBackfill(h.client, dbruntime.EnginePostgres, postgres.ProcessName)
+}
+
 func (h *handler) refreshIsolatedImages() {
 	h.refreshIsolatedImagesOnly(nil)
 }
 
 func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 	if h == nil || !h.live() {
+		return
+	}
+	fill, err := h.backfill()
+	if err != nil {
+		if h.log != nil {
+			h.log.Error("image refresh", "err", err)
+		}
 		return
 	}
 	swapping := map[string]bool{}
@@ -887,7 +904,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 			continue
 		}
 		rel, err := h.client.GetAppRelease(inst.App)
-		if err != nil || imageRefreshAction(inst, rel, h.rolloutImageID()) != "swap" {
+		if err != nil || imageRefreshAction(inst, rel, h.rolloutImageID(), fill) != "swap" {
 			continue
 		}
 		if imageSwapReplicaExists(h.client, inst.App, h.rolloutImageID()) {
@@ -947,7 +964,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 			// A crash-looping replica is not streaming, so recreate waits until
 			// it times out and the stale image never gets replaced. Bounce
 			// onto the current image first; start.sh restores standby.signal.
-			if rel, err := h.client.GetAppRelease(inst.App); err == nil && imageRefreshAction(inst, rel, h.rolloutImageID()) == "inplace" {
+			if rel, err := h.client.GetAppRelease(inst.App); err == nil && imageRefreshAction(inst, rel, h.rolloutImageID(), fill) == "inplace" {
 				if err := h.refreshInstanceImage(inst); err != nil && h.log != nil {
 					h.log.Error("refresh isolated image", "app", inst.App, "err", err)
 				}
@@ -1217,6 +1234,10 @@ func (h *handler) imageRefreshCandidates() []*postgres.Instance {
 // refreshPrimaryInPlace restarts a primary on the current image when a swap did
 // not work. It does nothing while a switch of the primary is not settled.
 func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
+	fill, err := h.backfill()
+	if err != nil {
+		return err
+	}
 	check, release, err := h.claim(inst.App)
 	if err != nil {
 		return err
@@ -1226,18 +1247,22 @@ func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
 		return err
 	}
 	rel, err := h.client.GetAppRelease(inst.App)
-	if err != nil || !isolatedImageStale(rel, controllerArtifactID(h.rolloutImageID()), inst.EngineVersion) {
+	if err != nil || !isolatedImageStale(rel, controllerArtifactID(h.rolloutImageID()), inst.EngineVersion, fill) {
 		return err
 	}
 	if role := postgres.Role(rel.Env["FLYNN_POSTGRES_ROLE"]); role == postgres.RoleFollower || role == postgres.RoleDeposed {
 		return nil // Another instance was promoted in its place, so it stays stopped.
 	}
-	return h.restartOnImage(inst, check)
+	return h.restartOnImage(inst, fill, check)
 }
 
 // refreshInstanceImage is refreshIsolatedPluginImage with the engine version of
 // the release recorded in the store. It does nothing during a switch of inst.
 func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
+	fill, err := h.backfill()
+	if err != nil {
+		return err
+	}
 	_, release, err := h.claim(inst.App)
 	if err != nil {
 		return err
@@ -1246,7 +1271,7 @@ func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 	if err := h.refuseStored(inst.App); err != nil {
 		return err
 	}
-	if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst); err != nil {
+	if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst, fill); err != nil {
 		return err
 	}
 	h.store.SetEngineVersion(inst.App, inst.EngineVersion)
@@ -1254,10 +1279,11 @@ func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 }
 
 // refreshIsolatedPluginImage moves an existing isolated postgres app onto the
-// current plugin squashfs without a logical engine upgrade. plugin:update
+// current plugin squashfs without a logical engine upgrade, with what it lacks
+// (fill). plugin:update
 // --rebuild only restarts postgres-plugin; this is what picks up
 // the GET /metrics/log endpoint in already-provisioned databases.
-func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *postgres.Instance) error {
+func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *postgres.Instance, fill pluginkit.Backfill) error {
 	if c == nil || inst == nil || strings.TrimSpace(imageID) == "" {
 		return nil
 	}
@@ -1276,7 +1302,7 @@ func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *pos
 	if err != nil || rel == nil {
 		return err
 	}
-	if !isolatedImageStale(rel, imageID, inst.EngineVersion) {
+	if !isolatedImageStale(rel, imageID, inst.EngineVersion, fill) {
 		return nil
 	}
 	next := *rel
@@ -1289,6 +1315,7 @@ func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *pos
 	next.Env["ENGINE_VERSION"] = postgres.EngineVersion()
 	next.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
 	stampInstanceMetricsPort(next.Env)
+	fill.Apply(&next)
 	if err := c.CreateRelease(app.ID, &next); err != nil {
 		return err
 	}

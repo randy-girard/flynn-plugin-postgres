@@ -12,6 +12,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
@@ -513,7 +514,8 @@ func (h *handler) ensureRecords(leader *postgres.Instance, check func() error) (
 	if ok {
 		return release, nil
 	}
-	if err := h.restartOnImage(leader, check); err != nil {
+	// Maintenance adds what it lacks; a promote does not wait for that.
+	if err := h.restartOnImage(leader, pluginkit.Backfill{Engine: dbruntime.EnginePostgres}, check); err != nil {
 		return "", fmt.Errorf("primary %s does not record a clean stop, and its restart on the current image failed: %w", leader.App, err)
 	}
 	if _, release, ok, err = h.recordOf(leader.App); err == nil && !ok {
@@ -522,8 +524,9 @@ func (h *handler) ensureRecords(leader *postgres.Instance, check func() error) (
 	return release, err
 }
 
-// restartOnImage restarts a primary on the current image, with the same data.
-func (h *handler) restartOnImage(inst *postgres.Instance, check func() error) error {
+// restartOnImage restarts a primary on the current image, with the same data and
+// with what it lacks (fill).
+func (h *handler) restartOnImage(inst *postgres.Instance, fill pluginkit.Backfill, check func() error) error {
 	image := controllerArtifactID(h.rolloutImageID())
 	if image == "" {
 		return errors.New("the id of the plugin image is not known")
@@ -539,6 +542,7 @@ func (h *handler) restartOnImage(inst *postgres.Instance, check func() error) er
 		rel.Env["ENGINE_VERSION"] = postgres.EngineVersion()
 		rel.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
 		stampInstanceMetricsPort(rel.Env)
+		fill.Apply(rel)
 		next = rel
 		return nil
 	}

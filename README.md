@@ -600,6 +600,22 @@ one-off jobs are refused) as a plugin CLI job, the `flynn-host` form on
 running. `flynn-*-api` refuses any subcommand it does not know (exit 2) instead
 of starting the API server.
 
+#### Resources made by an older plugin
+
+`pg:maintenance` also adds what such a resource lacks. A resource that lacks
+something is not `already current`, even on the current image.
+
+- The CPU and memory limits of its database runtime, and `shared_buffers` and
+  `effective_cache_size` (`FLYNN_DB_SHARED_BUFFERS`,
+  `FLYNN_DB_EFFECTIVE_CACHE_SIZE`) for that memory. The runtime was not
+  recorded, so it is the one published runtime with the disk size of the volume,
+  otherwise `small`.
+
+Only what is missing is added. Limits from `flynn -a <instance> limit:set` and
+settings in the instance's own env stay, and no limit gets lower. The app
+runtime `small` (`limit:runtime`) counts as no limits, because the controller
+gives it to every process without limits.
+
 ### Engine version
 
 The image ships PostgreSQL 16.16. `flynn pg:info` and the dashboard show the
@@ -657,7 +673,8 @@ The release also carries `FLYNN_DB_SHARED_BUFFERS` (25% of the memory limit)
 and `FLYNN_DB_EFFECTIVE_CACHE_SIZE` (75%). `start.sh` writes them into
 `postgresql.conf` on every start (`apply_memory_settings`), replacing initdb's
 or the leader's copied value; check with `SHOW shared_buffers`. Instances
-created before have no such env and keep `shared_buffers = 128MB`.
+created before have no such env and keep `shared_buffers = 128MB` until
+[maintenance](#resources-made-by-an-older-plugin) adds it.
 
 ## State machine
 

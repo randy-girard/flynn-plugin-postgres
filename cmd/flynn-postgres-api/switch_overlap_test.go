@@ -971,7 +971,7 @@ func TestImageSwapClaimTakesTheLockAndGoes(t *testing.T) {
 		defer release()
 		rel := rig.ctl.releases[rig.ctl.current[app]]
 		rel.ArtifactIDs, rel.Env["ENGINE_VERSION"] = []string{"img-before"}, postgres.EngineVersion()
-		if act := imageRefreshAction(mustGet(t, rig.store, app), rel, rig.h.rolloutImageID()); act != "swap" {
+		if act := imageRefreshAction(mustGet(t, rig.store, app), rel, rig.h.rolloutImageID(), pluginkit.Backfill{Engine: "postgres"}); act != "swap" {
 			t.Fatalf("action %s", act)
 		}
 		rig.h.refreshIsolatedImages()
@@ -1619,7 +1619,7 @@ func TestUpgradeOfAPrimaryWhosePromoteIsUnfinished(t *testing.T) {
 	rig, two, leader, fol, deploys = setup()
 	rel := rig.ctl.releases[rig.ctl.current[rig.ctl.key(fol.App)]]
 	rel.ArtifactIDs = []string{"11111111-0000-0000-0000-0000000000aa"}
-	if !isolatedImageStale(rel, controllerArtifactID(two.rolloutImageID()), "") {
+	if !isolatedImageStale(rel, controllerArtifactID(two.rolloutImageID()), "", pluginkit.Backfill{Engine: "postgres"}) {
 		t.Fatal("the image is not stale")
 	}
 	if err := two.refreshPrimaryInPlace(mustGet(t, two.store, fol.App)); err == nil {

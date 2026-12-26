@@ -3,9 +3,11 @@ package main
 import (
 	"strings"
 
+	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/host/resource"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // instanceResources is the CPU and memory limits for a new instance's job:
@@ -35,7 +37,11 @@ func instanceResources(c any, engine, runtime string, cpu, memory int64, leaderA
 	}
 	if g, ok := c.(releaser); ok {
 		if rel, err := g.GetAppRelease(leaderApp); err == nil && rel != nil {
-			return releaseResources(rel), nil
+			// The limits of a leader from before the runtimes had any are not
+			// the ones of its runtime.
+			sized := *rel
+			pluginkit.Backfill{Engine: engine, Process: postgres.ProcessName, Catalog: cat}.Apply(&sized)
+			return releaseResources(&sized), nil
 		}
 	}
 	return nil, nil

@@ -6,6 +6,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // DATA-42: a new patch release in the plugin image reaches an existing
@@ -17,16 +18,16 @@ func TestPatchReleaseIsAnImageRefresh(t *testing.T) {
 	for _, installed := range []string{"16", "16.9"} {
 		rel := &ct.Release{ArtifactIDs: []string{"img-old"}, Env: map[string]string{"ENGINE_VERSION": installed}}
 		primary := &postgres.Instance{App: "postgresql-basin-73690", Role: postgres.RolePrimary, EngineVersion: installed}
-		if got := imageRefreshAction(primary, rel, "img-new"); got != "swap" {
+		if got := imageRefreshAction(primary, rel, "img-new", pluginkit.Backfill{Engine: "postgres"}); got != "swap" {
 			t.Errorf("primary on %s: %s, want swap", installed, got)
 		}
 		follower := &postgres.Instance{App: "postgresql-orchid-80127", Role: postgres.RoleFollower, EngineVersion: installed}
-		if got := imageRefreshAction(follower, rel, "img-new"); got != "inplace" {
+		if got := imageRefreshAction(follower, rel, "img-new", pluginkit.Backfill{Engine: "postgres"}); got != "inplace" {
 			t.Errorf("follower on %s: %s, want inplace", installed, got)
 		}
 	}
 	rel := &ct.Release{ArtifactIDs: []string{"img-old"}, Env: map[string]string{"ENGINE_VERSION": "15.4"}}
-	if got := imageRefreshAction(&postgres.Instance{App: "postgresql-basin-73690", Role: postgres.RolePrimary}, rel, "img-new"); got != "skip" {
+	if got := imageRefreshAction(&postgres.Instance{App: "postgresql-basin-73690", Role: postgres.RolePrimary}, rel, "img-new", pluginkit.Backfill{Engine: "postgres"}); got != "skip" {
 		t.Errorf("another major version: %s, want skip (the engine upgrade owns it)", got)
 	}
 }
@@ -44,7 +45,7 @@ func TestRefreshIsolatedPluginImageStampsEngineVersion(t *testing.T) {
 		current: map[string]string{"a1": "old"},
 	}
 	inst := &postgres.Instance{App: "postgresql-basin-73690", Role: postgres.RoleFollower, EngineVersion: "16"}
-	if err := refreshIsolatedPluginImage(ctrl, "img-new", inst); err != nil {
+	if err := refreshIsolatedPluginImage(ctrl, "img-new", inst, pluginkit.Backfill{Engine: "postgres"}); err != nil {
 		t.Fatal(err)
 	}
 	rel, _ := ctrl.GetAppRelease("a1")

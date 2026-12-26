@@ -88,6 +88,8 @@ The datastore delete guard (`pg:upgrade` after-drop and the orphan follower reap
 
 `dashboard.resource` in `flynn-plugin.json` is what the cluster dashboard shows and offers for a resource. `internal/dashui/manifest_resource_test.go` checks its commands, variables and metric names against this plugin. Change `web/src/api/resourceEngines.json` in the dashboard repo too: it has a copy for plugins without the block.
 
+Instances from an older plugin (NEW-75): maintenance adds missing limits and engine memory settings with `pluginkit.Backfill`, from `refreshIsolatedImagesOnly` (`live.go`). An instance that lacks them is not current. Give a new setting that every instance needs to `Backfill` in Flynn, not to one plugin. Tests: `backfill_test.go`.
+
 ## Dashboard SSO
 
 SSO verification is `github.com/randy-girard/flynn/pkg/pluginui` called from `internal/dashui` (set `dashui.PluginName` to the manifest name; a test checks it). Tests that use `DASHBOARD_SSO_OPTIONAL=1` pass permissions in `X-Flynn-Dashboard-Permissions`; write checks refuse an empty set. Register state-changing routes with `wrapWrite` (a test enforces it).
