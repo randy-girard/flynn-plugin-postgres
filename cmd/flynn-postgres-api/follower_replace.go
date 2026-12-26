@@ -61,7 +61,11 @@ func (h *handler) startUpgrade(id string, opts postgres.UpgradeOptions) (*postgr
 	if h == nil || h.store == nil {
 		return nil, postgres.ErrNotFound
 	}
-	if inst, err := h.refreshInstance(id); err == nil && inst != nil {
+	inst, err := h.refreshInstance(id)
+	if err != nil {
+		return nil, err
+	}
+	if inst != nil {
 		h.adoptLiveFollowers(inst)
 	}
 	if h.live() {

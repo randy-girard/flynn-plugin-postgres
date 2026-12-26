@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -72,16 +74,9 @@ func (h *handler) fenceIsolatedApp(app string) error {
 // fenceRunningApp scales the release that is actually running to 0 and waits
 // until that job is gone. A list or scale error refuses promotion.
 func fenceRunningApp(h *handler, app string) error {
-	jobs, err := h.listAppJobs(app)
+	ids, err := h.releasesInUse(app)
 	if err != nil {
 		return err
-	}
-	ids := map[string]struct{}{}
-	for _, j := range jobs {
-		if j == nil || !jobOccupies(j.State) || strings.TrimSpace(j.ReleaseID) == "" {
-			continue
-		}
-		ids[j.ReleaseID] = struct{}{}
 	}
 	if len(ids) == 0 {
 		rel, err := h.releaseOf(app)
@@ -101,7 +96,7 @@ func fenceRunningApp(h *handler, app string) error {
 			return err
 		}
 	}
-	jobs, err = h.listAppJobs(app)
+	jobs, err := h.listAppJobs(app)
 	if err != nil {
 		return err
 	}
@@ -111,6 +106,43 @@ func fenceRunningApp(h *handler, app string) error {
 		}
 	}
 	return nil
+}
+
+// releasesInUse are the releases of app that have a postgres job, or whose
+// formation asks for one. When its host is lost a job does not run, but the
+// scheduler starts it again as soon as the host is back. A job also stays on
+// an older release when its app's release is stamped without a restart.
+func (h *handler) releasesInUse(app string) (map[string]struct{}, error) {
+	jobs, err := h.listAppJobs(app)
+	if err != nil {
+		return nil, err
+	}
+	ids := map[string]struct{}{}
+	for _, j := range jobs {
+		if j != nil && jobOccupies(j.State) && strings.TrimSpace(j.ReleaseID) != "" {
+			ids[j.ReleaseID] = struct{}{}
+		}
+	}
+	formations, err := h.listFormations(app)
+	if err != nil {
+		return nil, fmt.Errorf("list the formations of %s: %w", app, err)
+	}
+	for _, f := range formations {
+		if f != nil && f.Processes[postgres.ProcessName] > 0 {
+			ids[f.ReleaseID] = struct{}{}
+		}
+	}
+	return ids, nil
+}
+
+func (h *handler) listFormations(app string) ([]*ct.Formation, error) {
+	if h.formations != nil {
+		return h.formations(app)
+	}
+	if h.client == nil {
+		return nil, nil
+	}
+	return h.client.FormationList(app)
 }
 
 func jobOccupies(state ct.JobState) bool {
@@ -350,47 +382,62 @@ func (h *handler) reapDue() bool {
 	return now-last >= int64(reapEvery) && h.lastReap.CompareAndSwap(last, now)
 }
 
-// retargetFollowerJobs restarts user followers so they stream from the
-// stable discoverd name the new primary claims.
-func (h *handler) retargetFollowerJobs(primary *postgres.Instance) {
+// retargetFollowerJobs restamps each user follower of primary and restarts
+// its job when the release changed, or when an earlier try left it without a
+// job on that release.
+func (h *handler) retargetFollowerJobs(primary *postgres.Instance) error {
 	if h == nil || h.store == nil || primary == nil {
-		return
+		return nil
 	}
+	var errs []string
 	for _, id := range primary.Followers {
 		fol, err := h.store.Get(id)
 		if err != nil || fol == nil || fol.Role != postgres.RoleFollower || fol.PlatformReplica {
 			continue
 		}
-		if err := h.retargetFollowerJob(fol); err != nil && h.log != nil {
-			h.log.Error("retarget follower", "app", fol.App, "err", err)
+		if err := h.retargetFollowerJob(fol); err != nil && !isNotFound(err) {
+			errs = append(errs, fol.App+": "+err.Error())
+			if h.log != nil {
+				h.log.Error("retarget follower", "app", fol.App, "err", err)
+			}
 		}
 	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
-	if h == nil || h.client == nil || fol == nil || strings.TrimSpace(fol.App) == "" {
+	if h.client == nil {
 		return nil
 	}
-	var leader *postgres.Instance
-	if h.store != nil && fol.LeaderID != "" {
-		leader, _ = h.store.Get(fol.LeaderID)
-	}
-	app, err := h.client.GetApp(fol.App)
-	if err != nil || app == nil {
+	before, err := h.releaseOf(fol.App)
+	if err != nil || before == nil {
 		return err
 	}
-	oldRel, err := h.client.GetAppRelease(app.ID)
-	if err != nil || oldRel == nil {
+	if err := h.stampIsolatedRole(fol); err != nil {
 		return err
 	}
-	if err := stampIsolatedRole(h.client, fol, leader); err != nil {
+	after, err := h.releaseOf(fol.App)
+	if err != nil || after == nil {
 		return err
 	}
-	newRel, err := h.client.GetAppRelease(app.ID)
-	if err != nil || newRel == nil {
+	if after.ID == before.ID {
+		jobs, err := h.listAppJobs(fol.App)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(jobs, func(j *ct.Job) bool {
+			return j != nil && j.ReleaseID == after.ID && jobOccupies(j.State)
+		}) {
+			return nil
+		}
+	}
+	if err := h.fenceIsolatedApp(fol.App); err != nil {
 		return err
 	}
-	return bounceIsolatedRelease(h.client, app.ID, oldRel.ID, newRel.ID, oldRel)
+	return h.scaleTo(fol.App, after.ID, instanceScaleOptions())
 }
 
 func (h *handler) rejectPlatformReplicaControl(id string) error {
@@ -573,6 +620,10 @@ func (h *handler) releaseWantsReplica(primary *postgres.Instance) bool {
 	if err != nil || rel == nil {
 		return false
 	}
+	return releaseReplicaPending(rel)
+}
+
+func releaseReplicaPending(rel *ct.Release) bool {
 	return strings.EqualFold(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_REPLICA_PENDING"]), "true")
 }
 

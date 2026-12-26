@@ -79,12 +79,8 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if err != nil {
 			return nil, err
 		}
-		if opts.PrimaryDown {
-			err = h.recordPromotion(res, postgres.CodeFailover, "reason=auto")
-		} else {
-			err = h.afterManualPromote(res)
-		}
-		if err != nil {
+		h.emitPromoted(res, opts)
+		if err := h.recordPromotion(res, opts); err != nil {
 			return nil, err
 		}
 		return res, nil
@@ -93,28 +89,48 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	if err != nil {
 		return nil, err
 	}
-	names := []string{fol.App}
-	leader := h.leaderOf(fol)
-	if leader != nil {
-		names = []string{leader.App, fol.App}
-	} else if fol.Role == postgres.RoleFollower {
-		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
-	}
-	check, release, err := h.claim(names...)
+	// Every switch that fol is part of holds this lock. The store of this
+	// process can be older than what another one did, so all that decides is
+	// read under it.
+	check, release, err := h.claim(fol.App)
 	if err != nil {
 		return nil, fmt.Errorf("promote refused: %w", err)
 	}
 	defer release()
-	if fol, err = h.seeFinished(fol); err != nil {
-		return nil, err
-	}
-	if fol.Role != postgres.RoleFollower {
-		if h.alreadyWritable(fol) {
-			// A retry: finish moving the retired primary's apps.
-			res := &postgres.PromoteResult{Promoted: fol, PreviousLeader: h.retiredBy(fol)}
-			return res, h.switchoverApps(res)
+	if !opts.PrimaryDown {
+		if err := h.settleStored(fol.App, opts.Force, check); err != nil {
+			return nil, fmt.Errorf("promote refused: %w", err)
 		}
+	}
+	rel, err := h.instanceRelease(fol)
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
+	}
+	if releaseIsPrimary(rel) {
+		return h.promoteAgain(fol, rel, opts, check)
+	}
+	fol = h.refreshFrom(fol, rel)
+	if fol.Role != postgres.RoleFollower || strings.TrimSpace(fol.LeaderID) == "" {
 		return nil, postgres.ErrNotFollower
+	}
+	leader := h.leaderOf(fol)
+	if leader == nil {
+		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
+	}
+	// Its other followers have to follow fol. A failover does not wait for a
+	// release that cannot be read.
+	if _, err := h.refreshFollowers(leader); err != nil && !opts.PrimaryDown {
+		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
+	}
+	leaderCheck, leaderRelease, err := h.claim(leader.App)
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: %w", err)
+	}
+	defer leaderRelease()
+	folCheck := check
+	check = func() error { return errors.Join(folCheck(), leaderCheck()) }
+	if err := h.reviveHalfRetired(fol, leader, opts); err != nil {
+		return nil, fmt.Errorf("promote refused: %w", err)
 	}
 	if err := h.checkRoles(leader.App, fol.App); err != nil {
 		return nil, fmt.Errorf("promote refused: %w", err)
@@ -157,7 +173,15 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	if err != nil {
 		return nil, err
 	}
-	res, err := h.finishPromote(sw.kind, fol.ID, failover)
+	record := h.store.Switchover
+	if failover {
+		record = h.store.PromoteKeepingService
+	}
+	res, err := record(fol.ID)
+	if err == nil {
+		h.emitPromoted(res, opts)
+		err = h.recordPromotion(res, opts)
+	}
 	if err == nil {
 		err = kept
 	}
@@ -190,14 +214,63 @@ func (h *handler) runSwitch(sw *dbSwitch) (kept, err error) {
 	return nil, fmt.Errorf("%s of %s failed: %w; rolled back: %s is %s again", sw.kind, fol.App, err, fol.App, was)
 }
 
-// afterManualPromote records a verified promotion: topology, releases of
-// the deposed primary, resource env, the replacement replica, and (plain
-// follower) the switchover of the old primary's apps.
-func (h *handler) afterManualPromote(res *postgres.PromoteResult) error {
-	if err := h.recordPromotion(res, postgres.CodePromoted, "reason=manual"); err != nil {
-		return err
+// emitPromoted reports a promotion once, not again when it is finished later.
+func (h *handler) emitPromoted(res *postgres.PromoteResult, opts promoteOptions) {
+	if res == nil || res.Promoted == nil {
+		return
 	}
-	return h.switchoverApps(res)
+	code, reason := postgres.CodePromoted, "reason=manual"
+	if opts.PrimaryDown {
+		code, reason = postgres.CodeFailover, "reason=auto"
+	}
+	fromApp, toApp := "", res.Promoted.App
+	if res.PreviousLeader != nil {
+		fromApp = res.PreviousLeader.App
+	}
+	h.emitTopology(code, res.Promoted, fromApp, toApp, reason)
+	if res.PreviousLeader != nil && res.PreviousLeader.Role == postgres.RoleDeposed {
+		h.emitTopology(postgres.CodeDeposed, res.PreviousLeader, fromApp, toApp, reason)
+	}
+}
+
+// recordPromotion records a verified promotion: releases, user followers,
+// the replacement replica and, after a manual one, the apps. It does all of
+// it that it can; pg:promote again does the rest.
+func (h *handler) recordPromotion(res *postgres.PromoteResult, opts promoteOptions) error {
+	if res == nil || res.Promoted == nil {
+		return nil
+	}
+	app := res.Promoted.App
+	var left []string
+	step := func(what string, err error) {
+		if err != nil {
+			left = append(left, what+": "+strings.ReplaceAll(err.Error(), "\n", "; "))
+		}
+	}
+	step("record it as the primary", h.stampIsolatedRole(res.Promoted))
+	if res.PreviousLeader != nil && res.PreviousLeader.Role == postgres.RoleDeposed {
+		step("mark "+res.PreviousLeader.App+" as retired", h.stampIsolatedRole(res.PreviousLeader))
+		h.logSync(res.PreviousLeader)
+		step("restart the other followers", h.retargetFollowerJobs(res.Promoted))
+		_ = h.ensureAutoFailoverReplica(nil, res.Promoted)
+	}
+	if opts.PrimaryDown {
+		h.logSync(res.Promoted)
+	} else {
+		step("move the apps", h.switchoverApps(res))
+	}
+	if len(left) == 0 {
+		return nil
+	}
+	err := fmt.Errorf("%s is the primary, but its promote is not complete: %s; run pg:promote %s again to finish", app, strings.Join(left, "; "), app)
+	if opts.PrimaryDown {
+		// The watch has its new primary: a failover does not fail on this.
+		if h.log != nil {
+			h.log.Error("failover is not complete", "app", app, "err", err)
+		}
+		return nil
+	}
+	return err
 }
 
 // switchoverApps moves the retired primary's attachments (and the promoted
@@ -210,55 +283,16 @@ func (h *handler) switchoverApps(res *postgres.PromoteResult) error {
 	if res == nil || res.Promoted == nil || !h.live() {
 		return nil
 	}
-	if strings.TrimSpace(res.Promoted.ServiceAlias) != "" {
-		if err := h.syncResourceEnv(res.Promoted); err != nil {
-			return fmt.Errorf("%s is the primary, but its resource does not hand out a writable login yet: %w; run pg:promote %s again to finish", res.Promoted.App, err, res.Promoted.App)
-		}
-		return nil
-	}
-	rewritten, err := h.cutoverAttachedAppsReport(res.PreviousLeader, res.Promoted)
-	res.Rewritten = rewritten
+	err := h.syncResourceEnv(res.Promoted)
 	if err != nil {
-		return fmt.Errorf("%s is the primary, but its apps were not all moved: %w; run pg:promote %s again to finish", res.Promoted.App, err, res.Promoted.App)
+		err = fmt.Errorf("its resource does not hand out a writable login yet: %w", err)
 	}
-	return nil
-}
-
-// retiredBy is the deposed primary a switchover to inst retired, if this
-// process knows it.
-func (h *handler) retiredBy(inst *postgres.Instance) *postgres.Instance {
-	if h == nil || h.store == nil || inst == nil {
-		return nil
-	}
-	for _, cand := range h.store.All() {
-		if cand != nil && cand.Role == postgres.RoleDeposed && (cand.LeaderID == inst.ID || cand.LeaderID == inst.App) {
-			return cand
-		}
-	}
-	return nil
-}
-
-func (h *handler) recordPromotion(res *postgres.PromoteResult, code, reason string) error {
-	if res == nil || res.Promoted == nil {
-		return nil
-	}
-	fromApp, toApp := "", res.Promoted.App
-	if res.PreviousLeader != nil {
-		fromApp = res.PreviousLeader.App
-	}
-	h.emitTopology(code, res.Promoted, fromApp, toApp, reason)
-	if err := h.stampIsolatedRole(res.Promoted); err != nil {
+	if strings.TrimSpace(res.Promoted.ServiceAlias) != "" {
 		return err
 	}
-	if res.PreviousLeader != nil && res.PreviousLeader.Role == postgres.RoleDeposed {
-		h.emitTopology(postgres.CodeDeposed, res.PreviousLeader, fromApp, toApp, reason)
-		_ = h.stampIsolatedRole(res.PreviousLeader)
-		h.logSync(res.PreviousLeader)
-		h.retargetFollowerJobs(res.Promoted)
-		_ = h.ensureAutoFailoverReplica(nil, res.Promoted)
-	}
-	h.logSync(res.Promoted)
-	return nil
+	rewritten, moveErr := h.cutoverAttachedAppsReport(res.PreviousLeader, res.Promoted)
+	res.Rewritten = rewritten
+	return errors.Join(err, moveErr)
 }
 
 // logSync is syncResourceEnv for a promotion, which stands when it fails.
@@ -293,6 +327,9 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 		return nil, fmt.Errorf("unfollow refused: %w", err)
 	}
 	defer release()
+	if err := h.settleStored(before.App, false, check); err != nil {
+		return nil, fmt.Errorf("unfollow refused: %w", err)
+	}
 	now, err := h.seeFinished(before)
 	if err != nil {
 		return nil, err

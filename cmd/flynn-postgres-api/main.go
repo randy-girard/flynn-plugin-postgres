@@ -149,6 +149,7 @@ type handler struct {
 	copies       workSlots
 	lastReap     atomic.Int64
 	jobs         func(string) ([]*ct.Job, error)
+	formations   func(string) ([]*ct.Formation, error)
 	scaleRelease func(app, release string, opts ct.ScaleOptions) error
 	getRelease   func(string) (*ct.Release, error)
 	hostFits     func() ([]postgres.HostFit, error)
@@ -358,7 +359,7 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 		}
 	}
 	if h.live() && h.client != nil && strings.TrimSpace(inst.App) != "" {
-		h.purgeTenantBackups(inst)
+		h.deleteResourceBackups(id, inst.App)
 		if inst.Role == postgres.RoleFollower && inst.LeaderID != "" {
 			if leader, err := h.store.Get(inst.LeaderID); err == nil {
 				h.dropFollowerReader(inst, leader)

@@ -123,8 +123,11 @@ func (h *handler) giveCopyOwnLogin(inst *postgres.Instance) (*postgres.Instance,
 // promoted primary, whose app role is also the login of the apps that moved to
 // it from the retired one.
 func (h *handler) unfollowedByOldPlugin(inst *postgres.Instance, rel *ct.Release) (bool, error) {
-	if strings.TrimSpace(inst.ReaderUser) == "" || strings.TrimSpace(rel.Env[postgres.EnvServiceAlias]) != "" || h.retiredBy(inst) != nil {
+	if strings.TrimSpace(inst.ReaderUser) == "" || strings.TrimSpace(rel.Env[postgres.EnvServiceAlias]) != "" {
 		return false, nil
+	}
+	if _, retired, err := h.retiredFor(inst); err != nil || retired != nil {
+		return false, err
 	}
 	list, err := h.allResources()
 	if err != nil {

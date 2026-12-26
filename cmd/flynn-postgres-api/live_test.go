@@ -268,39 +268,6 @@ func TestImageRefreshActionSwapsStalePrimary(t *testing.T) {
 	}
 }
 
-func TestPromoteIsolatedJobStampsPrimaryAndBounces(t *testing.T) {
-	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-orchid-80127"}},
-		releases: []*ct.Release{{
-			ID:          "old",
-			ArtifactIDs: []string{"img"},
-			Env:         map[string]string{"FLYNN_POSTGRES": "postgresql-orchid-80127", "FLYNN_POSTGRES_ROLE": "follower", "ENGINE_VERSION": postgres.EngineVersion()},
-			Processes:   map[string]ct.ProcessType{postgres.ProcessName: {}},
-		}},
-		current: map[string]string{"a1": "old"},
-	}
-	inst := &postgres.Instance{App: "postgresql-orchid-80127", Role: postgres.RolePrimary}
-	if err := promoteIsolatedJob(ctrl, inst, func(string, time.Duration) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	rel, err := ctrl.GetAppRelease("a1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rel.Env["FLYNN_POSTGRES_ROLE"] != "primary" {
-		t.Fatalf("role=%s", rel.Env["FLYNN_POSTGRES_ROLE"])
-	}
-	if rel.Env["POSTGRES_SERVICE_ALIAS"] != "" {
-		t.Fatalf("must not alias the old service: %s", rel.Env["POSTGRES_SERVICE_ALIAS"])
-	}
-	if len(ctrl.scaled) < 2 {
-		t.Fatalf("bounce scales=%d", len(ctrl.scaled))
-	}
-	if ctrl.scaled[0].Processes[postgres.ProcessName] != 0 {
-		t.Fatalf("first bounce scale must stop old job: %#v", ctrl.scaled[0])
-	}
-}
-
 func TestImageRefreshOptionsStreamingDropsPrevious(t *testing.T) {
 	h := newHandler(postgres.NewStore())
 	opts := h.imageRefreshOptions(&postgres.Instance{Runtime: "perf-l"})

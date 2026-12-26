@@ -138,6 +138,7 @@ func TestManualPromoteIsASwitchover(t *testing.T) {
 
 func TestManualSwitchoverRetriesTheTenantCutover(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, false)
+	rig.ctl.listApps = true
 	withTenant(t, rig, leader, fol)
 	rig.ctl.failDeploy = map[string]error{"shop-a": errors.New("deploy timed out")}
 	rec := rig.post("/databases/"+fol.ID+"/promote", "{}")
@@ -161,6 +162,7 @@ func TestManualSwitchoverRetriesTheTenantCutover(t *testing.T) {
 // Other followers of the old primary replicate from the promoted one.
 func TestManualSwitchoverRetargetsOtherFollowers(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, false)
+	rig.ctl.listApps = true
 	other, _, err := rig.store.Provision(postgres.ProvisionRequest{App: "shop-a", Follow: leader.App})
 	if err != nil {
 		t.Fatal(err)

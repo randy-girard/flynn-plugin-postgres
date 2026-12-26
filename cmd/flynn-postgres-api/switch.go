@@ -136,29 +136,71 @@ func (h *handler) claimRemoval(inst *postgres.Instance) (release func(), err err
 	if err != nil {
 		return nil, err
 	}
-	apps, err := h.client.AppList()
-	if err != nil {
-		err = fmt.Errorf("%w: look for an unfinished switch of %s: %w", errControllerUnavailable, inst.App, err)
-	}
-	for _, app := range apps {
-		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" {
-			continue
-		}
-		// An unreadable one counts for the app that it is on.
-		names := []string{app.Name}
-		if s, serr := pluginkit.SwitchOf(app); serr == nil {
-			names = append(names, switchNames(s)...)
-		}
-		if slices.Contains(names, inst.App) {
-			err = fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed", inst.App)
-			break
-		}
+	stored, err := h.storedSwitch(inst.App)
+	if stored != nil {
+		err = fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed", inst.App)
 	}
 	if err != nil {
 		release()
 		return nil, err
 	}
 	return release, nil
+}
+
+// storedSwitch returns the app that has an unfinished switch of name, or nil. A
+// switch that cannot be read counts for the app that it is on.
+func (h *handler) storedSwitch(name string) (*ct.App, error) {
+	apps, err := h.client.AppList()
+	if err != nil {
+		return nil, fmt.Errorf("%w: look for an unfinished switch of %s: %w", errControllerUnavailable, name, err)
+	}
+	for _, app := range apps {
+		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" {
+			continue
+		}
+		names := []string{app.Name}
+		if s, err := pluginkit.SwitchOf(app); err == nil {
+			names = append(names, switchNames(s)...)
+		}
+		if slices.Contains(names, name) {
+			return app, nil
+		}
+	}
+	return nil, nil
+}
+
+// settleStored ends an unfinished switch of name, which the caller has claimed,
+// so that a repeated command need not wait for the watch. After an undo it
+// waits until the primary is back. force goes on without it: it may be gone.
+func (h *handler) settleStored(name string, force bool, check func() error) error {
+	app, err := h.storedSwitch(name)
+	if err != nil || app == nil {
+		return err
+	}
+	s, err := pluginkit.SwitchOf(app)
+	if err != nil {
+		return err
+	}
+	what, err := h.settleSwitch(app, name, check)
+	if err != nil {
+		return fmt.Errorf("an earlier switch of %s is not finished, and cannot be ended yet: %w", name, err)
+	}
+	h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
+	if !strings.HasSuffix(what, settledUndone) || s.Old.App == "" {
+		return nil
+	}
+	old, err := h.liveInstance(s.Old.App)
+	if err == nil && force {
+		_ = h.waitBack(old, settleBackWait)
+		return nil
+	}
+	if err == nil {
+		err = h.waitBack(old, manualVerifyTimeout)
+	}
+	if err != nil {
+		return fmt.Errorf("an earlier switch of %s was undone, and its primary is not back yet: %w", name, err)
+	}
+	return nil
 }
 
 // checkRoles reads the roles under the lock. Until then the other API process
@@ -508,7 +550,7 @@ func (h *handler) startSettling(term *failoverTerm) {
 			names = switchNames(s)
 		}
 		h.work.start(term.ctx, h.promotes, names, func(*workTask) {
-			what, err := h.settleSwitch(app)
+			what, err := h.settleSwitch(app, "", nil)
 			switch {
 			case errors.Is(err, pluginkit.ErrLocked):
 				// It still runs.
@@ -540,16 +582,26 @@ func postgresApp(app *ct.App) bool {
 	return retired || postgres.IsolatedInstanceApp(app.Name)
 }
 
-func (h *handler) settleSwitch(app *ct.App) (what string, err error) {
+// settledUndone ends what settleSwitch says about a switch that it undid.
+const settledUndone = " undone"
+
+// settleSwitch ends the switch that is stored on app. held is an app that the
+// caller has claimed, with its check, or "".
+func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error) (what string, err error) {
 	s, err := pluginkit.SwitchOf(app)
 	if err != nil {
 		return "", err
 	}
-	check, release, err := h.claim(switchNames(s)...)
+	names := slices.DeleteFunc(switchNames(s), func(name string) bool { return name == held })
+	check, release, err := h.claim(names...)
 	if err != nil {
 		return "", err
 	}
 	defer release()
+	if held != "" {
+		own := check
+		check = func() error { return errors.Join(heldCheck(), own()) }
+	}
 	// The job that did the switch may have finished it by now.
 	if s, err = h.switchOn(app.ID); err != nil || s == nil {
 		return "", err
@@ -564,7 +616,7 @@ func (h *handler) settleSwitch(app *ct.App) (what string, err error) {
 		if kind == switchUpgrade {
 			h.dropUndoneCopy(s)
 		}
-		return kind + " undone", nil
+		return kind + settledUndone, nil
 	}
 	if err := h.finishSwitch(s); err != nil {
 		h.logSwitch("a finished switch left work", "app", app.Name, "kind", kind, "err", err)
@@ -627,44 +679,32 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 		_, err := h.finishUnfollow(fol)
 		return err
 	}
-	leader, err := h.liveInstance(s.Old.App)
-	if err != nil {
-		return err
-	}
 	if kind == switchUpgrade {
+		leader, err := h.liveInstance(s.Old.App)
+		if err != nil {
+			return err
+		}
 		h.store.Refresh(fol)
 		return h.cutoverAttachedApps(leader, fol)
 	}
-	alias := fol.ServiceAlias
-	if cur, err := h.store.Get(fol.App); err != nil || cur.Role != postgres.RoleFollower || cur.LeaderID == "" {
-		// This process knows them only from their new releases. Put back what
-		// the store of the other one had.
-		leader.Role, leader.ReadOnly, leader.LeaderID = postgres.RolePrimary, false, ""
-		leader = h.store.Refresh(leader)
-		fol.Role, fol.ReadOnly, fol.LeaderID = postgres.RoleFollower, true, leader.ID
-		fol.ServiceAlias, fol.AutoFailover = "", alias != ""
-		h.store.Refresh(fol)
-	}
-	h.adoptLiveFollowers(leader)
-	_, err = h.finishPromote(kind, fol.App, alias != "")
-	return err
-}
-
-// finishPromote records a promotion: the roles in the store and the releases,
-// the followers, and the apps of the old primary.
-func (h *handler) finishPromote(kind, id string, keepService bool) (*postgres.PromoteResult, error) {
-	record := h.store.Switchover
-	if keepService {
-		record = h.store.PromoteKeepingService
-	}
-	res, err := record(id)
+	rel, err := h.instanceRelease(fol)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if kind == switchFailover {
-		return res, h.recordPromotion(res, postgres.CodeFailover, "reason=auto")
+	all, old, err := h.retiredFor(fol)
+	if err != nil {
+		return err
 	}
-	return res, h.afterManualPromote(res)
+	if old == nil {
+		return fmt.Errorf("no primary is retired for %s", fol.App)
+	}
+	if cur := h.store.Known(fol.App); cur != nil {
+		fol = cur
+	} else {
+		fol.Role = postgres.RoleFollower // so that this process reports the promotion
+	}
+	_, err = h.finishPromote(fol, rel, all, old, promoteOptions{PrimaryDown: kind == switchFailover})
+	return err
 }
 
 // retiredReplaced is RetiredReaper.Serving: does current do the work of

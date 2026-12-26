@@ -538,7 +538,9 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	stampInstanceMetricsPort(env)
 	if inst.Role == postgres.RolePrimary && strings.TrimSpace(inst.ServiceAlias) != "" {
 		env[postgres.EnvServiceAlias] = inst.ServiceAlias
-	} else {
+	} else if inst.Role != postgres.RoleDeposed {
+		// A deposed primary keeps it: only a primary claims the name, and the
+		// promote that retired it moves the apps on it (finishPromote).
 		delete(env, postgres.EnvServiceAlias)
 	}
 	if inst.PlatformReplica {
@@ -550,57 +552,6 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 		env[postgres.EnvNextPassword] = inst.NextPassword
 	}
 	return env
-}
-
-func promoteIsolatedJob(c isolatedImageClient, inst *postgres.Instance, wait func(string, time.Duration) error) error {
-	if c == nil || inst == nil {
-		return nil
-	}
-	app, err := c.GetApp(inst.App)
-	if err != nil || app == nil {
-		return err
-	}
-	oldRel, err := c.GetAppRelease(app.ID)
-	if err != nil || oldRel == nil {
-		return err
-	}
-	oldID := oldRel.ID
-	if err := stampIsolatedRole(c, inst, nil); err != nil {
-		return err
-	}
-	newRel, err := c.GetAppRelease(app.ID)
-	if err != nil || newRel == nil {
-		return err
-	}
-	if err := bounceIsolatedRelease(c, app.ID, oldID, newRel.ID, oldRel); err != nil {
-		return err
-	}
-	if wait == nil {
-		return nil
-	}
-	return wait(inst.App, instanceReadyTimeout)
-}
-
-func bounceIsolatedRelease(c isolatedImageClient, appID, oldReleaseID, newReleaseID string, oldRel *ct.Release) error {
-	if c == nil {
-		return nil
-	}
-	zeros := map[string]int{postgres.ProcessName: 0}
-	if oldRel != nil {
-		for name := range oldRel.Processes {
-			zeros[name] = 0
-		}
-	}
-	stopTimeout := 60 * time.Second
-	if oldReleaseID != "" {
-		if err := c.ScaleAppRelease(appID, oldReleaseID, ct.ScaleOptions{
-			Processes: zeros,
-			Timeout:   &stopTimeout,
-		}); err != nil {
-			return err
-		}
-	}
-	return c.ScaleAppRelease(appID, newReleaseID, instanceScaleOptions())
 }
 
 func envEqual(a, b map[string]string) bool {

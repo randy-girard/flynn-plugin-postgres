@@ -532,6 +532,10 @@ func mergeLiveInstance(dst, src *Instance) {
 	if dst.Tenant == "" {
 		dst.Tenant = src.Tenant
 	}
+	// Another API process may have run the failover that gave it the name.
+	if src.ServiceAlias != "" {
+		dst.ServiceAlias = src.ServiceAlias
+	}
 	if len(dst.Databases) == 0 && len(src.Databases) > 0 {
 		dst.Databases = append([]Database(nil), src.Databases...)
 	}
@@ -541,6 +545,45 @@ func mergeLiveInstance(dst, src *Instance) {
 	if len(dst.Attachments) == 0 && len(src.Attachments) > 0 {
 		dst.Attachments = append([]Attachment(nil), src.Attachments...)
 	}
+}
+
+// SetServiceAlias records the service name the instance took over in a
+// failover, "" for its own name, and returns the instance as it is now. It
+// does nothing for an instance the store does not have.
+func (s *Store) SetServiceAlias(id, alias string) *Instance {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.findLocked(id)
+	if inst == nil {
+		return nil
+	}
+	inst.ServiceAlias = strings.TrimSpace(alias)
+	return inst.snapshot()
+}
+
+// SyncLiveRole records the role and the leader an instance's release has. The
+// other API process, with its own store, may have changed them.
+func (s *Store) SyncLiveRole(id string, role Role, leaderID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.findLocked(id)
+	if inst == nil || role == "" || (inst.Role == role && inst.LeaderID == leaderID) {
+		return
+	}
+	if old := s.findLocked(inst.LeaderID); old != nil {
+		old.Followers = removeID(removeID(old.Followers, inst.ID), inst.App)
+	}
+	inst.Role = role
+	inst.LeaderID = leaderID
+	inst.ReadOnly = role == RoleFollower || role == RoleDeposed
+	if role == RoleFollower {
+		inst.ServiceAlias = ""
+		s.linkFollowerLocked(inst)
+		return
+	}
+	inst.Mode = ""
+	inst.LagBytes = 0
+	inst.AutoFailover = false
 }
 
 // Get returns a copy of the instance.
@@ -645,7 +688,12 @@ func (s *Store) Refresh(live *Instance) *Instance {
 	inst.ReadOnly = live.ReadOnly
 	inst.AutoFailover = live.AutoFailover
 	inst.PlatformReplica = live.PlatformReplica
-	inst.ServiceAlias = live.ServiceAlias
+	inst.ServiceAlias = ""
+	if live.Role == RolePrimary {
+		// A retired primary keeps the name in its release, for the promote that
+		// retired it, but does not serve it any more.
+		inst.ServiceAlias = live.ServiceAlias
+	}
 	// The watch also sets it for a primary that waits for a host.
 	inst.ReplicaPending = inst.ReplicaPending || live.ReplicaPending
 	leaderID := live.LeaderID

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/inconshreveable/log15"
 	"github.com/julienschmidt/httprouter"
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
@@ -187,7 +186,7 @@ func rejectFileBackup(w http.ResponseWriter) {
 type liveBackups struct{ h *handler }
 
 func (l liveBackups) View(ref string) (backupView, error) {
-	target, err := l.h.resolveBackupTarget(ref)
+	res, err := l.h.backupResource(ref)
 	if err != nil {
 		return backupView{}, err
 	}
@@ -196,15 +195,15 @@ func (l liveBackups) View(ref string) (backupView, error) {
 		return backupView{}, err
 	}
 	status := tenantbackup.NewHTTPStatus()
-	st, err := status.Get(target.ResourceID)
+	st, err := status.Get(res.ID)
 	if errors.Is(err, tenantbackup.ErrStatusMissing) {
-		st = tenantbackup.Status{ResourceID: target.ResourceID}
+		st = tenantbackup.Status{ResourceID: res.ID}
 		err = nil
 	}
 	if err != nil {
 		return backupView{}, err
 	}
-	dumps, err := status.ListDumps(target.ResourceID)
+	dumps, err := status.ListDumps(res.ID)
 	if err != nil {
 		return backupView{}, err
 	}
@@ -216,28 +215,47 @@ func (l liveBackups) View(ref string) (backupView, error) {
 	}, nil
 }
 
+// Create takes one backup. An error before the lock is taken (the instance's
+// release, the blobstore release) is recorded as a failed attempt, so the
+// schedule backs off and pg:backups shows it (DATA-30). A resource that is
+// not a backup source is refused, not recorded.
 func (l liveBackups) Create(ref string) (tenantbackup.Result, error) {
-	target, err := l.h.resolveBackupTarget(ref)
+	res, err := l.h.backupResource(ref)
 	if err != nil {
 		return tenantbackup.Result{}, err
 	}
-	dest, err := l.h.backupDestination()
+	target, err := l.h.backupTarget(res)
+	if errors.Is(err, tenantbackup.ErrFollower) {
+		return tenantbackup.Result{}, err
+	}
+	var dest tenantbackup.Destination
+	if err == nil {
+		dest, err = l.h.backupDestination()
+	}
+	now, status := time.Now().UTC(), tenantbackup.NewHTTPStatus()
 	if err != nil {
+		if ferr := status.Fail(res.ID, err.Error(), now); ferr != nil && l.h.log != nil {
+			l.h.log.Error("record a failed tenant backup", "err", ferr, "resource", res.ID)
+		}
 		return tenantbackup.Result{}, err
 	}
 	return tenantbackup.RunBackup(context.Background(), tenantbackup.Input{
 		Policy:      postgres.BackupPolicy,
 		Target:      target,
-		Now:         time.Now().UTC(),
+		Now:         now,
 		Destination: dest,
 		Blobs:       tenantbackup.NewHTTPBlobs(),
-		Status:      tenantbackup.NewHTTPStatus(),
+		Status:      status,
 		Dump:        execDump{},
 	})
 }
 
 func (l liveBackups) Restore(ref, timestamp string) error {
-	target, err := l.h.resolveBackupTarget(ref)
+	res, err := l.h.backupResource(ref)
+	if err != nil {
+		return err
+	}
+	target, err := l.h.backupTarget(res)
 	if err != nil {
 		return err
 	}
@@ -280,45 +298,74 @@ func (h *handler) backupDestination() (tenantbackup.Destination, error) {
 	return tenantbackup.DestinationFromEnv(rel.Env), nil
 }
 
-func (h *handler) resolveBackupTarget(ref string) (tenantbackup.Target, error) {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return tenantbackup.Target{}, postgres.ErrNotFound
-	}
+func (h *handler) backupResource(ref string) (*ct.Resource, error) {
 	list, err := h.postgresResources()
 	if err != nil {
-		return tenantbackup.Target{}, err
+		return nil, err
 	}
-	res := matchPostgresResource(list, ref)
+	res := matchPostgresResource(list, strings.TrimSpace(ref))
 	if res == nil {
-		return tenantbackup.Target{}, postgres.ErrNotFound
+		return nil, postgres.ErrNotFound
 	}
-	app := ""
-	role := ""
-	if res.Env != nil {
-		app = strings.TrimSpace(res.Env["FLYNN_POSTGRES"])
-		role = strings.TrimSpace(res.Env["FLYNN_POSTGRES_ROLE"])
-		if role == "" {
-			role = strings.TrimSpace(res.Env["POSTGRES_ROLE"])
-		}
-	}
-	var env map[string]string
-	if app != "" {
-		env = h.releaseEnv(app)
-		if relRole := strings.TrimSpace(env["FLYNN_POSTGRES_ROLE"]); relRole != "" {
-			role = relRole
-		} else if relRole = strings.TrimSpace(env["POSTGRES_ROLE"]); relRole != "" {
-			role = relRole
-		}
+	return res, nil
+}
+
+// backupTarget is the resource's catalog identity and the instance a backup
+// of it reads and a restore writes: the primary that serves the resource's
+// service name, as the controller's releases have it (the store is per API
+// process). After an auto-failover that is the promoted replica.
+func (h *handler) backupTarget(res *ct.Resource) (tenantbackup.Target, error) {
+	inst, err := h.backupInstance(res)
+	if err != nil {
+		return tenantbackup.Target{}, err
 	}
 	return tenantbackup.Target{
 		ResourceID:   res.ID,
 		OwnerAccount: res.OwnerAccount,
-		App:          app,
-		Role:         role,
-		HostID:       h.hostFor(res, app),
-		ConnURL:      backupConnURL(env),
+		App:          inst.App,
+		Role:         string(inst.Role),
+		HostID:       h.hostFor(res, inst.App),
+		ConnURL:      inst.connURL,
 	}, nil
+}
+
+// releasedPG is an instance on an app's current release and the URL of its
+// own login there.
+type releasedPG struct {
+	*postgres.Instance
+	connURL string
+}
+
+func (h *handler) backupInstance(res *ct.Resource) (releasedPG, error) {
+	name := strings.TrimSpace(res.Env["FLYNN_POSTGRES"])
+	if !postgres.IsolatedInstanceApp(name) {
+		return releasedPG{}, errors.New("this postgres resource has no instance of its own to back up")
+	}
+	return tenantbackup.ServingInstance(name, h.releasedInstance, func(p releasedPG) tenantbackup.Served {
+		return tenantbackup.Served{App: p.App, Name: p.StableService(), Role: string(p.Role), Leader: p.LeaderID}
+	})
+}
+
+// releasedInstance is the instance on an app's current release. ref is an
+// app name; a leader can also be recorded by its store id.
+func (h *handler) releasedInstance(ref string) (releasedPG, error) {
+	app := ref
+	if !postgres.IsolatedInstanceApp(ref) {
+		if inst, err := h.store.Get(ref); err == nil && inst != nil && inst.App != "" {
+			app = inst.App
+		}
+	}
+	env, err := h.releaseEnv(app)
+	if err == nil {
+		if inst := postgres.InstanceFromEnv("", app, cloneEnv(env)); inst != nil {
+			inst.App = app
+			if url := backupConnURL(app, env); url != "" {
+				return releasedPG{inst, url}, nil
+			}
+		}
+		err = errors.New("it has no postgres instance")
+	}
+	return releasedPG{}, fmt.Errorf("read the release of %s: %w", ref, err)
 }
 
 func (h *handler) postgresResources() ([]*ct.Resource, error) {
@@ -331,20 +378,23 @@ func (h *handler) postgresResources() ([]*ct.Resource, error) {
 	return h.client.ResourceList("postgres")
 }
 
-func (h *handler) releaseEnv(app string) map[string]string {
+func (h *handler) releaseEnv(app string) (map[string]string, error) {
 	if h.appReleaseEnv != nil {
 		if env := h.appReleaseEnv(app); env != nil {
-			return env
+			return env, nil
 		}
 	}
-	if h.client == nil || app == "" {
-		return nil
+	if h.client == nil {
+		return nil, errors.New("backup is not configured")
 	}
 	rel, err := h.client.GetAppRelease(app)
-	if err != nil || rel == nil {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return rel.Env
+	if rel == nil {
+		return nil, errors.New("no release")
+	}
+	return rel.Env, nil
 }
 
 func (h *handler) hostFor(res *ct.Resource, app string) string {
@@ -361,7 +411,13 @@ func (h *handler) hostFor(res *ct.Resource, app string) string {
 	return backupHostID(jobs)
 }
 
+// matchPostgresResource is the resource with that id, or the oldest one of
+// that instance name: a switchover points two resources at the promoted
+// instance.
 func matchPostgresResource(list []*ct.Resource, ref string) *ct.Resource {
+	if ref == "" {
+		return nil
+	}
 	var named *ct.Resource
 	for _, res := range list {
 		if res == nil {
@@ -370,24 +426,25 @@ func matchPostgresResource(list []*ct.Resource, ref string) *ct.Resource {
 		if res.ID == ref || res.ExternalID == ref {
 			return res
 		}
-		if res.Env == nil {
-			continue
-		}
-		if res.Env["FLYNN_POSTGRES"] == ref || res.Env[postgres.ResourceIDEnv] == ref {
+		if (res.Env["FLYNN_POSTGRES"] == ref || res.Env[postgres.ResourceIDEnv] == ref) && (named == nil || olderResource(res, named)) {
 			named = res
 		}
 	}
 	return named
 }
 
-func backupConnURL(env map[string]string) string {
-	if env == nil {
-		return ""
+func olderResource(a, b *ct.Resource) bool {
+	at, bt := tenantbackup.ResourceCreated(a), tenantbackup.ResourceCreated(b)
+	if at.Equal(bt) {
+		return a.ID < b.ID
 	}
+	return at.Before(bt)
+}
+
+func backupConnURL(app string, env map[string]string) string {
 	user := strings.TrimSpace(env["POSTGRES_USER"])
 	db := strings.TrimSpace(env["POSTGRES_DB"])
-	app := strings.TrimSpace(env["FLYNN_POSTGRES"])
-	if user == "" || db == "" || app == "" {
+	if user == "" || db == "" {
 		return ""
 	}
 	u := url.URL{
@@ -416,42 +473,32 @@ func backupHostID(jobs []*ct.Job) string {
 	return ""
 }
 
-// purgeTenantBackups deletes every catalogued object and catalog row of
-// the resource being deprovisioned, before the controller drops it. A
-// timestamp whose object delete fails keeps its row (DATA-30); the error is
-// logged and does not block the delete.
-func (h *handler) purgeTenantBackups(inst *postgres.Instance) {
-	if h == nil || inst == nil {
-		return
+// deleteResourceBackups deletes the blobstore objects and catalog rows of
+// the resource being deprovisioned, before the controller drops it
+// (DATA-30). id is the provider id the DELETE carries; app is the instance,
+// for a delete by name. A failure is logged and does not block the delete,
+// and neither does a slow blobstore: after a few seconds the rest is deleted
+// in the background, and what stays the schedule deletes.
+func (h *handler) deleteResourceBackups(id, app string) {
+	list, err := h.postgresResources()
+	if err == nil {
+		err = tenantbackup.DeleteNamedResourceBackups(context.Background(), list, id, "FLYNN_POSTGRES", app, tenantbackup.Input{
+			Policy: postgres.BackupPolicy,
+			Blobs:  tenantbackup.NewHTTPBlobs(),
+			Status: tenantbackup.NewHTTPStatus(),
+		})
 	}
-	if h.log == nil {
-		h.log = log15.New()
-	}
-	ref := firstNonEmpty(inst.App, inst.ID)
-	if ref == "" || h.client == nil {
-		return
-	}
-	target, err := h.resolveBackupTarget(ref)
-	if err != nil {
-		h.log.Error("resolve tenant backup before delete", "err", err, "ref", ref)
-		return
-	}
-	if err := tenantbackup.DeleteAll(context.Background(), tenantbackup.Input{
-		Policy: postgres.BackupPolicy,
-		Target: target,
-		Blobs:  tenantbackup.NewHTTPBlobs(),
-		Status: tenantbackup.NewHTTPStatus(),
-	}); err != nil {
-		h.log.Error("delete tenant backups before delete", "err", err, "ref", ref)
+	if err != nil && h.log != nil {
+		h.log.Error("delete tenant backups of a deprovisioned resource", "err", err, "id", id, "app", app)
 	}
 }
 
 // backupScheduler is the shared daily schedule (flynn/pkg/tenantbackup).
-// Followers and deposed primaries are not backup sources.
 func (h *handler) backupScheduler() *tenantbackup.Scheduler {
 	h.backupSchedOnce.Do(func() {
 		h.backupSched = &tenantbackup.Scheduler{
 			Service:   "postgres-backup",
+			Provider:  "postgres",
 			Resources: h.postgresResources,
 			Statuses: func() (map[string]tenantbackup.Status, error) {
 				if h.backupStatuses != nil {
@@ -459,12 +506,7 @@ func (h *handler) backupScheduler() *tenantbackup.Scheduler {
 				}
 				return tenantbackup.NewHTTPStatus().StatusMap()
 			},
-			Host: func(res *ct.Resource) (string, bool) {
-				if !resourceIsPrimary(res) {
-					return "", false
-				}
-				return h.hostFor(res, res.Env["FLYNN_POSTGRES"]), true
-			},
+			Host: h.backupSource,
 			Run: func(id string) (tenantbackup.Result, error) {
 				api := h.currentBackups()
 				if api == nil {
@@ -481,13 +523,13 @@ func (h *handler) backupScheduler() *tenantbackup.Scheduler {
 	return h.backupSched
 }
 
-func resourceIsPrimary(res *ct.Resource) bool {
-	if res == nil {
-		return false
+// backupSource is the host a resource's dump runs on. ok is false for a
+// resource that is not a backup source. An instance that cannot be read is
+// still a source: its attempt records why it fails.
+func (h *handler) backupSource(res *ct.Resource) (string, bool) {
+	inst, err := h.backupInstance(res)
+	if err != nil {
+		return "", !errors.Is(err, tenantbackup.ErrFollower)
 	}
-	role := res.Env["FLYNN_POSTGRES_ROLE"]
-	if role == "" {
-		role = res.Env["POSTGRES_ROLE"]
-	}
-	return tenantbackup.PrimaryRole(role)
+	return h.hostFor(res, inst.App), true
 }

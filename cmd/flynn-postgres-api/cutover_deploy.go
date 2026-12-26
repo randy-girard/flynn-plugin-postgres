@@ -46,7 +46,7 @@ func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, prom
 	next.Processes = cloneProcesses(rel.Processes)
 	rewriteReleasePostgresURLs(&next, previous, promoted)
 	if envEqual(rel.Env, next.Env) && processesEnvEqual(rel.Processes, next.Processes) {
-		return nil
+		return moveStillDeploys(c, app, rel, previous, promoted)
 	}
 	stampSystemDeployMeta(&next, postgresCutoverNote(previous, promoted))
 	if err := c.CreateRelease(app.ID, &next); err != nil {
@@ -59,6 +59,24 @@ func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, prom
 		return fmt.Errorf("deploy %s onto %s: %w", app.Name, promoted.App, err)
 	}
 	return nil
+}
+
+// moveStillDeploys is an error when head, which moves app to promoted, is the
+// release of an unfinished deployment and the release that runs now does not:
+// the deployment can still fail, and then the app stays where it is.
+func moveStillDeploys(c tenantDeployClient, app *ct.App, head *ct.Release, previous, promoted *postgres.Instance) error {
+	live, err := c.GetAppRelease(app.ID)
+	if err != nil || live == nil || live.ID == head.ID {
+		return err
+	}
+	moved := *live
+	moved.Env = cloneEnv(live.Env)
+	moved.Processes = cloneProcesses(live.Processes)
+	rewriteReleasePostgresURLs(&moved, previous, promoted)
+	if envEqual(live.Env, moved.Env) && processesEnvEqual(live.Processes, moved.Processes) {
+		return nil
+	}
+	return fmt.Errorf("the deployment that moves %s to %s is still running", app.Name, promoted.App)
 }
 
 const (

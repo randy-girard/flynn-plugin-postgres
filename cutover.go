@@ -15,7 +15,7 @@ func RewriteAttachmentEnv(env map[string]string, previous, promoted *Instance) {
 		return
 	}
 	newHost := instanceServiceHost(promoted)
-	if promoted.App != "" {
+	if promoted.App != "" && (UsesInstance(env, previous) || UsesInstance(env, promoted)) {
 		env["FLYNN_POSTGRES"] = promoted.App
 	}
 	if newHost == "" {
@@ -55,7 +55,8 @@ func RewriteTenantEnv(env map[string]string, previous, promoted *Instance) bool 
 	RewriteAttachmentEnv(env, previous, promoted)
 	RewriteReaderLogin(env, promoted)
 	// After an automatic failover the env still has the name behind the alias.
-	ours := had && name != "" && (name == promoted.App || previous != nil && (name == previous.App || name == previous.StableService()))
+	was := map[string]string{"FLYNN_POSTGRES": name}
+	ours := strings.TrimSpace(name) != "" && (UsesInstance(was, promoted) || UsesInstance(was, previous))
 	if !ours {
 		delete(env, "FLYNN_POSTGRES")
 		if had {
@@ -71,6 +72,17 @@ func RewriteTenantEnv(env map[string]string, previous, promoted *Instance) bool 
 		}
 	}
 	return ours
+}
+
+// UsesInstance reports whether env's main postgres (FLYNN_POSTGRES) is inst,
+// by its app, its id or the service name it took over. An env that names none
+// counts as inst's.
+func UsesInstance(env map[string]string, inst *Instance) bool {
+	name := strings.TrimSpace(env["FLYNN_POSTGRES"])
+	if name == "" {
+		return true
+	}
+	return inst != nil && (name == inst.App || name == inst.ID || name == inst.StableService())
 }
 
 // RewriteReaderLogin replaces inst's own read-only follower login in *_URL

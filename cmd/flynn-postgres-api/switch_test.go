@@ -252,6 +252,29 @@ func (c *crashCtl) write(op string, do func() error) error {
 	panic(crash{})
 }
 
+// crashes runs do and tells whether the process ended in it.
+func crashes(do func()) (crashed bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if r != (crash{}) {
+				panic(r)
+			}
+			crashed = true
+		}
+	}()
+	do()
+	return false
+}
+
+func (c *crashCtl) CreateApp(a *ct.App) error {
+	return c.write("create "+a.Name, func() error { return c.promoteCtl.CreateApp(a) })
+}
+func (c *crashCtl) UpdateAppMeta(a *ct.App) error {
+	return c.write("mark "+a.Name, func() error { return c.promoteCtl.UpdateAppMeta(a) })
+}
+func (c *crashCtl) DeployAppRelease(app, r string, stop <-chan struct{}) error {
+	return c.write("deploy "+app, func() error { return c.promoteCtl.DeployAppRelease(app, r, stop) })
+}
 func (c *crashCtl) UpdateApp(a *ct.App) error {
 	return c.write("update "+a.Name, func() error { return c.promoteCtl.UpdateApp(a) })
 }
@@ -307,20 +330,11 @@ func TestOtherProcessSettlesACrashedSwitch(t *testing.T) {
 						return err
 					}
 				}
-				crashed := func() (crashed bool) {
-					defer func() {
-						if r := recover(); r != nil {
-							if r != (crash{}) {
-								panic(r)
-							}
-							crashed = true
-						}
-					}()
+				crashed := crashes(func() {
 					if err := do(); err != nil {
 						t.Fatalf("%s: %v", kind, err)
 					}
-					return false
-				}()
+				})
 				if !crashed {
 					finished = true
 					continue

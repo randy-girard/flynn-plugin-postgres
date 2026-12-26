@@ -65,7 +65,7 @@ func TestBackupConnURLVerifiesInstanceCA(t *testing.T) {
 		"FLYNN_POSTGRES":      "postgresql-oak-10000",
 		postgres.EnvTLSCACert: "CA-PEM",
 	}
-	u, err := url.Parse(backupConnURL(env))
+	u, err := url.Parse(backupConnURL(env["FLYNN_POSTGRES"], env))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestBackupConnURLVerifiesInstanceCA(t *testing.T) {
 		t.Fatalf("backup url skips verification: %s", u.Redacted())
 	}
 	delete(env, postgres.EnvTLSCACert)
-	if raw := backupConnURL(env); !strings.Contains(raw, "sslmode=require") {
+	if raw := backupConnURL(env["FLYNN_POSTGRES"], env); !strings.Contains(raw, "sslmode=require") {
 		t.Fatalf("legacy backup url %s", raw)
 	}
 }

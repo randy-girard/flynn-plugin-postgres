@@ -146,6 +146,10 @@ steps) is a switchover: the follower becomes the primary, the leader's apps
 follow it, and the old primary is retired. It restarts the follower's job as
 a primary; the release alone does not change the running process:
 
+0. Read the roles, and the name the primary took over in a failover, from the
+   instances' releases. Each API process has its own memory, and another one
+   may have switched them. A promote whose primary another instance has
+   replaced, or whose release cannot be read, is refused.
 1. Read the primary's WAL position and wait up to 20 seconds for the
    follower to replay it. A follower that is still behind, not streaming,
    or already out of recovery is refused and nothing changes; run
@@ -153,7 +157,8 @@ a primary; the release alone does not change the running process:
    were recorded is first restarted once on the current image, with the same
    data. If the primary cannot be read, the promote is refused unless you pass
    `--force` (below).
-2. Stop the current primary (scale to 0 and wait for the job to exit). It shuts
+2. Stop the current primary (scale to 0 every release of it that has a job, also
+   one whose host is lost, and wait for the job to exit). It shuts
    PostgreSQL down and records the WAL position of its shutdown checkpoint, the
    last thing it writes. The follower must replay past that position, so it has
    every write the primary acknowledged. Then the old primary is stamped
@@ -171,18 +176,32 @@ a primary; the release alone does not change the running process:
    promoted resource's own attachments onto that writable login, deploy
    each attached app, and wait for each deploy. The JSON result's
    `Rewritten` lists exactly those attachments, and `pg:promote` prints the
-   apps and keys it moved (never the URLs). If a deploy fails, the promote
-   reports which app; run `pg:promote <follower>` again to finish (the
-   rest is a no-op). In an app's release only values on the old primary's
-   host, and the `FLYNN_POSTGRES*` markers that name it, change. `PG*` and
-   `POSTGRES_*` variables you set yourself stay as they are.
+   apps and keys it moved (never the URLs). In an app's release only values on
+   the old primary's host, and the `FLYNN_POSTGRES*` markers that name it,
+   change. `PG*` and `POSTGRES_*` variables you set yourself stay as they are.
+
+If anything in 4 or 5 fails, the promote does the rest and says what is left;
+run `pg:promote <follower>` again to finish. Any API process can finish it, also
+after a restart: it finds the retired primary by its release
+(`FLYNN_POSTGRES_ROLE=deposed`, `FLYNN_POSTGRES_LEADER`), checks that the promoted
+one takes writes, and does the steps that are not done yet. While an app deploy
+still runs, promote says so and does not count the app as moved.
+
+The promote stores what it is doing on the instance's app before it stops
+anything. When the API process dies in the middle, another one finishes or
+undoes it within a minute or so, and `pg:promote` again does that first. A
+promote that an older plugin version left half done has no such record: promote
+again is refused, because it may still run in the other process. Retry in a
+minute, and if it is still refused pass `--force`, which finishes it.
 
 If step 2 or 3 fails, the follower goes back to its previous configuration as a
 follower and the old primary is started again on its own release; the error
 says so. A promoted auto-failover follower claims the old primary's
 discoverd name instead of step 5, so `DATABASE_URL`
 (`leader.<original>.discoverd`) keeps working, the user followers are
-restarted against it, and a replacement replica is created. The retired old
+restarted against it, and a replacement replica is created. When a follower is
+replaced, only the apps attached to that follower move to the replacement,
+never apps on a name its primary serves. The retired old
 primary stays stopped with its volume (role `deposed`); destroying its
 resource (the one that first had `DATABASE_URL`) deletes it.
 
@@ -426,6 +445,17 @@ flynn -a postgresql-harbor-12345 log | grep metrics
 Cluster `flynn-host backup` does **not** include tenant instance volumes
 (`pg_dumpall` is the platform appliance only). Use the dashboard Backup page
 or `flynn pg:dump` / `flynn pg:restore` against this instance. Scheduled dumps run once a day, at a fixed time of day per resource (a hash of the resource id). A dump that finishes late does not move the next run: it is due again at the same time the next day, and a dump older than 25 hours is retried at once. After a failed dump the next scheduled try waits for a backoff measured from the failure time: 5 minutes at first, doubling with the time spent failing, up to 6 hours. A database whose name is not a plain identifier is skipped and listed as `skipped` in the dump response and the scheduler log; the other databases are still dumped. The instance login is a member of `pg_read_all_data`, so the dump reads tables owned by every database user.
+
+The backup reads the primary that serves the resource's name, with that
+instance's own credentials. After an auto-failover that is the promoted
+replica, and the resource keeps its backups. A follower, and an old primary
+retired by a promotion, is refused: back up the primary.
+
+A backup and a restore from a backup of one resource exclude each other: while
+one runs, the other is refused. After a promotion two resources can name one
+instance. They do not wait for each other, so do not back up one while the
+other restores. Destroying the resource deletes its backups; the daily schedule
+deletes what could not be deleted then.
 
 A restore runs in one transaction per database: if it fails, that database
 stays as it was before the restore. Until it commits, queries on the restored

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -168,9 +169,9 @@ func (h *handler) allResources() ([]*ct.Resource, error) {
 // cutoverAttachedAppsReport rewrites the controller resource rows of
 // previous and promoted to promoted, deploys each attached app with the new
 // env and waits for it, and returns the attachments it changed (one per row
-// and app, with the row's *_URL values). It stops at the first failed
-// deploy; running it again finishes the rest (rows already moved and apps
-// already deployed are no-ops).
+// and app, with the row's *_URL values). An app that does not move is in the
+// error, and the others move; running it again finishes the rest (rows already
+// moved and apps already deployed are no-ops).
 func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
 	return h.moveAttachedApps(nil, previous, promoted)
 }
@@ -181,17 +182,42 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 	if h == nil || promoted == nil || strings.TrimSpace(promoted.App) == "" {
 		return nil, nil
 	}
+	if previous != nil && promoted.Role == postgres.RoleFollower && h.store != nil {
+		// A follower takes over the apps of the follower it replaces, never
+		// a name its primary serves. previous can be the old primary that
+		// rejoined after a failover: the apps on its name are the primary's.
+		own := *previous
+		own.ServiceAlias = ""
+		previous = &own
+		if cur := h.store.Known(promoted.App); cur != nil && cur.LeaderID != "" {
+			// A failover can have changed its primary since the caller read it.
+			promoted = cur
+		}
+		primary, err := h.refreshInstance(promoted.LeaderID)
+		if err != nil {
+			return nil, fmt.Errorf("primary %s of %s: %w", promoted.LeaderID, promoted.App, err)
+		}
+		if isReplica(primary) {
+			return nil, fmt.Errorf("%s is no longer a primary, so %s cannot replace its follower", primary.App, promoted.App)
+		}
+		if served := primary.StableService(); served == previous.App || served == promoted.App {
+			return nil, nil
+		}
+	}
 	list, err := h.allResources()
 	if err != nil {
 		return nil, err
 	}
 	refs := []string{promoted.App, promoted.ID}
 	if previous != nil {
-		refs = append(refs, previous.App, previous.ID)
+		// StableService is the name previous took over in a failover. That
+		// resource's apps are on previous too (NEW-113).
+		refs = append(refs, previous.App, previous.ID, previous.StableService())
 	}
 	seen := map[string]bool{}
 	matched := 0
 	var out []postgres.Attachment
+	var errs []error // one app that does not move leaves the others to move
 	for _, r := range list {
 		if r == nil || r.Env == nil {
 			continue
@@ -218,11 +244,12 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 		stripTenantPostgresCredentials(r.Env)
 		changedURLs := changedURLEnv(before, r.Env)
 		if err := t.mayChange(); err != nil {
-			return out, err
+			return out, errors.Join(append(errs, err)...)
 		}
 		if h.client != nil && !envEqual(before, r.Env) {
 			if err := h.client.PutResource(r); err != nil {
-				return out, fmt.Errorf("put resource %s: %w", r.ID, err)
+				errs = append(errs, fmt.Errorf("put resource %s: %w", r.ID, err))
+				continue
 			}
 		}
 		for _, appID := range resourceAppIDs(r) {
@@ -234,10 +261,10 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 			}
 			seen[appID] = true
 			if err := t.mayChange(); err != nil {
-				return out, err
+				return out, errors.Join(append(errs, err)...)
 			}
 			if err := deployTenantPostgresEnv(h.client, appID, previous, promoted); err != nil {
-				return out, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err)
+				errs = append(errs, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err))
 			}
 		}
 	}
@@ -246,9 +273,9 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 		if previous != nil {
 			prev = previous.App
 		}
-		h.log.Info("cutover attached apps", "previous", prev, "promoted", promoted.App, "matched", matched, "deployed", len(seen))
+		h.log.Info("cutover attached apps", "previous", prev, "promoted", promoted.App, "matched", matched, "deployed", len(seen), "failed", len(errs))
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // changedURLEnv is the *_URL keys of after whose value differs from before.

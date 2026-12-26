@@ -99,3 +99,34 @@ func TestSwitchoverDeposesLeaderAndMovesItsFollowers(t *testing.T) {
 		t.Fatalf("upgrade promote %+v %v", res, err)
 	}
 }
+
+// An env that names no main instance is the attached one's: older resources
+// were written without FLYNN_POSTGRES.
+func TestRewriteAttachmentEnvNamesAnUnnamedEnv(t *testing.T) {
+	prev := &Instance{App: "postgresql-a-10001", ServiceHost: "leader.postgresql-a-10001.discoverd"}
+	next := &Instance{App: "postgresql-c-10003", ServiceHost: "leader.postgresql-c-10003.discoverd"}
+	env := map[string]string{"APP_SETTING": "kept"}
+	RewriteAttachmentEnv(env, prev, next)
+	if env["FLYNN_POSTGRES"] != next.App || env["APP_SETTING"] != "kept" {
+		t.Fatalf("env %#v", env)
+	}
+}
+
+// FLYNN_POSTGRES can name an instance by its app, its id, or the name it took
+// over. Another resource's instance keeps it.
+func TestRewriteAttachmentEnvMovesTheMainInstance(t *testing.T) {
+	prev := &Instance{ID: "id-b", App: "postgresql-b-10002", ServiceAlias: "postgresql-a-10001"}
+	next := &Instance{ID: "id-c", App: "postgresql-c-10003"}
+	for name, want := range map[string]string{
+		"id-b":               next.App,
+		"postgresql-b-10002": next.App,
+		"postgresql-a-10001": next.App,
+		"postgresql-x-10009": "postgresql-x-10009",
+	} {
+		env := map[string]string{"FLYNN_POSTGRES": name}
+		RewriteAttachmentEnv(env, prev, next)
+		if got := env["FLYNN_POSTGRES"]; got != want {
+			t.Errorf("%s became %s, want %s", name, got, want)
+		}
+	}
+}
