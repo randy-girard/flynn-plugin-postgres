@@ -486,7 +486,7 @@ func (h *handler) dashDatabases(w http.ResponseWriter, r *http.Request, sess *da
 	b.WriteString(notice)
 	create := ""
 	if len(primaries) > 0 {
-		create = pluginui.AddLink("Create database", "databases/new")
+		create = pluginui.AddLink("Add database", "databases/new")
 	}
 	b.WriteString(pluginui.Toolbar(`<p class="hint">Logical databases on this Postgres server (<code>CREATE DATABASE</code>), not a new Flynn resource. Followers copy every database on the primary.</p>`, create))
 	b.WriteString(`<div class="card table-card"><table><tr><th>Database</th><th>Instance</th><th>Role</th><th>Host</th></tr>`)
@@ -545,12 +545,12 @@ func (h *handler) dashCreateDatabasePanel(primaries []*postgres.Instance) string
 	}
 	return dashFormPanel(
 		"postgres-db-panel",
-		"Create database",
+		"Add database",
 		"A logical database on this Postgres server, not a new Flynn resource.",
 		"databases",
 		"postgres-db-form",
 		"..",
-		"Create database",
+		"Add database",
 		h.dashCreateDatabaseFields(primaries),
 	)
 }
@@ -665,7 +665,7 @@ func (h *handler) dashCreateUserForm(insts []*postgres.Instance) string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString(pluginui.Toolbar(`<h2>Create user</h2>`, pluginui.SubmitButton("Create user", "user-form")))
+	b.WriteString(pluginui.Toolbar(`<h2>Add user</h2>`, pluginui.SubmitButton("Add user", "user-form")))
 	b.WriteString(`<form id="user-form" method="post" action="api/users" class="stack">`)
 	if len(primaries) > 1 {
 		b.WriteString(`<label>Instance<select name="instance">`)

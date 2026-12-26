@@ -96,7 +96,7 @@ func TestDashboardHidesOtherTenants(t *testing.T) {
 		if path == "/dashboard/databases" && !strings.Contains(body, "tenant_a_only") {
 			t.Fatalf("missing tenant a database: %s", body)
 		}
-		if path == "/dashboard/databases" && !strings.Contains(body, "Create database") {
+		if path == "/dashboard/databases" && !strings.Contains(body, "Add database") {
 			t.Fatalf("missing create database: %s", body)
 		}
 		if path == "/dashboard/backup" && (!strings.Contains(body, "Back up now") || strings.Contains(body, "Download dump") || strings.Contains(body, "flynn-host")) {
@@ -734,9 +734,9 @@ func TestDashDatabasesCreateButtonLivesInToolbar(t *testing.T) {
 	}
 	idxToolbar := strings.Index(body, `class="tab-toolbar is-spread"`)
 	idxTable := strings.Index(body, `class="card table-card"`)
-	idxCreate := strings.Index(body, "Create database")
+	idxCreate := strings.Index(body, "Add database")
 	if idxToolbar < 0 || idxTable < 0 || idxCreate < 0 || idxCreate > idxTable {
-		t.Fatalf("Create database must appear in the toolbar, not the table card: %s", body)
+		t.Fatalf("Add database must appear in the toolbar, not the table card: %s", body)
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/dashboard/databases/new", nil)
@@ -938,7 +938,7 @@ func TestDashCreateUserAPI(t *testing.T) {
 	req.Header.Set("X-Flynn-Dashboard-Permissions", "app:resources:write")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Create user") || !strings.Contains(rec.Body.String(), "alice") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Add user") || !strings.Contains(rec.Body.String(), "alice") {
 		t.Fatalf("users page %d %s", rec.Code, rec.Body.String())
 	}
 	req = httptest.NewRequest(http.MethodPost, "/dashboard/api/users/drop", strings.NewReader(`{"name":"alice","instance":"`+inst.App+`"}`))
@@ -1262,7 +1262,7 @@ func TestDashboardButtons(t *testing.T) {
 	h := newHandler(store)
 	useUserClient(t, &fakeUserCtl{})
 	for path, labels := range map[string][]string{
-		"databases": {"Create database"}, "databases/new": {"Create database"}, "users": {"Create user"},
+		"databases": {"Add database"}, "databases/new": {"Add database"}, "users": {"Add user"},
 		"replication": {"Add follower"}, "replication/new": {"Add follower"}, "backup": nil, "settings": nil,
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/dashboard/"+path, nil)
