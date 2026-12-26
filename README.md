@@ -318,7 +318,7 @@ first switch goes to its successor.
 | --- | --- |
 | The error says `rolled back` or `the old primary serves again` | Nothing. Fix the reason and run it again |
 | The error says `the plugin finishes or undoes it as soon as it can` | Wait for `settled an unfinished switch` in the plugin log. `an unfinished switch cannot be settled yet` names what is in the way, for example a controller that does not answer |
-| `an earlier switch of <name> is not finished, and cannot be ended yet` | The primary of that switch does not answer. Start it, or wait: the plugin gives up after 2 minutes, or replaces the primary by its auto-failover follower. `pg:promote --force` does not wait |
+| `an earlier switch of <name> is not finished, and cannot be ended yet`, or the same for `a change of the follower <name>` | The message ends with the reason, for example a primary that does not answer or an app that does not deploy. Fix that. The plugin tries it again by itself; the command can be repeated after that. `pg:promote --force <name>` starts a new primary that hangs again, and `--force` with one of its followers replaces it |
 | `did not shut down cleanly in time` | The primary was killed before its shutdown checkpoint (it has 17 seconds for that), so its last writes may be only on its volume. It was started again. Retry when it writes less. `pg:promote --force` accepts the loss |
 | The event **Switch not finished**, or `event#switch-unfinished` in the log | The new primary serves, but apps can still be on the old one. Fix the reason and run the command that it names |
 | `the old primary is not back` | The copy is kept. Start the old primary (`flynn -a <name> ps`, `flynn -a <name> log`). Do not delete the copy before that: it can be the only one that starts |

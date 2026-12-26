@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -97,10 +98,11 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 		return nil, nil, err
 	}
 	unmark := h.markSwitching(apps...)
-	return check, func() {
+	// Once: later the mark can be that of another change.
+	return check, sync.OnceFunc(func() {
 		unmark()
 		unlock()
-	}, nil
+	}), nil
 }
 
 func (h *handler) markSwitching(apps ...string) (unmark func()) {
@@ -192,6 +194,11 @@ func (h *handler) storedSwitch(name string) (*ct.App, error) {
 // settleStored ends an unfinished switch of name, which the caller has claimed,
 // so that a repeated command need not wait for the watch. After an undo it
 // waits until the primary is back. force goes on without it: it may be gone.
+//
+// When the switch is kept and what is left of it fails, it stays stored for the
+// watch, and the command fails with errUnfinished. With force the command goes on:
+// it can start a primary that hangs, or replace it. The watch then moves the apps
+// to the one that serves (finishForSuccessor).
 func (h *handler) settleStored(name string, force bool, check func() error) error {
 	app, err := h.storedSwitch(name)
 	if err != nil || app == nil {
@@ -201,7 +208,11 @@ func (h *handler) settleStored(name string, force bool, check func() error) erro
 	if err != nil {
 		return err
 	}
-	what, err := h.settleSwitch(app, name, check, commandGivesUp(force))
+	what, err := h.settleSwitch(app, name, check, keepUnfinished)
+	if force && errors.Is(err, errUnfinished) {
+		h.logSwitch("go on although an earlier switch is not finished", "app", app.Name, "err", err)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("an earlier switch of %s is not finished, and cannot be ended yet: %w", name, err)
 	}
@@ -223,17 +234,13 @@ func (h *handler) settleStored(name string, force bool, check func() error) erro
 	return nil
 }
 
-// commandGivesUp is giveUp of settleSwitch for a command. It does the rest itself
-// and says what fails, so it need not leave that to the watch. But it does not
-// know whether a primary that is silent now is gone, unless the user forces it.
-func commandGivesUp(force bool) func(error) bool {
-	return func(err error) bool { return force || !errors.Is(err, errNotWritable) }
-}
+func keepUnfinished(error) bool { return false }
 
 // settleFollowers ends what a dead process left of a change of a follower of
-// leader. The caller has locked leader, so a change that runs has not stored
-// anything yet, or only has apps to deploy: that one keeps its lock.
-func (h *handler) settleFollowers(leader *postgres.Instance, force bool) error {
+// leader: an undo makes it copy leader again. The caller has locked leader, so a
+// change that runs has not stored anything yet, or only has apps to deploy. It has
+// settled the switches of held.
+func (h *handler) settleFollowers(leader *postgres.Instance, held ...string) error {
 	apps, err := h.client.AppList()
 	if err != nil {
 		return fmt.Errorf("%w: look for unfinished changes of the followers of %s: %w", errControllerUnavailable, leader.App, err)
@@ -242,20 +249,53 @@ func (h *handler) settleFollowers(leader *postgres.Instance, force bool) error {
 		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" || !postgresApp(app) {
 			continue
 		}
-		inst, err := h.liveInstance(app.ID)
-		if err != nil {
-			return fmt.Errorf("read the role of %s, which has an unfinished change: %w", app.Name, err)
-		}
-		if !(liveInstance{inst}).follows(leader) {
+		if s, err := pluginkit.SwitchOf(app); err == nil && slices.ContainsFunc(switchNames(s), func(name string) bool { return slices.Contains(held, name) }) {
 			continue
 		}
-		what, err := h.settleSwitch(app, "", nil, commandGivesUp(force))
+		follows, err := h.followsOrDid(app, leader)
+		if err != nil {
+			// It can be a database of somebody else.
+			h.logSwitch("an instance with an unfinished change cannot be read", "app", app.Name, "err", err)
+			return fmt.Errorf("%w: read another instance that has an unfinished change: %w", errControllerUnavailable, err)
+		}
+		if !follows {
+			continue
+		}
+		what, err := h.settleSwitch(app, "", nil, keepUnfinished)
+		if errors.Is(err, errUnfinished) {
+			continue // What is left does not need leader, and the watch does it.
+		}
 		if err != nil {
 			return fmt.Errorf("a change of the follower %s is not finished, and cannot be ended yet: %w", app.Name, err)
 		}
 		h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
 	}
 	return nil
+}
+
+// followsOrDid reports whether app, which has a stored switch, follows leader now
+// or did before that switch.
+func (h *handler) followsOrDid(app *ct.App, leader *postgres.Instance) (bool, error) {
+	var releases []*ct.Release
+	rel, err := h.client.GetAppRelease(app.ID)
+	if err != nil && !isNotFound(err) {
+		return false, err
+	}
+	releases = append(releases, rel)
+	if s, err := pluginkit.SwitchOf(app); err == nil && s.New.Release != "" {
+		before, err := h.client.GetRelease(s.New.Release)
+		if err != nil && !isNotFound(err) {
+			return false, err
+		}
+		releases = append(releases, before)
+	}
+	return slices.ContainsFunc(releases, func(rel *ct.Release) bool {
+		if rel == nil {
+			return false
+		}
+		inst := postgres.InstanceFromEnv(app.ID, "", cloneEnv(rel.Env)) // It may have the name of a retired app.
+		return inst != nil && liveInstance{inst}.follows(leader)
+	}), nil
 }
 
 // refuseUndecided keeps a failover away from apps with a stored switch that can
@@ -541,7 +581,7 @@ func (h *handler) opened(s *pluginkit.Switch) (bool, error) {
 		return false, nil
 	}
 	if s.Note[noteKind] == switchReplace {
-		return h.runsOn(s.New.App, s.Next)
+		return h.replacementRuns(s)
 	}
 	if s.Note[noteRecords] != "true" {
 		return h.everStarted(s.New.App, s.Next)
@@ -556,11 +596,13 @@ func openedAs(s *pluginkit.Switch, rec postgres.InstanceRecord) bool {
 	return rec.Release == s.Next && (rec.Open || s.Note[noteKind] == switchFailover)
 }
 
-// runsOn tells whether app has a running job of release.
-func (h *handler) runsOn(app, release string) (bool, error) {
-	jobs, err := h.client.JobList(app)
+// replacementRuns tells whether the new follower of s runs on the release that the
+// switch made, or on a later one: a promote or a failover of their primary
+// restarts it on the new one.
+func (h *handler) replacementRuns(s *pluginkit.Switch) (bool, error) {
+	jobs, err := h.client.JobList(s.New.App)
 	return slices.ContainsFunc(jobs, func(j *ct.Job) bool {
-		return j != nil && j.State == ct.JobStateUp && j.ReleaseID == release
+		return j != nil && j.State == ct.JobStateUp && j.ReleaseID != s.New.Release && j.ReleaseID != s.New.Running
 	}), err
 }
 
@@ -568,7 +610,7 @@ func (h *handler) runsOn(app, release string) (bool, error) {
 func (h *handler) clientsUsed(s *pluginkit.Switch) (used bool, err error) {
 	if s.Note[noteKind] == switchReplace {
 		// A follower has no writes of its own. The new one stays if it runs.
-		return h.runsOn(s.New.App, s.Next)
+		return h.replacementRuns(s)
 	}
 	if s.Note[noteRecords] != "true" {
 		// Such an instance registers as soon as it runs.

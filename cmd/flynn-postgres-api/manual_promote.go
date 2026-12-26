@@ -137,7 +137,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	}
 	leader := h.leaderOf(fol)
 	if leader != nil && !opts.PrimaryDown {
-		if err := h.settleFollowers(leader, opts.Force); err != nil {
+		if err := h.settleFollowers(leader, leader.App, fol.App); err != nil {
 			return nil, fmt.Errorf("promote refused: %w", err)
 		}
 	}

@@ -501,18 +501,17 @@ func TestSettlingGivesUpAndNamesTheCommand(t *testing.T) {
 			now = now.Add(finishWait / 5)
 		}
 		if command {
-			// It does the same itself, and says what fails.
-			if _, err := two.promoteFollower(fol.App, promoteOptions{}); err == nil || !strings.Contains(err.Error(), "no host") {
-				t.Errorf("err %v", err)
+			// It does the same itself, says what fails, and leaves the rest to the watch.
+			if _, err := two.promoteFollower(fol.App, promoteOptions{}); err == nil || !strings.Contains(err.Error(), "no host") || len(rig.marked()) != 1 {
+				t.Errorf("err %v, stored on %v", err, rig.marked())
 			}
-		} else {
-			two.settleSwitches(down)
-			mu.Lock()
-			said := strings.Join(lines, "\n")
-			mu.Unlock()
-			if !strings.Contains(said, fol.App+" ") || !strings.Contains(said, "pg:promote "+fol.App) || !strings.Contains(said, "no host") {
-				t.Errorf("the log of %s says %q", fol.App, said)
-			}
+		}
+		two.settleSwitches(down)
+		mu.Lock()
+		said := strings.Join(lines, "\n")
+		mu.Unlock()
+		if !strings.Contains(said, fol.App+" ") || !strings.Contains(said, "pg:promote "+fol.App) || !strings.Contains(said, "no host") {
+			t.Errorf("the log of %s says %q", fol.App, said)
 		}
 		if len(rig.marked()) != 0 {
 			t.Errorf("command %v: still stored on %v", command, rig.marked())
@@ -1087,16 +1086,82 @@ func TestCommandKeepsAPromoteWhosePrimaryDoesNotAnswer(t *testing.T) {
 	}
 }
 
-// Force goes on without a primary that is gone.
-func TestForcedPromoteGivesUpTheRestOfAnOldOne(t *testing.T) {
+// What is left of a promote stays for the watch, also with --force and when
+// something else than the new primary is in the way.
+func TestSiblingPromoteKeepsAnUnfinishedPromote(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		for _, problem := range []string{"silent", "deploy"} {
+			rig, two, leader, fol := overlapRig(t, false)
+			sib := moreFollowers(t, rig, two, leader, false, 1)[0]
+			promoteThenCrash(t, rig, fol)
+			set := func(on bool) {
+				rig.mu.Lock()
+				defer rig.mu.Unlock()
+				if problem == "silent" {
+					rig.nodes[fol.App].unreadable = on
+				} else if rig.ctl.failDeploy = nil; on {
+					rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+				}
+			}
+			set(true)
+			_, err := two.promoteFollower(sib.App, promoteOptions{Force: force})
+			if err == nil || !force && !errors.Is(err, errUnfinished) || len(rig.marked()) != 1 {
+				t.Errorf("force %v, %s: %v, stored on %v", force, problem, err, rig.marked())
+			}
+			set(false)
+			two.settleSwitches(newFailoverDowntime())
+			if rig.shopOn() != fol.App || len(rig.marked()) != 0 || !slices.Equal(rig.primaries(), []string{fol.App}) {
+				t.Errorf("force %v, %s: the app is on %s, want %s; stored on %v, primaries %v", force, problem, rig.shopOn(), fol.App, rig.marked(), rig.primaries())
+			}
+		}
+	}
+}
+
+// Force goes on without a primary that hangs: a promote of that primary itself
+// starts it again, and one of its follower replaces it. The apps end on the one
+// that serves.
+func TestForcedPromoteWithAnUnfinishedOne(t *testing.T) {
+	silent := func(rig *promoteRig, app string, yes bool) {
+		rig.mu.Lock()
+		defer rig.mu.Unlock()
+		rig.nodes[app].unreadable = yes
+	}
 	rig, two, _, fol := overlapRig(t, false)
 	promoteThenCrash(t, rig, fol)
-	rig.mu.Lock()
-	rig.nodes[fol.App].unreadable = true
-	rig.mu.Unlock()
-	_, err := two.promoteFollower(fol.App, promoteOptions{Force: true})
-	if errors.Is(err, errUnfinished) || len(rig.marked()) != 0 {
-		t.Errorf("%v, stored on %v", err, rig.marked())
+	silent(rig, fol.App, true)
+	restarts := 0
+	rig.onRestart = func(app string, _ *ct.Release) {
+		if app == fol.App {
+			restarts++
+			silent(rig, app, false)
+		}
+	}
+	if _, err := two.promoteFollower(fol.App, promoteOptions{}); !errors.Is(err, errUnfinished) || restarts != 0 {
+		t.Errorf("itself, without force: %v, %d restarts", err, restarts)
+	}
+	if _, err := two.promoteFollower(fol.App, promoteOptions{Force: true}); err != nil || restarts != 1 || rig.shopOn() != fol.App {
+		t.Errorf("itself: %v, %d restarts, the app is on %s", err, restarts, rig.shopOn())
+	}
+	two.settleSwitches(newFailoverDowntime())
+	if len(rig.marked()) != 0 || rig.shopOn() != fol.App {
+		t.Errorf("itself: stored on %v, the app is on %s", rig.marked(), rig.shopOn())
+	}
+
+	rig, two, leader, fol := overlapRig(t, false)
+	promoteThenCrash(t, rig, fol)
+	next := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 1)[0]
+	silent(rig, fol.App, true)
+	if _, err := two.promoteFollower(next.App, promoteOptions{}); !errors.Is(err, errUnfinished) {
+		t.Errorf("its follower, without force: %v", err)
+	}
+	if _, err := two.promoteFollower(next.App, promoteOptions{Force: true}); err != nil {
+		t.Errorf("its follower: %v", err)
+	}
+	for range 3 {
+		two.settleSwitches(newFailoverDowntime())
+	}
+	if rig.shopOn() != next.App || len(rig.marked()) != 0 || !slices.Equal(rig.primaries(), []string{next.App}) || rig.jobs(leader.App) != 0 {
+		t.Errorf("its follower: the app is on %s, want %s; stored on %v, primaries %v, first primary has %d jobs", rig.shopOn(), next.App, rig.marked(), rig.primaries(), rig.jobs(leader.App))
 	}
 }
 
@@ -1127,12 +1192,8 @@ func TestSiblingPromoteAfterACrashedReplacement(t *testing.T) {
 				if _, err := rig.ctl.GetApp(name); err != nil {
 					continue // One of them took the other's place.
 				}
-				follows := ""
-				if rel := rig.ctl.releases[rig.ctl.runningRelease(name)]; rel != nil {
-					follows = rel.Env["FLYNN_POSTGRES_LEADER"]
-				}
-				if follows != sib.App || rig.jobs(name) != 1 {
-					t.Errorf("crash at %q, written=%v: %s has %d jobs and follows %q, want %s", ctl.op, after, name, rig.jobs(name), follows, sib.App)
+				if follows := rig.follows(name); follows != sib.App || rig.jobs(name) != 1 {
+					t.Errorf("crash at %q, written=%v: %s has %d jobs and follows %q, want %s", ctl.op, after, name, rig.jobs(name), rig.follows(name), sib.App)
 				}
 			}
 			if len(rig.marked()) != 0 || len(rig.primaries()) != 1 {
@@ -1146,29 +1207,57 @@ func TestSiblingPromoteAfterACrashedReplacement(t *testing.T) {
 }
 
 // The apps of a replaced follower can take minutes to deploy. The primary can
-// die then, and its failover does not wait for them.
+// die then, and its failover does not wait for them. It restarts the new follower
+// on another release, which must not look as if the new one never ran.
 func TestFailoverDuringTheDeployOfAReplacedFollower(t *testing.T) {
-	rig, two, leader, fol := overlapRig(t, false)
-	auto := moreFollowers(t, rig, two, leader, true, 1)[0]
-	nf := moreFollowers(t, rig, two, leader, false, 1)[0]
-	url := "postgres://ro@leader." + fol.App + ".discoverd:5432/db"
-	rig.ctl.addApp("reports", map[string]string{"DATABASE_URL": url, "FLYNN_POSTGRES": fol.App})
-	rig.ctl.resources[1].Apps = []string{"reports"}
-	rig.ctl.resources[1].Env["DATABASE_URL"] = url
-	died := false
-	rig.h.client = &duringDeployCtl{promoteCtl: rig.ctl, do: func() {
-		died = true
-		killPrimary(rig, leader)
-		if _, err := two.promoteFollower(auto.App, promoteOptions{PrimaryDown: true, Target: 5000}); err != nil {
-			t.Errorf("failover: %v", err)
+	for _, then := range []string{"works", "fails", "ends the process"} {
+		rig, two, leader, fol := overlapRig(t, false)
+		auto := moreFollowers(t, rig, two, leader, true, 1)[0]
+		nf := moreFollowers(t, rig, two, leader, false, 1)[0]
+		url := "postgres://ro@leader." + fol.App + ".discoverd:5432/db"
+		rig.ctl.addApp("reports", map[string]string{"DATABASE_URL": url, "FLYNN_POSTGRES": fol.App})
+		rig.ctl.resources[1].Apps = []string{"reports"}
+		rig.ctl.resources[1].Env["DATABASE_URL"] = url
+		rig.h.client = &duringDeployCtl{promoteCtl: rig.ctl, do: func() {
+			killPrimary(rig, leader)
+			if _, err := two.promoteFollower(auto.App, promoteOptions{PrimaryDown: true, Target: 5000}); err != nil {
+				t.Errorf("%s: failover: %v", then, err)
+			}
+			switch then {
+			case "fails":
+				rig.ctl.failDeploy = map[string]error{"reports": errors.New("no host")}
+			case "ends the process":
+				panic(crash{})
+			}
+		}}
+		old, copied := mustGet(t, rig.store, fol.ID), mustGet(t, rig.store, nf.ID)
+		var err error
+		crashed := crashes(func() { err = rig.h.afterReplace()(old, copied) })
+		if crashed != (then == "ends the process") || (err != nil) != (then == "fails") {
+			t.Errorf("%s: crashed %v, %v", then, crashed, err)
 		}
-	}}
-	if err := rig.h.afterReplace()(mustGet(t, rig.store, fol.ID), mustGet(t, rig.store, nf.ID)); err != nil || !died {
-		t.Errorf("replacement: %v, deployed %v", err, died)
+		rig.ctl.failDeploy = nil
+		two.settleSwitches(newFailoverDowntime())
+		if got := rig.primaries(); !slices.Equal(got, []string{auto.App}) || len(rig.marked()) != 0 {
+			t.Errorf("%s: primaries %v, stored on %v", then, got, rig.marked())
+		}
+		app, err := rig.ctl.GetApp(fol.App)
+		if err != nil || app.ID == "id-"+fol.App {
+			t.Errorf("%s: %s is still the old follower, %v", then, fol.App, err)
+			continue
+		}
+		if follows := rig.follows(fol.App); follows != auto.App || rig.jobs(fol.App) != 1 {
+			t.Errorf("%s: %s has %d jobs and follows %q, want %s", then, fol.App, rig.jobs(fol.App), follows, auto.App)
+		}
 	}
-	if got := rig.primaries(); !slices.Equal(got, []string{auto.App}) || len(rig.marked()) != 0 {
-		t.Errorf("primaries %v, stored on %v", got, rig.marked())
+}
+
+// follows is the primary that the running job of app copies.
+func (r *promoteRig) follows(app string) string {
+	if rel := r.ctl.releases[r.ctl.runningRelease(app)]; rel != nil {
+		return rel.Env["FLYNN_POSTGRES_LEADER"]
 	}
+	return ""
 }
 
 type duringDeployCtl struct {
@@ -1214,6 +1303,174 @@ func TestImageSwapClaimEndsWithItsJob(t *testing.T) {
 		}
 		if held := rig.h.imageSwapClaimed(leader.App); held != c.held {
 			t.Errorf("claim %q, %d jobs, %v: held %v", c.claim, len(c.jobs), c.err, held)
+		}
+	}
+}
+
+// The API process died while it unfollowed a follower. When that is undone, the
+// follower copies its primary again, so a promote of a sibling ends it first.
+func TestSiblingPromoteAfterACrashedUnfollow(t *testing.T) {
+	steps := 0
+	for _, after := range []bool{false, true} {
+		for at := 1; ; at++ {
+			rig, two, leader, fol := overlapRig(t, false)
+			sib := moreFollowers(t, rig, two, leader, false, 1)[0]
+			rig.ctl.releases[rig.ctl.current[fol.App]].Env["POSTGRES_USER"] = "app" // as startIsolatedInstance does
+			ctl := &crashCtl{promoteCtl: rig.ctl, at: at, after: after}
+			rig.h.client = ctl
+			if !crashes(func() { _, _ = rig.h.unfollowFollower(fol.App) }) {
+				break
+			}
+			rig.h.client = rig.ctl
+			steps++
+			if _, err := two.promoteFollower(sib.App, promoteOptions{}); err != nil {
+				t.Errorf("crash at %q, written=%v: %v", ctl.op, after, err)
+			}
+			for range 3 {
+				two.settleSwitches(newFailoverDowntime())
+			}
+			if follows := rig.follows(fol.App); rig.jobs(fol.App) != 1 || follows != sib.App && follows != "" || len(rig.marked()) != 0 {
+				t.Errorf("crash at %q, written=%v: %s has %d jobs and follows %q, want %s or nobody; stored on %v", ctl.op, after, fol.App, rig.jobs(fol.App), follows, sib.App, rig.marked())
+			}
+		}
+	}
+	if steps < 6 {
+		t.Fatalf("only %d steps", steps)
+	}
+}
+
+// What another database has unfinished is no reason to refuse a promote, and
+// its name is not for the user: it can belong to somebody else.
+func TestPromoteWithAnUnfinishedChangeOfAnotherDatabase(t *testing.T) {
+	for _, c := range []struct {
+		err error
+		ok  bool
+	}{{ct.ErrNotFound, true}, {errors.New("controller: 500"), false}, {nil, true}} {
+		rig, two, _, fol := overlapRig(t, false)
+		other := rig.addPrimary("else")
+		mark := `{"original":"","temp":"` + other.App + `","old":{},"new":{"app":"id-` + other.App + `"}}`
+		rig.ctl.apps[other.App].Meta = map[string]string{"flynn-system-app": "true", pluginkit.MetaSwitch: mark}
+		two.client = &noReleaseCtl{promoteCtl: rig.ctl, app: rig.ctl.key(other.App), err: c.err}
+		_, err := two.promoteFollower(fol.App, promoteOptions{})
+		if (err == nil) != c.ok || err != nil && strings.Contains(err.Error(), other.App) {
+			t.Errorf("release of another database: %v; promote: %v", c.err, err)
+		}
+		if got := rig.ctl.apps[other.App].Meta[pluginkit.MetaSwitch]; got != mark {
+			t.Errorf("release of another database: %v; its switch is %q", c.err, got)
+		}
+	}
+}
+
+type noReleaseCtl struct {
+	*promoteCtl
+	app string
+	err error
+}
+
+func (c *noReleaseCtl) GetAppRelease(app string) (*ct.Release, error) {
+	if c.err != nil && c.key(app) == c.app {
+		return nil, c.err
+	}
+	return c.promoteCtl.GetAppRelease(app)
+}
+
+// The watch does not replace the followers of a primary whose image is swapped.
+func TestNoFollowerIsReplacedDuringAnImageSwap(t *testing.T) {
+	rig, _, leader, fol := overlapRig(t, false)
+	before := rig.h.skipFollowerReplace(fol)
+	rig.ctl.apps[leader.App].Meta[imageSwapMetaKey] = "host1-other"
+	if got := rig.h.skipFollowerReplace(fol); got == before || got == "" {
+		t.Errorf("skip %q, without a swap %q", got, before)
+	}
+}
+
+// A lock that was given back early is not given back again at the end: another
+// change in this process can have the mark by then.
+func TestReleaseOfAClaimWorksOnce(t *testing.T) {
+	rig, _, leader, _ := overlapRig(t, false)
+	_, release, err := rig.h.claim(leader.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	_, again, err := rig.h.claim(leader.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again()
+	release()
+	if _, marked := rig.h.switching.Load(leader.App); !marked {
+		t.Error("the mark of the second claim is gone")
+	}
+}
+
+// A replacement that died is ended by the watch alone: the follower with the name
+// runs on the release that its app has now.
+func TestSettledReplacementRunsOnItsOwnRelease(t *testing.T) {
+	steps := 0
+	for _, after := range []bool{false, true} {
+		for at := 1; ; at++ {
+			rig, two, leader, fol := overlapRig(t, false)
+			nf := moreFollowers(t, rig, two, leader, false, 1)[0]
+			ctl := &crashCtl{promoteCtl: rig.ctl, at: at, after: after}
+			rig.h.client = ctl
+			if !crashes(func() { _ = rig.h.afterReplace()(mustGet(t, rig.store, fol.ID), mustGet(t, rig.store, nf.ID)) }) {
+				break
+			}
+			rig.h.client = rig.ctl
+			steps++
+			two.settleSwitches(newFailoverDowntime())
+			app, err := rig.ctl.GetApp(fol.App)
+			if err != nil {
+				t.Errorf("crash at %q, written=%v: %v", ctl.op, after, err)
+				continue
+			}
+			if runs, want := rig.ctl.runningRelease(fol.App), rig.ctl.current[rig.ctl.key(fol.App)]; runs != want || rig.jobs(fol.App) != 1 || rig.follows(fol.App) != leader.App || len(rig.marked()) != 0 {
+				t.Errorf("crash at %q, written=%v: %s is %s with %d jobs on %s, want %s; stored on %v", ctl.op, after, fol.App, app.ID, rig.jobs(fol.App), runs, want, rig.marked())
+			}
+		}
+	}
+	if steps < 10 {
+		t.Fatalf("only %d steps", steps)
+	}
+}
+
+// The new follower runs, and only its apps are left to deploy: a promote of a
+// sibling goes on. While the replacement itself runs, it waits.
+func TestSiblingPromoteWithAReplacementThatIsNotFinished(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		rig, two, leader, fol := overlapRig(t, false)
+		more := moreFollowers(t, rig, two, leader, false, 2)
+		sib, nf := more[0], more[1]
+		url := "postgres://ro@leader." + fol.App + ".discoverd:5432/db"
+		rig.ctl.addApp("reports", map[string]string{"DATABASE_URL": url, "FLYNN_POSTGRES": fol.App})
+		rig.ctl.resources[1].Apps = []string{"reports"}
+		rig.ctl.resources[1].Env["DATABASE_URL"] = url
+		rig.ctl.failDeploy = map[string]error{"reports": errors.New("no host")}
+		if err := rig.h.afterReplace()(mustGet(t, rig.store, fol.ID), mustGet(t, rig.store, nf.ID)); err == nil || len(rig.marked()) != 1 {
+			t.Fatalf("%v, stored on %v", err, rig.marked())
+		}
+		if running {
+			_, release, err := rig.h.claim(fol.App)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+		}
+		_, err := two.promoteFollower(sib.App, promoteOptions{})
+		if running {
+			if !errors.Is(err, pluginkit.ErrLocked) || !slices.Equal(rig.primaries(), []string{leader.App}) {
+				t.Errorf("while it runs: %v, primaries %v", err, rig.primaries())
+			}
+			continue
+		}
+		if err != nil || rig.follows(fol.App) != sib.App {
+			t.Errorf("%v, %s follows %q, want %s", err, fol.App, rig.follows(fol.App), sib.App)
+		}
+		rig.ctl.failDeploy = nil
+		two.settleSwitches(newFailoverDowntime())
+		if app, err := rig.ctl.GetApp(fol.App); err != nil || app.ID == "id-"+fol.App || len(rig.marked()) != 0 || rig.follows(fol.App) != sib.App {
+			t.Errorf("%s is %v, %v; stored on %v, follows %q", fol.App, app, err, rig.marked(), rig.follows(fol.App))
 		}
 	}
 }
