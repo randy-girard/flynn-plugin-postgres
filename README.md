@@ -353,9 +353,10 @@ from before. Until a new follower has its place the old one stays what a failove
 promotes.
 
 The command follows the task in the API process that runs it (the leader of
-`postgres-plugin`), also after the switch. If that process restarts, the command
-fails, because the task was only in its memory; see below what happens to the
-switch.
+`postgres-plugin`), also after the switch. `pg:maintenance` does the same. Only that
+process knows the task. If it restarts, the command fails and the task is gone; see
+below what happens to the switch. If only another process becomes the leader, the
+command fails too (403), but the task goes on.
 
 ### When a switch stops in the middle
 

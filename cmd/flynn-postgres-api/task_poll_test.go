@@ -34,6 +34,10 @@ func TestJobCanPollUpgradeTaskAfterSwitchover(t *testing.T) {
 		},
 		Switch: func(fol, leader *postgres.Instance) error {
 			leader.App, fol.App = name+"-retired1", name
+			// The watch sees the new names, and not the old primary any more.
+			f.store.Forget(leader.ID)
+			f.store.Forget(fol.ID)
+			f.store.Adopt(fol)
 			stop(switched)
 			return nil
 		},
@@ -87,7 +91,11 @@ func TestUpgradeTaskStaysOnOneAPIProcess(t *testing.T) {
 		} else {
 			status = `"done"`
 		}
-		_, _ = io.WriteString(w, `{"id":"upg-1","status":`+status+`}`)
+		task := `{"id":"upg-1","status":` + status + `}`
+		if r.URL.Path == "/any/cluster/maintenance" || r.URL.Path == "/leader/cluster/maintenance" {
+			task = `{"tasks":[` + task + `]}`
+		}
+		_, _ = io.WriteString(w, task)
 	}))
 	defer srv.Close()
 	t.Setenv("POSTGRES_PLUGIN_URL", "")
@@ -99,6 +107,15 @@ func TestUpgradeTaskStaysOnOneAPIProcess(t *testing.T) {
 	}
 	if got := strings.Join(calls, ", "); got != "POST /leader/databases/postgresql-mine/upgrade, GET /leader/tasks/upg-1" {
 		t.Errorf("calls: %s", got)
+	}
+
+	// pg:maintenance starts an upgrade too, and follows it.
+	calls = nil
+	if err := runPluginTask([]string{"maintenance", "postgresql-mine"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, ", "); got != "POST /leader/cluster/maintenance, GET /leader/tasks/upg-1" {
+		t.Errorf("calls of a maintenance: %s", got)
 	}
 
 	t.Setenv(ct.PluginJobLeaderURLEnv, "")

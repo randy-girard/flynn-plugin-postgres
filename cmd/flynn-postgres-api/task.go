@@ -26,8 +26,8 @@ func pluginAPIBase() string {
 	return pluginjob.APIBase(def)
 }
 
-// pluginLeaderBase is the API process that the start and the polls of an
-// upgrade go to: only the one that started it knows the task.
+// pluginLeaderBase is the API process that the start and the polls of an upgrade
+// or a maintenance go to: only the one that started it knows the task.
 func pluginLeaderBase() string {
 	def := "http://leader.postgres-plugin.discoverd"
 	if u := strings.TrimSpace(os.Getenv("POSTGRES_PLUGIN_URL")); u != "" {
@@ -47,7 +47,7 @@ func runPluginTask(args []string) error {
 		}
 		return runInfoTask(strings.TrimSpace(args[1]))
 	case "maintenance":
-		return pluginapi.Maintenance(args[1:], os.Stdout, nil, pluginAPIBase(), waitForTask)
+		return pluginapi.Maintenance(args[1:], os.Stdout, nil, pluginLeaderBase(), waitForTask)
 	case "upgrade":
 		target := ""
 		if len(args) > 1 {
