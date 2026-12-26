@@ -614,6 +614,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	origLog := writeResourceLog
 	t.Cleanup(func() { writeResourceLog = origLog })
 	writeResourceLog = func(*handler, string, string) {}
+	readerDrops.Wait() // of the rig before, in a test that has more than one
 	origSQL, origWait := runSQL, waitInstanceReady
 	origCatch, origVerify, origPoll := manualCatchupTimeout, manualVerifyTimeout, manualPoll
 	origStop, origRecord, origBack := stopRecordWait, recordTimeout, settleBackWait

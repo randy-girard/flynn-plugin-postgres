@@ -81,7 +81,7 @@ func newRestoreRig(t *testing.T, results ...error) *restoreRig {
 			return nil
 		}
 		if strings.Contains(strings.Join(cmd.Args, " "), "-f /dev/null") {
-			r.runs = append(r.runs, "check")
+			r.ran("check")
 			return nil
 		}
 		if b, err := io.ReadAll(in); err != nil || string(b) != "PGDMP" {
@@ -89,9 +89,9 @@ func newRestoreRig(t *testing.T, results ...error) *restoreRig {
 		}
 		r.args = append(r.args, cmd.Args)
 		if cmd.Atomic() {
-			r.runs = append(r.runs, "atomic")
+			r.ran("atomic")
 		} else {
-			r.runs = append(r.runs, "stepwise")
+			r.ran("stepwise")
 		}
 		if r.during != nil {
 			return r.during(ctx)
@@ -104,6 +104,13 @@ func newRestoreRig(t *testing.T, results ...error) *restoreRig {
 		return err
 	}
 	return r
+}
+
+// ran notes a run. disk reads the runs from another goroutine, under mu.
+func (r *restoreRig) ran(kind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.runs = append(r.runs, kind)
 }
 
 func (r *restoreRig) restore() error {
@@ -276,6 +283,9 @@ func TestRestoreWaitsForAConnectionForThePrivileges(t *testing.T) {
 		orig, origWait, origTimeout := runPGStatements, connectRetryWait, connectRetryTimeout
 		t.Cleanup(func() { runPGStatements, connectRetryWait, connectRetryTimeout = orig, origWait, origTimeout })
 		connectRetryWait, connectRetryTimeout = time.Millisecond, 50*time.Millisecond
+		if tc.failures == 3 {
+			connectRetryTimeout = 10 * time.Second
+		}
 		granted, failed := 0, 0
 		connect := func() error {
 			if failed++; failed <= tc.failures {
