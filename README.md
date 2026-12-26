@@ -133,18 +133,21 @@ a primary; the release alone does not change the running process:
 1. Read the primary's WAL position and wait up to 20 seconds for the
    follower to replay it. A follower that is still behind, not streaming,
    or already out of recovery is refused and nothing changes; run
-   `pg:wait <follower>` first. If the primary cannot be read, the promote is
-   refused unless you pass `--force`, which skips that proof and loses any
-   write the follower has not received.
-2. Stop the current primary (scale to 0, wait for the job to exit, stamp
-   it `deposed` so it cannot start writable) and wait until the follower
-   has applied the WAL it received, so no write the primary acknowledged is
-   lost. If the stop fails, the promote is refused and nothing changes. The
-   leader's apps cannot write from here until step 5 deploys them.
-3. Restart the follower's job with role `primary` (no `standby.signal`), and
-   check within 3 minutes that it left recovery, accepts a write (a temp
-   table dropped at commit, never a tenant table) and is at or past the
-   primary's position.
+   `pg:wait <follower>` first. A primary on an image from before clean stops
+   were recorded is first restarted once on the current image, with the same
+   data. If the primary cannot be read, the promote is refused unless you pass
+   `--force` (below).
+2. Stop the current primary (scale to 0 and wait for the job to exit). It shuts
+   PostgreSQL down and records the WAL position of its shutdown checkpoint, the
+   last thing it writes. The follower must replay past that position, so it has
+   every write the primary acknowledged. Then the old primary is stamped
+   `deposed`, so it cannot start again as a primary. The leader's apps cannot
+   write from here until step 5 deploys them.
+3. Restart the follower's job with role `primary` (no `standby.signal`). The
+   instance itself checks that it accepts a write (a temp table dropped at
+   commit, never a tenant table), records that, and only then registers with
+   discoverd. The plugin waits up to 5 minutes for the record. Tenants that use
+   every connection do not get in the way.
 4. Only then record the new roles and update the resource env. The old
    primary's other followers replicate from the promoted one.
 5. Plain follower: rewrite the old primary's resource rows to the promoted
@@ -158,7 +161,7 @@ a primary; the release alone does not change the running process:
    host, and the `FLYNN_POSTGRES*` markers that name it, change. `PG*` and
    `POSTGRES_*` variables you set yourself stay as they are.
 
-If step 2 or 3 fails, the follower goes back to its previous release as a
+If step 2 or 3 fails, the follower goes back to its previous configuration as a
 follower and the old primary is started again on its own release; the error
 says so. A promoted auto-failover follower claims the old primary's
 discoverd name instead of step 5, so `DATABASE_URL`
@@ -167,15 +170,26 @@ restarted against it, and a replacement replica is created. The retired old
 primary stays stopped with its volume (role `deposed`); destroying its
 resource (the one that first had `DATABASE_URL`) deletes it.
 
+`--force` goes on without the proof of steps 1 and 2: writes the follower has
+not received are lost, and the plugin logs that. It is for a primary that is
+gone or hangs. A primary that answers is still read first, and a follower that
+is behind it is refused.
+
 Automatic failover (`--auto-failover`, availability `manual`; platform
 replicas in `system`) runs the same steps when the primary job has been gone
-for 30 seconds, with one change: the primary cannot be read, so step 1 uses
-the WAL position the watch read when it last saw the primary running. Both
-API processes read it every 5 seconds (each keeps its own, so the process
-that takes the failover lease after the holder died has one), and the
-follower must have replayed it. A sighting older than 30 seconds before the
-primary job stopped does not count. A follower that is behind, or no recent
-sighting at all, leaves everything as it is and is logged once; promote by
+for 30 seconds, with one change: the primary cannot be read, so the follower
+must have replayed one of these positions:
+
+- the shutdown checkpoint, when the primary recorded a clean stop (for example
+  a drained host). Nothing acknowledged is lost;
+- else the WAL position the watch read when it last saw the primary running.
+  Both API processes read it every 5 seconds (each keeps its own, so the
+  process that takes the failover lease after the holder died has one). A
+  sighting older than 30 seconds before the primary job stopped does not count.
+  Replication is asynchronous, so writes after that sighting can be lost.
+
+A follower that is behind, or neither position (the primary was killed while no
+API process ran), leaves everything as it is and is logged once; promote by
 hand with `pg:promote --force`. Each check also loads the auto-failover
 followers and platform replicas from the controller, so the lease holder
 promotes a follower the other process created. A follower of a primary with
@@ -189,9 +203,10 @@ at most on either process; an error is never reused.
 
 Running `pg:promote` or `pg:unfollow` again
 after it finished is a no-op, also on the API process that did not run it
-(it records the release and the server it finds). A second promote or
-unfollow of the same instance while one is running on that process is
-refused.
+(it records the release and the server it finds). One upgrade, promote,
+failover or unfollow runs per database at a time, across both API processes
+(a lock in discoverd); a second one is refused and changes nothing. A process
+that loses its lock, or discoverd, stops at the next step.
 
 `pg:unfollow` restarts the follower as a standalone writable copy (no
 `standby.signal`, no `primary_conninfo`), checks it accepts a write, and only
@@ -203,27 +218,48 @@ Upgrade) copies the primary, switches to the copy, then recreates each
 follower against it. The primary serves while the copy is made. The switch:
 
 1. Wait up to 2 minutes until the copy has replayed the primary's WAL position.
-2. Stop the primary and wait until the copy has applied all it received, so no
-   write the primary acknowledged is lost.
-3. Rename the old app to `<name>-retired1` and restart the copy as a primary
-   under the original name.
-4. Check within 3 minutes that it left recovery and accepts a write.
+2. Stop the primary and prove that the copy has every write, as in step 2 of a
+   promote.
+3. Rename the old app to `<name>-retired1`, stamp it `deposed`, and restart the
+   copy as a primary under the original name.
+4. Wait up to 5 minutes until it accepted a write and recorded that. Clients can
+   find it only after that.
 
-If a step fails, the names go back, the old primary is started again, the copy
-is deleted, and the task fails with the reason. After step 4 the new primary
-stays: when an app then does not deploy, or a follower cannot be recreated, the
-rest still runs, and the task fails and names each problem. While a switch
-runs (or a manual promote), automatic failover leaves the stopped primary
-alone. If the API process dies in the middle, automatic failover takes over
-after 10 minutes; without an auto-failover follower, start the old app again by
-hand.
+If a step fails, the names go back, the old primary is started again, and the
+task fails with the reason. The copy is deleted only when the old primary
+accepts writes again. From the moment the new primary is open to clients it
+stays, because they may have written to it: when an app then does not deploy, or
+a follower cannot be recreated, the rest still runs, and the task fails and
+names each problem.
+
+### When a switch stops in the middle
+
+An upgrade, promote, failover or unfollow stores what it is about to do on the
+app (meta `flynn-switch`) before the first step. If its API process dies, or
+loses the controller, the process that holds the failover lease ends it: it
+looks every 5 seconds and can start when the lock of the dead process expired
+(10 seconds). It goes back to the old primary, unless the new one was already
+open (after a failover: already started); then it finishes the switch. As long as the switch is stored, automatic
+failover leaves that database alone.
+
+| What you see | What to do |
+| --- | --- |
+| The error says `rolled back` or `the old primary serves again` | Nothing. Fix the reason and run it again |
+| The error says `the plugin finishes or undoes it as soon as it can` | Wait for `settled an unfinished switch` in the plugin log. `an unfinished switch cannot be settled yet` names what is in the way, for example a controller that does not answer |
+| `did not shut down cleanly in time` | The primary was killed before its shutdown checkpoint (it has 17 seconds for that), so its last writes may be only on its volume. It was started again. Retry when it writes less. `pg:promote --force` accepts the loss |
+| `the old primary is not back` | The copy is kept. Start the old primary (`flynn -a <name> ps`, `flynn -a <name> log`). Do not delete the copy before that: it can be the only one that starts |
+| `failover target not promoted` in the plugin log | Bring the primary's host back. If it is lost: `pg:promote --force <follower>` |
+
+A replica that already ran as a primary when its promotion was undone has WAL of
+its own. It gets `FLYNN_POSTGRES_RESEED` in its release and copies the primary
+again when that answers; until then its old files stay.
 
 The retired app stays stopped with its data for 7 days, then the plugin deletes
-it. Destroying the resource deletes it too, and a cluster admin can free its
-disk earlier with `flynn -a <name>-retired1 apps:destroy`. Do not scale it up:
-it would register under the name of the new primary. An image refresh
-(`pg:maintenance`) switches in the same way, and deletes the old primary at the
-end instead.
+it, but only while the app that has its name now is a primary that accepts a
+write. Destroying the resource deletes it too, and a cluster admin can free its
+disk earlier with `flynn -a <name>-retired1 apps:destroy`. Scaling it up does
+not start PostgreSQL (role `deposed`). An image refresh (`pg:maintenance`)
+switches in the same way, and deletes the old primary at the end instead.
 
 A new follower takes over the old follower's name and is scaled back up to its
 original process count; if that switch fails, both apps are restored to their
