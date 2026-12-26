@@ -67,6 +67,9 @@ func (c *dyingCtl) AppList() ([]*ct.App, error) { return dyingRead(c, c.promoteC
 func (c *dyingCtl) ResourceListAll() ([]*ct.Resource, error) {
 	return dyingRead(c, c.promoteCtl.ResourceListAll)
 }
+func (c *dyingCtl) FormationList(app string) ([]*ct.Formation, error) {
+	return dyingRead(c, func() ([]*ct.Formation, error) { return c.promoteCtl.FormationList(app) })
+}
 func (c *dyingCtl) GetFormation(app, rel string) (*ct.Formation, error) {
 	return dyingRead(c, func() (*ct.Formation, error) { return c.promoteCtl.GetFormation(app, rel) })
 }
@@ -301,4 +304,92 @@ func (c *markHook) SetAppRelease(app, id string) error {
 func hostOnlyURL(raw string) string {
 	_, host, _ := strings.Cut(raw, "@")
 	return host
+}
+
+// slowCtl deploys apps like the controller: the deployment goes on after the
+// caller stopped to wait for it.
+type slowCtl struct {
+	*flakyCtl
+	slow    bool
+	running string // the release of the unfinished deployment
+}
+
+func (c *slowCtl) DeployAppRelease(app, id string, s <-chan struct{}) error {
+	if c.slow {
+		c.running = id
+		return errCtl
+	}
+	return c.flakyCtl.DeployAppRelease(app, id, s)
+}
+func (c *slowCtl) DeploymentList(app string) ([]*ct.Deployment, error) {
+	if c.running == "" {
+		return nil, nil
+	}
+	return []*ct.Deployment{{ID: "d1", AppID: app, NewReleaseID: c.running}}, nil
+}
+
+// An app deploy that goes on after the promote gave up is not a finished
+// move: when it fails later, promote again has to move the app.
+func TestPromoteAgainWhileAnAppDeployRuns(t *testing.T) {
+	r := newProcRig(t, "", false)
+	ctl := &slowCtl{flakyCtl: r.flaky, slow: true}
+	r.h.client = ctl
+	if code, body := r.promote(); code == 200 {
+		t.Fatalf("the deploy did not finish, promote says %s", body)
+	}
+	ctl.slow = false
+	if code, body := r.promote(); code == 200 || !strings.Contains(body, "still running") {
+		t.Errorf("the deploy still runs, promote says %d %.300s", code, body)
+	}
+	ctl.running = "" // it failed
+	if code, body := r.promote(); code != 200 || r.appURL(t) == r.url {
+		t.Errorf("promote %d %.300s; the app is on %s", code, body, r.appURL(t))
+	}
+}
+
+// lostHost has the jobs of app as the scheduler has them when the host with
+// its volume is gone.
+type lostHost struct {
+	*flakyCtl
+	app string
+}
+
+func (c *lostHost) JobList(app string) ([]*ct.Job, error) {
+	jobs, err := c.flakyCtl.JobList(app)
+	if app == c.app {
+		for _, j := range jobs {
+			j.State = ct.JobStateBlocked
+		}
+	}
+	return jobs, err
+}
+
+// A primary whose host is lost has no running job. Its job starts again with
+// the host, on whatever release its formation is.
+func TestFenceStopsAPrimaryWhoseHostIsLost(t *testing.T) {
+	r := newProcRig(t, "", false)
+	run, err := r.ctl.GetAppRelease(r.leader.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamped := *run // the job stays on run
+	if err := r.ctl.CreateRelease(r.leader.App, &stamped); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ctl.SetAppRelease(r.leader.App, stamped.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.h.client = &lostHost{flakyCtl: r.flaky, app: r.leader.App}
+	if err := r.h.fenceIsolatedApp(r.leader.App); err != nil {
+		t.Fatal(err)
+	}
+	list, err := r.ctl.FormationList(r.leader.App)
+	if err != nil || len(list) == 0 {
+		t.Fatal(list, err)
+	}
+	for _, f := range list {
+		if n := f.Processes[postgres.ProcessName]; n > 0 {
+			t.Errorf("the formation of release %s still asks for %d jobs", f.ReleaseID, n)
+		}
+	}
 }

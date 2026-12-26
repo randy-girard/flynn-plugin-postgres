@@ -74,16 +74,9 @@ func (h *handler) fenceIsolatedApp(app string) error {
 // fenceRunningApp scales the release that is actually running to 0 and waits
 // until that job is gone. A list or scale error refuses promotion.
 func fenceRunningApp(h *handler, app string) error {
-	jobs, err := h.listAppJobs(app)
+	ids, err := h.releasesInUse(app)
 	if err != nil {
 		return err
-	}
-	ids := map[string]struct{}{}
-	for _, j := range jobs {
-		if j == nil || !jobOccupies(j.State) || strings.TrimSpace(j.ReleaseID) == "" {
-			continue
-		}
-		ids[j.ReleaseID] = struct{}{}
 	}
 	if len(ids) == 0 {
 		rel, err := h.releaseOf(app)
@@ -103,7 +96,7 @@ func fenceRunningApp(h *handler, app string) error {
 			return err
 		}
 	}
-	jobs, err = h.listAppJobs(app)
+	jobs, err := h.listAppJobs(app)
 	if err != nil {
 		return err
 	}
@@ -113,6 +106,43 @@ func fenceRunningApp(h *handler, app string) error {
 		}
 	}
 	return nil
+}
+
+// releasesInUse are the releases of app that have a postgres job, or whose
+// formation asks for one. When its host is lost a job does not run, but the
+// scheduler starts it again as soon as the host is back. A job also stays on
+// an older release when its app's release is stamped without a restart.
+func (h *handler) releasesInUse(app string) (map[string]struct{}, error) {
+	jobs, err := h.listAppJobs(app)
+	if err != nil {
+		return nil, err
+	}
+	ids := map[string]struct{}{}
+	for _, j := range jobs {
+		if j != nil && jobOccupies(j.State) && strings.TrimSpace(j.ReleaseID) != "" {
+			ids[j.ReleaseID] = struct{}{}
+		}
+	}
+	formations, err := h.listFormations(app)
+	if err != nil {
+		return nil, fmt.Errorf("list the formations of %s: %w", app, err)
+	}
+	for _, f := range formations {
+		if f != nil && f.Processes[postgres.ProcessName] > 0 {
+			ids[f.ReleaseID] = struct{}{}
+		}
+	}
+	return ids, nil
+}
+
+func (h *handler) listFormations(app string) ([]*ct.Formation, error) {
+	if h.formations != nil {
+		return h.formations(app)
+	}
+	if h.client == nil {
+		return nil, nil
+	}
+	return h.client.FormationList(app)
 }
 
 func jobOccupies(state ct.JobState) bool {

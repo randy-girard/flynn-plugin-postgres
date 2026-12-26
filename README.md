@@ -135,8 +135,9 @@ a primary; the release alone does not change the running process:
    `pg:wait <follower>` first. If the primary cannot be read, the promote is
    refused unless you pass `--force`, which skips that proof and loses any
    write the follower has not received.
-2. Stop the current primary (scale to 0, wait for the job to exit, stamp
-   it `deposed` so it cannot start writable) and wait until the follower
+2. Stop the current primary (scale to 0 every release of it that has a job,
+   also one whose host is lost, wait for the job to exit, stamp it `deposed`
+   so it cannot start writable) and wait until the follower
    has applied the WAL it received, so no write the primary acknowledged is
    lost. If the stop fails, the promote is refused and nothing changes. The
    leader's apps cannot write from here until step 5 deploys them.
@@ -157,7 +158,8 @@ If anything in 4 or 5 fails, the promote does the rest and says what is left;
 run `pg:promote <follower>` again to finish. Any API process can finish it, also
 after a restart: it finds the retired primary by its release
 (`FLYNN_POSTGRES_ROLE=deposed`, `FLYNN_POSTGRES_LEADER`), checks that the promoted
-one takes writes, and does the steps that are not done yet. When the process
+one takes writes, and does the steps that are not done yet. While an app deploy
+still runs, promote says so and does not count the app as moved. When the process
 died after it stopped the old primary and before the follower took writes,
 promote again is refused, because the promote may still run in the other
 process. Retry in a minute, and if it is still refused pass `--force`, which

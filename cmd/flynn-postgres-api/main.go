@@ -126,6 +126,7 @@ type handler struct {
 	availability   func() (string, error)
 	failoverLeader func() bool
 	jobs           func(string) ([]*ct.Job, error)
+	formations     func(string) ([]*ct.Formation, error)
 	scaleRelease   func(app, release string, opts ct.ScaleOptions) error
 	getRelease     func(string) (*ct.Release, error)
 	hostFits       func() ([]postgres.HostFit, error)

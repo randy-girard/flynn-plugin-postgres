@@ -209,6 +209,15 @@ func (c *promoteCtl) JobList(app string) ([]*ct.Job, error) {
 	return out, nil
 }
 
+func (c *promoteCtl) FormationList(app string) ([]*ct.Formation, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*ct.Formation
+	for rel, n := range c.scale[app] {
+		out = append(out, &ct.Formation{AppID: app, ReleaseID: rel, Processes: map[string]int{postgres.ProcessName: n}})
+	}
+	return out, nil
+}
 func (c *promoteCtl) AppResourceList(app string) ([]*ct.Resource, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
