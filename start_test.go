@@ -170,13 +170,8 @@ func TestPluginDocParsesPsql(t *testing.T) {
 	if _, err := docopt.Parse(manifest.CLI.Doc, []string{"pg", "follow"}, true, "", false); err != nil {
 		t.Fatal(err)
 	}
-	task, err := os.ReadFile("cmd/flynn-postgres-api/task.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(task), `/databases/`) || !strings.Contains(string(task), `/follow`) {
-		t.Fatal("pg follow must POST /databases/<leader>/follow so the API can attach via the controller")
-	}
+	// That the task posts to /databases/<leader>/follow and what it sends is in
+	// TestFollowCommandSendsItsRuntime of the API.
 	main, err := os.ReadFile("cmd/flynn-postgres-api/main.go")
 	if err != nil {
 		t.Fatal(err)
