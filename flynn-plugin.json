@@ -1,6 +1,7 @@
 {
   "name": "postgres",
   "kind": "resource-provider",
+  "image_version": 1,
   "github_repo": "randy-girard/flynn-plugin-postgres",
   "provider": {
     "name": "postgres",
