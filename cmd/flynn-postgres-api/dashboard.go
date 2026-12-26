@@ -1190,16 +1190,10 @@ func (h *handler) dashSettings(w http.ResponseWriter, r *http.Request, sess *das
 			b.WriteString(`<code>` + html.EscapeString(strings.Join(followers, ", ")) + `</code>`)
 		}
 		b.WriteString(`</td><td>`)
-		esc := html.EscapeString(ref)
 		if res := resourceForInstance(resources, inst); res != nil && !res.OwnedByApp(app) {
-			b.WriteString(`<form method="post" style="margin:0" onsubmit="return confirm('Detach Postgres resource ` + esc + ` from this app? The instance keeps running for its owner.')">`)
-			b.WriteString(`<input type="hidden" name="action" value="detach"><input type="hidden" name="instance" value="` + esc + `">`)
-			b.WriteString(`<span class="muted">Attached from another app; it keeps running for its owner.</span> <button type="submit">Detach</button></form>`)
+			b.WriteString(settingsDetachForm(ref))
 		} else if len(blocked) == 0 {
-			b.WriteString(`<form method="post" style="margin:0" onsubmit="return confirm('Destroy Postgres resource ` + esc + ` and all of its data for every attached app? This cannot be undone.')">`)
-			b.WriteString(`<input type="hidden" name="action" value="delete"><input type="hidden" name="instance" value="` + esc + `">`)
-			b.WriteString(`<input name="confirm" required autocomplete="off" placeholder="` + esc + `" aria-label="Type ` + esc + ` to confirm">`)
-			b.WriteString(`<button class="danger" type="submit">Destroy resource</button></form>`)
+			b.WriteString(settingsDestroyForm(ref))
 		} else {
 			b.WriteString(`<button class="danger" type="button" disabled>Destroy resource</button>`)
 		}
@@ -1210,6 +1204,21 @@ func (h *handler) dashSettings(w http.ResponseWriter, r *http.Request, sess *das
 	}
 	b.WriteString(`</table><p class="muted">Same as <code>flynn addons:destroy &lt;instance&gt;</code> and <code>flynn addons:detach</code>.</p></div>`)
 	writeDash(w, sess, "Settings", b.String())
+}
+
+func settingsDetachForm(ref string) string {
+	esc := html.EscapeString(ref)
+	return `<form method="post" style="margin:0" data-confirm="Detach Postgres resource ` + esc + ` from this app? The instance keeps running for its owner.">` +
+		`<input type="hidden" name="action" value="detach"><input type="hidden" name="instance" value="` + esc + `">` +
+		`<span class="muted">Attached from another app; it keeps running for its owner.</span> <button type="submit">Detach</button></form>`
+}
+
+func settingsDestroyForm(ref string) string {
+	esc := html.EscapeString(ref)
+	return `<form method="post" style="margin:0" data-confirm="Destroy Postgres resource ` + esc + ` and all of its data for every attached app? This cannot be undone.">` +
+		`<input type="hidden" name="action" value="delete"><input type="hidden" name="instance" value="` + esc + `">` +
+		`<input name="confirm" required autocomplete="off" placeholder="` + esc + `" aria-label="Type ` + esc + ` to confirm">` +
+		`<button class="danger" type="submit">Destroy resource</button></form>`
 }
 
 // dashSettingsResult runs the Settings Destroy (action=delete) and Detach
@@ -1327,19 +1336,20 @@ func wantsJSON(r *http.Request) bool {
 
 func (h *handler) dashReplicationResult(r *http.Request, sess *dashui.Session) (string, error) {
 	action := strings.TrimSpace(r.FormValue("action"))
-	if action == "" {
-		action = "upgrade"
+	choose, ok := map[string]string{
+		"follow":   "a primary to follow",
+		"upgrade":  "a primary to upgrade",
+		"promote":  "a follower",
+		"unfollow": "a follower",
+		"remove":   "a follower",
+		"wait":     "a follower",
+	}[action]
+	if !ok {
+		return "", fmt.Errorf("unknown replication action %q; nothing was changed", action)
 	}
 	id := strings.TrimSpace(r.FormValue("instance"))
 	if id == "" {
-		switch action {
-		case "follow":
-			return "", fmt.Errorf("choose a primary to follow")
-		case "promote", "unfollow", "remove", "wait":
-			return "", fmt.Errorf("choose a follower")
-		default:
-			return "", fmt.Errorf("choose a primary to upgrade")
-		}
+		return "", fmt.Errorf("choose %s", choose)
 	}
 	if action != "follow" {
 		own, err := h.ownedRef(sess, id)
@@ -1380,12 +1390,11 @@ func (h *handler) dashReplicationResult(r *http.Request, sess *dashui.Session) (
 			return "", err
 		}
 		return "Follower lag is zero.", nil
-	default:
-		if _, err := h.startUpgrade(id, h.imageRefreshOptions(nil)); err != nil {
-			return "", err
-		}
-		return "Upgrade started. A follower on the current plugin image is promoted, attachments are rewritten, and the old primary is removed.", nil
 	}
+	if _, err := h.startUpgrade(id, h.imageRefreshOptions(nil)); err != nil {
+		return "", err
+	}
+	return "Upgrade started. A follower on the current plugin image is promoted, attachments are rewritten, and the old primary is removed.", nil
 }
 
 func (h *handler) dashFollow(sess *dashui.Session, leader, runtime string, autoFailover bool) error {
@@ -1557,7 +1566,7 @@ func primaryActionForms(ref string, store *postgres.Store) string {
 		}
 	}
 	esc := html.EscapeString(ref)
-	return `<form method="post" style="margin:0"><input type="hidden" name="action" value="upgrade"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Upgrade</button></form>`
+	return `<form method="post" style="margin:0" data-confirm="Upgrade ` + esc + `? A copy on the current image takes over, and apps lose their connections for a moment."><input type="hidden" name="action" value="upgrade"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Upgrade</button></form>`
 }
 
 func followerActionForms(ref string, autoFailover bool) string {
@@ -1567,9 +1576,9 @@ func followerActionForms(ref string, autoFailover bool) string {
 		confirm = "Promote this auto-failover follower to primary? The previous leader is fenced and a replacement replica is created."
 	}
 	return `<div class="row" style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:center">` +
-		`<form method="post" style="margin:0"><input type="hidden" name="action" value="promote"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit" onclick="return confirm('` + html.EscapeString(confirm) + `')">Promote</button></form>` +
-		`<form method="post" style="margin:0"><input type="hidden" name="action" value="unfollow"><input type="hidden" name="instance" value="` + esc + `"><button class="danger" type="submit" onclick="return confirm('Stop replication and leave a standalone writable copy?')">Unfollow</button></form>` +
-		`<form method="post" style="margin:0"><input type="hidden" name="action" value="remove"><input type="hidden" name="instance" value="` + esc + `"><button class="danger" type="submit" onclick="return confirm('Remove this follower? Replication stops and the replica is deleted.')">Remove</button></form>` +
+		`<form method="post" style="margin:0" data-confirm="` + html.EscapeString(confirm) + `"><input type="hidden" name="action" value="promote"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Promote</button></form>` +
+		`<form method="post" style="margin:0" data-confirm="Stop replication and leave a standalone writable copy?"><input type="hidden" name="action" value="unfollow"><input type="hidden" name="instance" value="` + esc + `"><button class="danger" type="submit">Unfollow</button></form>` +
+		`<form method="post" style="margin:0" data-confirm="Remove this follower? Replication stops and the replica is deleted."><input type="hidden" name="action" value="remove"><input type="hidden" name="instance" value="` + esc + `"><button class="danger" type="submit">Remove</button></form>` +
 		`</div>`
 }
 

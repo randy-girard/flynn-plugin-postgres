@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -280,18 +282,51 @@ func TestDashReplicationUpgradeButton(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "Add follower") {
 		t.Fatalf("missing add follower: %s", rec.Body.String())
 	}
-	form := strings.NewReader("instance=" + inst.ID)
-	req = httptest.NewRequest(http.MethodPost, "/dashboard/replication", form)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("X-Flynn-Dashboard-App", "shop-a")
-	req.Header.Set("X-Flynn-Dashboard-Permissions", "app:resources:write")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("post %d %s", rec.Code, rec.Body.String())
+	post := func(form string) string {
+		req := httptest.NewRequest(http.MethodPost, "/dashboard/replication", strings.NewReader(form))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Flynn-Dashboard-App", "shop-a")
+		req.Header.Set("X-Flynn-Dashboard-Permissions", "app:resources:write")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Body.String()
 	}
-	if !strings.Contains(rec.Body.String(), "Upgrade started") {
-		t.Fatalf("post body: %s", rec.Body.String())
+	// DATA-38: an upgrade swaps the primary. It is not what a form without an
+	// action, or with a mistyped one, gets.
+	for _, form := range []string{"", "action=", "action=promte", "action=Upgrade"} {
+		if body := post(form + "&instance=" + inst.ID); strings.Contains(body, "Upgrade started") || !strings.Contains(body, "unknown replication action") {
+			t.Fatalf("%q: %s", form, body)
+		}
+	}
+	if task := store.LatestUpgrade(inst.ID); task != nil {
+		t.Fatalf("task %+v", task)
+	}
+	if body := post("action=upgrade&instance=" + inst.ID); !strings.Contains(body, "Upgrade started") {
+		t.Fatalf("post body: %s", body)
+	}
+}
+
+// DATA-35: a name in a handler attribute is script once the browser has decoded
+// the attribute.
+func TestDashFormsAskWithoutInlineScript(t *testing.T) {
+	name := `x');alert(1);('`
+	store := postgres.NewStore()
+	for form, question := range map[string]string{
+		primaryActionForms(name, store):  "Upgrade " + name + "?",
+		followerActionForms(name, false): "Promote this follower to primary?",
+		followerActionForms(name, true):  "Promote this auto-failover follower to primary?",
+		settingsDetachForm(name):         "Detach Postgres resource " + name + " from this app?",
+		settingsDestroyForm(name):        "Destroy Postgres resource " + name + " and all of its data",
+	} {
+		if regexp.MustCompile(`\son[a-z]+=`).MatchString(form) {
+			t.Errorf("inline script: %s", form)
+		}
+		if !strings.Contains(form, `data-confirm="`+html.EscapeString(question)) {
+			t.Errorf("no question %q: %s", question, form)
+		}
+		if n := strings.Count(form, "data-confirm="); n != strings.Count(form, "<form") {
+			t.Errorf("%d questions: %s", n, form)
+		}
 	}
 }
 

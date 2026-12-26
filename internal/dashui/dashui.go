@@ -571,6 +571,10 @@ html[data-theme="light"] .side-panel-backdrop { background: rgba(28,25,23,.28); 
   if(window.MutationObserver && document.body){
     new MutationObserver(labelTables).observe(document.body,{childList:true,subtree:true});
   }
+  document.addEventListener("submit", function(e){
+    var q=(e.submitter&&e.submitter.getAttribute("data-confirm"))||e.target.getAttribute("data-confirm");
+    if(q&&!window.confirm(q)) e.preventDefault();
+  });
 })();
 </script>
 %s</body></html>`, attr, base, html.EscapeString(title), bodyClass, kicker, body, liveBoot(sess))

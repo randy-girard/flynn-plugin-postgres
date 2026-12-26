@@ -206,6 +206,15 @@ func TestResolveMetricsEnvCopiesDashboardSecret(t *testing.T) {
 	}
 }
 
+// The app asks the question of a form itself; this is for a page without it.
+func TestWriteHTMLAsksBeforeAForm(t *testing.T) {
+	rec := httptest.NewRecorder()
+	WriteHTML(rec, nil, "Overview", `<form data-confirm="Sure?"></form>`)
+	if page := rec.Body.String(); !strings.Contains(page, `getAttribute("data-confirm")`) {
+		t.Fatal("no handler for data-confirm")
+	}
+}
+
 func TestWriteHTMLLoadsLiveClient(t *testing.T) {
 	rec := httptest.NewRecorder()
 	WriteHTML(rec, &Session{AppID: "demo"}, "Overview", `<div class="card">hello</div>`)
