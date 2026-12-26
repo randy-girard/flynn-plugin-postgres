@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -686,5 +687,48 @@ func TestUpgradeKeepsPlatformReplicasAndPendingReplicas(t *testing.T) {
 	}
 	if cur, err := s.Get(res.Promoted.ID); err != nil || !cur.ReplicaPending {
 		t.Fatalf("%+v %v", cur, err)
+	}
+}
+
+// A replacement can stay after a failure: ErrKeepCopy says that somebody else
+// ends the switch, and AfterDrop refuses one that was promoted. The store must
+// not lose it then.
+func TestUpgradeKeepsAReplacementThatStays(t *testing.T) {
+	for what, stays := range map[string]bool{"unsettled": true, "promoted": true, "failed": false} {
+		s := NewStore()
+		leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID}); err != nil {
+			t.Fatal(err)
+		}
+		var copied string
+		var dropped []string
+		_, err = s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+			AfterReplace: func(_, nf *Instance) error {
+				copied = nf.ID
+				if what == "unsettled" {
+					return fmt.Errorf("no controller: %w", ErrKeepCopy)
+				}
+				return errors.New("no host")
+			},
+			AfterDrop: func(fol *Instance) error {
+				dropped = append(dropped, fol.ID)
+				if what == "promoted" {
+					return errors.New("it was promoted")
+				}
+				return nil
+			},
+		})
+		if err == nil {
+			t.Fatalf("%s: no error", what)
+		}
+		if _, err := s.Get(copied); (err == nil) != stays {
+			t.Errorf("%s: the replacement in the store: %v", what, err)
+		}
+		if asked := slices.Contains(dropped, copied); asked != (what != "unsettled") {
+			t.Errorf("%s: dropped %v, the replacement is %s", what, dropped, copied)
+		}
 	}
 }
