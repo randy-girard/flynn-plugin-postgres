@@ -274,7 +274,9 @@ with the last of them. Until then a destroyed resource is noted on the instance'
 app (`flynn-destroyed-resources`). A DELETE that is sent again counts once. When
 the note cannot be saved, or an instance cannot be marked, the destroy fails with
 a retryable 503 and deletes nothing. The dashboard's Remove takes a follower only:
-it refuses an instance that was promoted since the page was loaded.
+it refuses an instance that was promoted since the page was loaded. The controller
+has to show the user the resource, with the user's own token, before anything is
+deleted.
 
 Destroying an instance also deletes the primaries that it retired in promotes,
 the ones that those retired, and what upgrades of any of them put aside

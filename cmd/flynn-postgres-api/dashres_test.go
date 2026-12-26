@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/pluginkit/dashres"
@@ -32,9 +33,14 @@ type fakeUserCtl struct {
 	created     []*ct.Release
 	deployed    []string
 	resources   []*ct.Resource // of every app
+	byApp       map[string][]*ct.Resource
+	listErr     error
+	fail        string // the app whose release it does not give
 }
 
-func (f *fakeUserCtl) AppResourceList(string) ([]*ct.Resource, error) { return f.resources, nil }
+func (f *fakeUserCtl) AppResourceList(app string) ([]*ct.Resource, error) {
+	return append(slices.Clone(f.resources), f.byApp[app]...), f.listErr
+}
 
 func (f *fakeUserCtl) ProvisionResource(req *ct.ResourceReq) (*ct.Resource, error) {
 	f.mu.Lock()
@@ -60,6 +66,9 @@ func (f *fakeUserCtl) DeleteResourceApp(provider, id, app string) (*ct.Resource,
 func (f *fakeUserCtl) GetAppRelease(app string) (*ct.Release, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if app == f.fail {
+		return nil, errors.New("503")
+	}
 	if rel := f.releases[app]; rel != nil {
 		return rel, nil
 	}
@@ -215,7 +224,7 @@ func lifecycleFixture(t *testing.T, owner string) (*handler, *fakeUserCtl, *plug
 	plugin := &pluginCtl{resources: map[string][]*ct.Resource{"shop-a": {res}, "shop-b": {res}}}
 	h := newHandler(store)
 	h.client = plugin
-	user := &fakeUserCtl{releases: map[string]*ct.Release{
+	user := &fakeUserCtl{byApp: plugin.resources, releases: map[string]*ct.Release{
 		"shop-a": {ID: "rel-a", Env: map[string]string{"KEEP": "1", "DATABASE_URL": amberURL, "FLYNN_POSTGRES_AMBER_URL": amberURL}},
 		"shop-b": {ID: "rel-b", ArtifactIDs: []string{"art"}, Env: map[string]string{"KEEP": "1", "FLYNN_POSTGRES_AMBER_URL": amberURL}},
 	}}
@@ -457,4 +466,71 @@ func TestDashboardFollowerRemoveNeedsOwner(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A standby is no resource, so the plugin deletes it with its own key. The
+// controller has to show the user the resource of its leader first (NEW-69).
+func TestDashboardStandbyRemoveAsksAsTheUser(t *testing.T) {
+	down := errors.New("controller is down")
+	for _, tc := range []struct {
+		name, app, token string
+		listErr          error
+		hidden, named    bool // the leader's resource from the user, the standby by another resource
+		want             error
+	}{
+		{name: "no token", app: "shop-a", want: dashres.ErrNoToken},
+		{name: "controller down", app: "shop-a", token: "user-token", listErr: down, want: down},
+		{name: "user does not see the resource", app: "shop-a", token: "user-token", hidden: true, want: dashres.ErrNotOwner},
+		{name: "attached app", app: "shop-b", token: "user-token", want: dashres.ErrNotOwner},
+		{name: "another resource names it", app: "shop-a", token: "user-token", named: true, want: dashres.ErrNotOwner},
+		{name: "owner", app: "shop-a", token: "user-token"},
+	} {
+		h, user, plugin, a := lifecycleFixture(t, "shop-a")
+		fol, _, err := h.store.Provision(postgres.ProvisionRequest{App: "shop-a", Tenant: "shop-a", Follow: a.App})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App}}
+		plugin.releases = map[string]*ct.Release{
+			a.App:   {Env: map[string]string{"FLYNN_POSTGRES": a.App, "FLYNN_POSTGRES_ROLE": "primary"}},
+			fol.App: {Env: map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_LEADER": a.App, "FLYNN_POSTGRES_ROLE": "follower"}},
+		}
+		h.backupResources = namedResources(a.App)
+		if tc.named {
+			h.backupResources = namedResources(a.App, fol.App)
+		}
+		user.listErr = tc.listErr
+		if tc.hidden {
+			user.byApp = nil
+		}
+		sess := &dashui.Session{AppID: tc.app, AppName: tc.app, Permissions: []string{"app:admin"}, ControllerToken: tc.token}
+		if err := h.dashRemoveFollower(sess, fol.App, fol.App); !errors.Is(err, tc.want) || tc.want == nil && err != nil {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
+		}
+		if _, err := h.store.Get(fol.ID); (err == nil) != (tc.want != nil) || user.writes() != 0 {
+			t.Errorf("%s: the standby after it: %v, the user deleted %v", tc.name, err, user.deleted)
+		}
+	}
+}
+
+// The controller has deleted the resource. That one app keeps its env is no
+// reason to show the instance still.
+func TestDashboardForgetsWhatTheControllerDeleted(t *testing.T) {
+	h, user, _, a := lifecycleFixture(t, "shop-a")
+	user.fail = "shop-b"
+	rec := serve(h, settingsReq("shop-a", "app:admin", url.Values{"action": {"delete"}, "instance": {a.App}, "confirm": {a.App}}, true))
+	if rec.Code == http.StatusOK || !strings.Contains(rec.Body.String(), "its env is still on app shop-b") {
+		t.Errorf("%d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := h.store.Get(a.ID); err == nil || len(user.deleted) != 1 {
+		t.Errorf("still there: %v, deleted %v", err, user.deleted)
+	}
+}
+
+func namedResources(apps ...string) func() ([]*ct.Resource, error) {
+	var list []*ct.Resource
+	for _, app := range apps {
+		list = append(list, &ct.Resource{ID: "row-" + app, Env: map[string]string{"FLYNN_POSTGRES": app}})
+	}
+	return func() ([]*ct.Resource, error) { return list, nil }
 }

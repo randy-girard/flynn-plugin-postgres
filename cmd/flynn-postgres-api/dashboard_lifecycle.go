@@ -175,6 +175,9 @@ func (h *handler) destroyFromSettings(sess *dashui.Session, ref, confirm string)
 		return "", err
 	}
 	if err := dashres.Destroy(c, firstNonEmpty(res.ProviderID, "postgres"), res, app, confirm, names...); err != nil {
+		if errors.Is(err, dashres.ErrEnvLeft) {
+			h.forgetInstance(inst)
+		}
 		return "", err
 	}
 	h.forgetInstance(inst)
@@ -183,7 +186,8 @@ func (h *handler) destroyFromSettings(sess *dashui.Session, ref, confirm string)
 
 // dashRemoveFollower is Remove on the Followers tab: the Destroy of a follower.
 // A follower that the plugin made by itself is no resource. The app that owns
-// its leader removes it, with the plugin's key (NEW-69).
+// its leader removes it, with the plugin's key, once the controller has shown
+// the user that resource (NEW-69).
 func (h *handler) dashRemoveFollower(sess *dashui.Session, ref, confirm string) error {
 	if !dashres.CanAdmin(sess.Permissions) {
 		return dashres.ErrNeedsAdmin
@@ -195,8 +199,19 @@ func (h *handler) dashRemoveFollower(sess *dashui.Session, ref, confirm string) 
 	if !isReplica(inst) {
 		return fmt.Errorf("%w: %s is a primary", errNoReplica, inst.App)
 	}
-	resources := h.sessionResources(sess)
-	if !h.hasController() || resourceForInstance(resources, inst) != nil {
+	if !h.hasController() {
+		_, err := h.destroyFromSettings(sess, inst.App, confirm)
+		return err
+	}
+	c, err := userClient(sess)
+	if err != nil {
+		return err
+	}
+	resources, err := c.AppResourceList(firstNonEmpty(sess.AppID, sess.AppName))
+	if err != nil {
+		return fmt.Errorf("list the app's resources: %w", err)
+	}
+	if resourceForInstance(resources, inst) != nil {
 		_, err := h.destroyFromSettings(sess, inst.App, confirm)
 		return err
 	}

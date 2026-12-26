@@ -36,7 +36,7 @@ func runPluginTask(args []string) error {
 		}
 		return runInfoTask(strings.TrimSpace(args[1]))
 	case "maintenance":
-		return pluginapi.Maintenance(args[1:], os.Stdout, nil, pluginAPIBase())
+		return pluginapi.Maintenance(args[1:], os.Stdout, nil, pluginAPIBase(), waitForTask)
 	case "upgrade":
 		target := ""
 		if len(args) > 1 {
