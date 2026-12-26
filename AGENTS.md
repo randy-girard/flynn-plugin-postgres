@@ -40,9 +40,10 @@ stays stored for another try (`errUnfinished`); it must not keep a failover away
 `FLYNN_PLUGIN_TOKEN`/`FLYNN_PLUGIN_URL`, and the API accepts the
 controller-proxied job caller in `cmd/flynn-postgres-api/plugin_auth.go`
 (`pluginJobAllowed`) only for the task routes on resources attached to the
-job's app. A new task route needs a case there and in
-`plugin_job_auth_test.go`; tasks call the API with `pluginAPIRequest`
-(`pkg/pluginjob.SetAuth`). The check peeks only the small follow and
+job's app. `pluginapi.Reject` (flynn `pkg/pluginkit/pluginapi`) first checks
+what the user who started the job may do on the app: `app:resources:read` for a
+GET or a wait, else `app:resources:write`. A new task route needs a case there
+and in `plugin_job_auth_test.go`; tasks call the API with `pluginapi.Do`. The check peeks only the small follow and
 maintenance JSON bodies; it must not read any other body.
 
 Unit tests are an in-memory state machine. Do not require a running Postgres.

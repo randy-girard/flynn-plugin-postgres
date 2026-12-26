@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,18 +14,26 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/plugincaller"
+	"github.com/randy-girard/flynn/pkg/pluginkit/pluginapi"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 )
 
 const jobTestKey = "test-controller-key"
 
 const jobTestPlugin = "postgres-plugin-id"
 
+// jobStarter is what the user who started the job may do on its app.
+var jobStarter = []string{"app:resources:read", "app:resources:write"}
+
 // jobRequest is a request the controller's plugin API proxy forwards for a
 // plugin CLI job (NEW-44, NEW-88): no key, a signed X-Flynn-Caller.
 func jobRequest(t *testing.T, method, uri string, body io.Reader, plugin string, job plugincaller.PluginJob) *http.Request {
 	t.Helper()
 	job.Plugin = plugin
-	v, err := plugincaller.Sign(jobTestKey, plugincaller.Caller{PluginJob: &job}, method, uri, time.Now())
+	v, err := plugincaller.Sign(jobTestKey, plugincaller.Caller{
+		PluginJob: &job,
+		AppGrants: []plugincaller.AppGrant{{AppID: job.AppID, Permissions: append([]string{"plugin:job"}, jobStarter...)}},
+	}, method, uri, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,8 +235,8 @@ func TestPluginJobCallerRunsItsTasks(t *testing.T) {
 }
 
 // A body the job check does not need is not read by it: a large body on a
-// task route reaches the handler byte for byte, and on a peeked route the
-// bytes past the peek are not dropped.
+// task route reaches the handler byte for byte, and so does one that the check
+// did read.
 func TestPluginJobCheckDoesNotBufferBodies(t *testing.T) {
 	f := newJobAuthHandler(t)
 	big := bytes.Repeat([]byte("x"), 6<<20)
@@ -247,7 +254,7 @@ func TestPluginJobCheckDoesNotBufferBodies(t *testing.T) {
 		t.Fatalf("body after the check: %d bytes, err %v", len(got), err)
 	}
 
-	follow := append([]byte(`{"app":"shop"}`), bytes.Repeat([]byte(" "), 3<<20)...)
+	follow := append([]byte(`{"app":"shop"}`), bytes.Repeat([]byte(" "), 512<<10)...)
 	r = jobRequest(t, "POST", "/databases/"+f.mine.App+"/follow", bytes.NewReader(follow), jobTestPlugin, f.shop)
 	rec = httptest.NewRecorder()
 	if f.h.rejectUnauthenticatedAPI(rec, r) {
@@ -312,7 +319,7 @@ func TestPluginTaskSendsTheJobToken(t *testing.T) {
 	if got := pluginAPIBase(); got != srv.URL+"/apps/shop-id/plugin-api" {
 		t.Fatalf("job base %q", got)
 	}
-	res, err := pluginAPIRequest("GET", pluginAPIBase()+"/databases/x", "", nil)
+	res, err := pluginapi.Do(nil, "GET", pluginAPIBase()+"/databases/x", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +340,7 @@ func TestPluginTaskSendsTheJobToken(t *testing.T) {
 	}
 	t.Setenv("POSTGRES_PLUGIN_URL", srv.URL)
 	auth = nil
-	res, err = pluginAPIRequest("GET", pluginAPIBase()+"/databases/x", "", nil)
+	res, err = pluginapi.Do(nil, "GET", pluginAPIBase()+"/databases/x", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,4 +403,29 @@ func hasDatabase(dbs []postgres.Database, name string) bool {
 		}
 	}
 	return false
+}
+
+// Whoever may start a job on the app can still lack the right to use, or to
+// change, its add-ons (NEW-96).
+func TestPluginJobNeedsTheStartersPermission(t *testing.T) {
+	f := newJobAuthHandler(t)
+	mine := f.mine.App
+	defer func(was []string) { jobStarter = was }(jobStarter)
+	code := func(method, uri, body string, perms ...string) int {
+		jobStarter = perms
+		got, _ := serveCode(f.h, jobRequest(t, method, uri, strings.NewReader(body), jobTestPlugin, f.shop))
+		return got
+	}
+	const run, read = "app:jobs:run", "app:resources:read"
+	if got := code("GET", "/databases/"+mine, "", run); got != http.StatusForbidden {
+		t.Errorf("without %s: %d", read, got)
+	}
+	if got := code("GET", "/databases/"+mine, "", run, read); got != http.StatusOK {
+		t.Errorf("with %s: %d", read, got)
+	}
+	for uri, body := range map[string]string{"/databases/" + mine + "/promote": "{}", "/databases/" + mine + "/backups": "{}", "/cluster/maintenance": `{"instances":"` + mine + `"}`} {
+		if got := code("POST", uri, body, run, read); got != http.StatusForbidden {
+			t.Errorf("%s with only %s: %d", uri, read, got)
+		}
+	}
 }

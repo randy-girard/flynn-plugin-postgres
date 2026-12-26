@@ -557,7 +557,9 @@ task calls the API through the controller (`FLYNN_PLUGIN_URL`) and never holds
 the plugin's key. The API accepts that caller (`pkg/pluginjob`) only for the
 task routes and only on the postgres resources attached to the job's app: a
 follower only for that app, and maintenance only for a list of those
-resources, not `--all`. `pg:psql` runs in the resource's image, which the
+resources, not `--all`. The user who started the job needs `app:resources:read`
+on the app to look (`pg:info`, `pg:wait`, `pg:backups`) and
+`app:resources:write` for everything else. `pg:psql` runs in the resource's image, which the
 controller picks. So an app owner who is not a cluster admin can run all of
 these; no pg action reads `${resource.X}`, so none needs the instance's own
 release. `flynn-host pg:maintenance` and the provider, attach, env and admin

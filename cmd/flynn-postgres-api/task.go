@@ -12,6 +12,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn/pkg/pluginjob"
+	"github.com/randy-girard/flynn/pkg/pluginkit/pluginapi"
 )
 
 // pluginAPIBase is the API a task calls: the controller's proxy in a plugin
@@ -35,7 +36,7 @@ func runPluginTask(args []string) error {
 		}
 		return runInfoTask(strings.TrimSpace(args[1]))
 	case "maintenance":
-		return runMaintenanceTask(args[1:])
+		return pluginapi.Maintenance(args[1:], os.Stdout, nil, pluginAPIBase())
 	case "upgrade":
 		target := ""
 		if len(args) > 1 {
@@ -192,7 +193,7 @@ func pluginAPIJSON(method, rawURL string, body io.Reader) ([]byte, int, error) {
 	if body != nil {
 		contentType = "application/json"
 	}
-	resp, err := pluginAPIRequest(method, rawURL, contentType, body)
+	resp, err := pluginapi.Do(nil, method, rawURL, contentType, body)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -209,7 +210,7 @@ func runFollowTask(leader, app string, autoFailover bool) error {
 	if err != nil {
 		return err
 	}
-	resp, err := pluginAPIRequest(http.MethodPost, pluginAPIBase()+"/databases/"+leader+"/follow", "application/json", strings.NewReader(string(body)))
+	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+leader+"/follow", "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
@@ -242,7 +243,7 @@ func runCreateDBTask(resource, name string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := pluginAPIRequest(http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/databases", "application/json", strings.NewReader(string(body)))
+	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/databases", "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
@@ -260,7 +261,7 @@ func runInfoTask(resource string) error {
 	if resource == "" {
 		return fmt.Errorf("info requires a postgres resource name")
 	}
-	resp, err := pluginAPIRequest(http.MethodGet, pluginAPIBase()+"/databases/"+resource, "", nil)
+	resp, err := pluginapi.Do(nil, http.MethodGet, pluginAPIBase()+"/databases/"+resource, "", nil)
 	if err != nil {
 		return err
 	}
@@ -337,7 +338,7 @@ func runWaitTask(resource string) error {
 }
 
 func fetchProgress(resource string) (postgres.ReplicaProgress, error) {
-	resp, err := pluginAPIRequest(http.MethodGet, pluginAPIBase()+"/databases/"+resource+"/progress", "", nil)
+	resp, err := pluginapi.Do(nil, http.MethodGet, pluginAPIBase()+"/databases/"+resource+"/progress", "", nil)
 	if err != nil {
 		return postgres.ReplicaProgress{}, err
 	}
@@ -364,7 +365,7 @@ func runInstanceActionTask(action, resource string, force bool) error {
 		body = `{"force":true}`
 		fmt.Fprintf(os.Stderr, "WARNING: --force promotes %s without proving it has the primary's last writes. Writes it has not received are lost.\n", resource)
 	}
-	resp, err := pluginAPIRequest(http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/"+action, "application/json", strings.NewReader(body))
+	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/"+action, "application/json", strings.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -406,64 +407,12 @@ func printMovedApps(raw []byte) {
 	}
 }
 
-func runMaintenanceTask(args []string) error {
-	all := false
-	var names []string
-	for _, arg := range args {
-		switch strings.TrimSpace(arg) {
-		case "", "--all", "all":
-			if strings.TrimSpace(arg) != "" {
-				all = true
-			}
-		default:
-			names = append(names, strings.TrimSpace(arg))
-		}
-	}
-	body, err := json.Marshal(map[string]any{
-		"all":       all,
-		"instances": strings.Join(names, ","),
-	})
-	if err != nil {
-		return err
-	}
-	resp, err := pluginAPIRequest(http.MethodPost, pluginAPIBase()+"/cluster/maintenance", "application/json", strings.NewReader(string(body)))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("maintenance %s: %s", resp.Status, strings.TrimSpace(string(raw)))
-	}
-	var out struct {
-		Tasks   []postgres.Task `json:"tasks"`
-		Skipped []string        `json:"skipped"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return fmt.Errorf("maintenance decode: %w", err)
-	}
-	if len(out.Tasks) == 0 && len(out.Skipped) == 0 {
-		fmt.Println("no instances needed maintenance")
-		return nil
-	}
-	for _, task := range out.Tasks {
-		fmt.Printf("maintenance task %s for %s (%s)\n", task.ID, task.Target, task.Status)
-	}
-	for _, skip := range out.Skipped {
-		fmt.Printf("skipped\t%s\n", skip)
-	}
-	if len(out.Tasks) == 1 && out.Tasks[0].ID != "" {
-		return waitForTask(out.Tasks[0].ID)
-	}
-	return nil
-}
-
 func runUpgradeTask(target string) error {
 	body, err := json.Marshal(map[string]string{"replication": string(postgres.ModeLogical)})
 	if err != nil {
 		return err
 	}
-	resp, err := pluginAPIRequest(http.MethodPost, pluginAPIBase()+"/databases/"+target+"/upgrade", "application/json", strings.NewReader(string(body)))
+	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+target+"/upgrade", "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
@@ -484,7 +433,7 @@ func waitForTask(id string) error {
 	deadline := time.Now().Add(postgres.DefaultUpgradeTimeout)
 	var last string
 	for time.Now().Before(deadline) {
-		resp, err := pluginAPIRequest(http.MethodGet, pluginAPIBase()+"/tasks/"+id, "", nil)
+		resp, err := pluginapi.Do(nil, http.MethodGet, pluginAPIBase()+"/tasks/"+id, "", nil)
 		if err != nil {
 			return err
 		}
