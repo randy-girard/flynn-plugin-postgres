@@ -163,11 +163,9 @@ func (h *handler) retiredFor(fol *postgres.Instance) (all []liveInstance, old *l
 }
 
 // restartAsPrimary starts fol on its release, which says primary. Its follower
-// job may still run, on an older one.
+// job may still run, on an older one: the switch stops every job, but only once it
+// is stored. Nothing would start fol again after a crash before that.
 func (h *handler) restartAsPrimary(fol *postgres.Instance, rel *ct.Release, check func() error) error {
-	if err := h.fenceIsolatedApp(fol.App); err != nil {
-		return fmt.Errorf("stop its follower job: %w", err)
-	}
 	next := postgres.InstanceFromEnv(fol.ID, fol.App, cloneEnv(rel.Env))
 	if next == nil {
 		return fmt.Errorf("the release of %s is not one of an instance", fol.App)

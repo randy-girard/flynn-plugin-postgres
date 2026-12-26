@@ -170,48 +170,71 @@ func (h *handler) claimRemoval(inst *postgres.Instance) (release func(), err err
 
 // refuseStored returns an error while a switch of name is stored.
 func (h *handler) refuseStored(name string) error {
-	stored, err := h.storedSwitch(name)
-	if stored != nil {
+	stored, err := h.storedSwitches(name)
+	if len(stored) > 0 {
 		return fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed", name)
 	}
 	return err
 }
 
-// storedSwitch returns the app that has an unfinished switch of name, or nil. A
-// switch that cannot be read counts for the app that it is on.
-func (h *handler) storedSwitch(name string) (*ct.App, error) {
+// storedSwitches returns the apps that have an unfinished switch of name, the
+// newest switch first. There are two when the new primary of an unfinished promote
+// was replaced or restarted. What is left of the older one depends on how the newer
+// one ends. A switch that cannot be read counts for the app that it is on, and as
+// the newest.
+func (h *handler) storedSwitches(name string) ([]*ct.App, error) {
 	apps, err := h.client.AppList()
 	if err != nil {
 		return nil, fmt.Errorf("%w: look for an unfinished switch of %s: %w", errControllerUnavailable, name, err)
 	}
-	for _, app := range apps {
-		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" {
-			continue
-		}
+	return slices.DeleteFunc(newestSwitches(apps), func(app *ct.App) bool {
 		names := []string{app.Name}
 		if s, err := pluginkit.SwitchOf(app); err == nil {
 			names = append(names, switchNames(s)...)
 		}
-		if slices.Contains(names, name) {
-			return app, nil
-		}
-	}
-	return nil, nil
+		return !slices.Contains(names, name)
+	}), nil
 }
 
-// settleStored ends an unfinished switch of name, which the caller has claimed,
+// newestSwitches returns the apps that have an unfinished switch, the newest first.
+func newestSwitches(apps []*ct.App) (found []*ct.App) {
+	at := map[*ct.App]time.Time{}
+	for _, app := range apps {
+		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" {
+			continue
+		}
+		at[app] = time.Now()
+		if s, err := pluginkit.SwitchOf(app); err == nil {
+			at[app] = s.At
+		}
+		found = append(found, app)
+	}
+	slices.SortStableFunc(found, func(a, b *ct.App) int { return at[b].Compare(at[a]) })
+	return found
+}
+
+// settleStored ends the unfinished switches of name, which the caller has claimed,
 // so that a repeated command need not wait for the watch. After an undo it
 // waits until the primary is back. force goes on without it: it may be gone.
 //
-// When the switch is kept and what is left of it fails, it stays stored for the
+// When a switch is kept and what is left of it fails, it stays stored for the
 // watch, and the command fails with errUnfinished. With force the command goes on:
 // it can start a primary that hangs, or replace it. The watch then moves the apps
 // to the one that serves (finishForSuccessor).
 func (h *handler) settleStored(name string, force bool, check func() error) error {
-	app, err := h.storedSwitch(name)
-	if err != nil || app == nil {
+	apps, err := h.storedSwitches(name)
+	if err != nil {
 		return err
 	}
+	for _, app := range apps {
+		if err := h.settleOne(app, name, force, check); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *handler) settleOne(app *ct.App, name string, force bool, check func() error) error {
 	s, err := pluginkit.SwitchOf(app)
 	if err != nil {
 		return err
@@ -300,8 +323,8 @@ func (h *handler) settleFollowers(leader *postgres.Instance, held ...string) err
 	if err != nil {
 		return fmt.Errorf("%w: look for unfinished changes of the followers of %s: %w", errControllerUnavailable, leader.App, err)
 	}
-	for _, app := range apps {
-		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" || !postgresApp(app) {
+	for _, app := range newestSwitches(apps) {
+		if !postgresApp(app) {
 			continue
 		}
 		if s, err := pluginkit.SwitchOf(app); err == nil && slices.ContainsFunc(switchNames(s), func(name string) bool { return slices.Contains(held, name) }) {
@@ -358,23 +381,23 @@ func (h *handler) followsOrDid(app *ct.App, leader *postgres.Instance) (bool, er
 // left does not hold up the failover.
 func (h *handler) refuseUndecided(apps ...string) error {
 	for _, name := range apps {
-		app, err := h.storedSwitch(name)
+		stored, err := h.storedSwitches(name)
 		if err != nil {
 			return err
 		}
-		if app == nil {
-			continue
-		}
-		s, err := pluginkit.SwitchOf(app)
-		if err == nil {
-			var stays bool
-			if stays, err = h.opened(s); stays {
-				if err = h.noteKept(app.ID); err == nil {
-					continue
-				}
+		for _, app := range stored {
+			stays := false
+			s, err := pluginkit.SwitchOf(app)
+			if err == nil {
+				stays, err = h.opened(s)
+			}
+			if stays {
+				err = h.noteKept(app.ID)
+			}
+			if !stays || err != nil {
+				return errors.Join(fmt.Errorf("an earlier switch of %s is not settled yet; nothing was changed", name), err)
 			}
 		}
-		return errors.Join(fmt.Errorf("an earlier switch of %s is not settled yet; nothing was changed", name), err)
 	}
 	return nil
 }
@@ -761,8 +784,9 @@ func (h *handler) startSettling(term *failoverTerm) {
 	if err != nil {
 		return
 	}
-	for _, app := range apps {
-		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" || !postgresApp(app) {
+	// Of two switches with an app in common, only the first starts now.
+	for _, app := range newestSwitches(apps) {
+		if !postgresApp(app) {
 			continue
 		}
 		names := []string{app.Name}
@@ -982,6 +1006,16 @@ func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance
 	}
 	cur := was
 	for range 10 {
+		// The switch to the next primary can still be undone.
+		stored, err := h.storedSwitches(cur.App)
+		if err != nil {
+			return err
+		}
+		for _, app := range stored {
+			if app.ID != s.Old.App {
+				return fmt.Errorf("a later switch of %s is not settled yet", cur.App)
+			}
+		}
 		if !isReplica(cur) {
 			break
 		}

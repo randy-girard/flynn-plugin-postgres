@@ -1184,24 +1184,175 @@ func TestForcedPromoteStopsWhenItCannotStoreThatTheOldOneStays(t *testing.T) {
 	rig.mu.Unlock()
 	restarts := 0
 	rig.onRestart = func(string, *ct.Release) { restarts++ }
-	two.client = &noUpdateCtl{promoteCtl: rig.ctl}
+	two.client = &noNoteCtl{promoteCtl: rig.ctl, n: 1}
 	if _, err := two.promoteFollower(fol.App, promoteOptions{Force: true}); err == nil || restarts != 0 || len(rig.marked()) != 1 {
 		t.Errorf("%v, %d restarts, stored on %v", err, restarts, rig.marked())
 	}
 }
 
-// noUpdateCtl fails the first update of an app.
-type noUpdateCtl struct {
+// noNoteCtl fails to store that a new primary stays, n times.
+type noNoteCtl struct {
 	*promoteCtl
-	failed bool
+	n int
 }
 
-func (c *noUpdateCtl) UpdateApp(a *ct.App) error {
-	if !c.failed {
-		c.failed = true
+func (c *noNoteCtl) UpdateApp(a *ct.App) error {
+	if s, _ := pluginkit.SwitchOf(a); s != nil && s.Note[noteKept] != "" && c.n > 0 {
+		c.n--
 		return errors.New("controller: 500")
 	}
 	return c.promoteCtl.UpdateApp(a)
+}
+
+// The process of a promote with force dies, while an earlier promote is stored:
+// of the primary itself, or of one of its followers. At every step one primary must
+// be left that runs, with the app on it, and nothing stored.
+func TestCrashOfAForcedPromoteWithAnUnfinishedOne(t *testing.T) {
+	for _, successor := range []bool{false, true} {
+		for _, then := range []string{"the watch", "the command again", "a command on the first primary"} {
+			for _, after := range []bool{false, true} {
+				crashed := true
+				for at := 1; crashed; at++ {
+					rig, two, leader, fol := overlapRig(t, false)
+					target := fol
+					promoteThenCrash(t, rig, fol)
+					if successor {
+						target = moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 1)[0]
+					}
+					silent := func(yes bool) {
+						rig.mu.Lock()
+						defer rig.mu.Unlock()
+						rig.nodes[fol.App].unreadable = yes
+					}
+					silent(true)
+					rig.onRestart = func(app string, _ *ct.Release) {
+						if app == fol.App {
+							silent(false)
+						}
+					}
+					three := rig.otherProcess()
+					three.adoptFailoverTargets(rig.ctl)
+					ctl := &crashCtl{promoteCtl: rig.ctl, at: at, after: after}
+					three.client = ctl
+					if crashed = crashes(func() { _, _ = three.promoteFollower(target.App, promoteOptions{Force: true}) }); !crashed {
+						break
+					}
+					name := fmt.Sprintf("successor %v, then %s, crash at %q, written %v", successor, then, ctl.op, after)
+					again := then == "the command again"
+					if then == "a command on the first primary" {
+						// It looks at the older switch first.
+						if app, _ := rig.ctl.GetApp(leader.App); app.Meta[pluginkit.MetaSwitch] != "" {
+							_, _ = two.settleSwitch(app, "", nil, keepUnfinished)
+						}
+					}
+					if again {
+						rig.node(target.App).replay = 6000 // pg:wait
+						if _, err := two.promoteFollower(target.App, promoteOptions{Force: true}); err != nil {
+							t.Errorf("%s: the command again: %v", name, err)
+						}
+					}
+					rig.onRestart = nil
+					silent(false)
+					for range 4 {
+						two.settleSwitches(newFailoverDowntime())
+					}
+					got := rig.primaries()
+					if len(got) != 1 || rig.shopOn() != got[0] || rig.jobs(got[0]) != 1 || len(rig.marked()) != 0 || rig.jobs(leader.App) != 0 {
+						t.Errorf("%s: primaries %v, the app is on %s, stored on %v, %d jobs of the first primary", name, got, rig.shopOn(), rig.marked(), rig.jobs(leader.App))
+					} else if again && got[0] != target.App {
+						t.Errorf("%s: the primary is %s, want %s", name, got[0], target.App)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Two switches are stored: a promote with work left, and one of a follower of its
+// new primary that died early. A command ends both, or says that it cannot.
+func TestCommandSettlesEveryStoredSwitch(t *testing.T) {
+	var rig *promoteRig
+	var two *handler
+	var fol, next *postgres.Instance
+	for at := 1; rig == nil || len(rig.marked()) < 2; at++ {
+		rig, two, _, fol = overlapRig(t, false)
+		promoteThenCrash(t, rig, fol)
+		next = moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 1)[0]
+		rig.node(next.App).replay = 6000
+		rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+		three := rig.otherProcess()
+		three.adoptFailoverTargets(rig.ctl)
+		three.client = &crashCtl{promoteCtl: rig.ctl, at: at, after: true}
+		if !crashes(func() { _, _ = three.promoteFollower(next.App, promoteOptions{Force: true}) }) {
+			t.Fatal("two switches are never stored")
+		}
+	}
+	wait := followerLockWait
+	followerLockWait = 50 * time.Millisecond
+	defer func() { followerLockWait = wait }()
+	if _, _, err := two.claimSettled(fol.App); !errors.Is(err, errUnfinished) || !slices.Equal(rig.primaries(), []string{fol.App}) || len(rig.marked()) != 1 {
+		t.Errorf("an app does not deploy: %v, primaries %v, stored on %v", err, rig.primaries(), rig.marked())
+	}
+	rig.ctl.failDeploy = nil
+	_, release, err := two.claimSettled(fol.App)
+	if err != nil || rig.shopOn() != fol.App || len(rig.marked()) != 0 {
+		t.Fatalf("it deploys: %v, the app is on %s, stored on %v", err, rig.shopOn(), rig.marked())
+	}
+	release()
+	if _, err := two.promoteFollower(next.App, promoteOptions{}); err != nil || !slices.Equal(rig.primaries(), []string{next.App}) || rig.shopOn() != next.App {
+		t.Errorf("the promote: %v, primaries %v, the app is on %s", err, rig.primaries(), rig.shopOn())
+	}
+}
+
+// Nobody can tell later that the promote counts, so the failover waits.
+func TestFailoverWaitsUntilItCanStoreThatAPromoteStays(t *testing.T) {
+	rig, two, _, fol := overlapRig(t, false)
+	promoteThenCrash(t, rig, fol)
+	auto := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), true, 1)[0]
+	killPrimary(rig, fol)
+	two.client = &noNoteCtl{promoteCtl: rig.ctl, n: 1}
+	if _, err := two.promoteFollower(auto.App, promoteOptions{PrimaryDown: true, Target: 5000}); err == nil || len(rig.primaries()) != 0 {
+		t.Errorf("%v, primaries %v", err, rig.primaries())
+	}
+	if _, err := two.promoteFollower(auto.App, promoteOptions{PrimaryDown: true, Target: 5000}); err != nil || !slices.Equal(rig.primaries(), []string{auto.App}) {
+		t.Errorf("the next time: %v, primaries %v", err, rig.primaries())
+	}
+}
+
+// While the apps move to a replaced follower, its primary can have a failover.
+// That restarts the new follower, so it is stored before that the new one stays.
+func TestReplacementStoresThatItStaysBeforeAFailover(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		rig, two, leader, fol := overlapRig(t, false)
+		nf := moreFollowers(t, rig, two, leader, false, 1)[0]
+		rig.ctl.addApp("reports", map[string]string{"FLYNN_POSTGRES": fol.App})
+		rig.ctl.resources[1].Apps = []string{"reports"}
+		n := 0
+		if !stored {
+			n = 1
+		}
+		moved := false
+		rig.h.client = &duringDeployCtl{promoteCtl: rig.ctl, note: &noNoteCtl{promoteCtl: rig.ctl, n: n}, do: func() {
+			moved = true
+			kept := false
+			for _, id := range rig.marked() {
+				app, _ := rig.ctl.GetApp(id)
+				if s, _ := pluginkit.SwitchOf(app); s != nil && s.Note[noteKept] == "true" {
+					kept = true
+				}
+			}
+			_, release, err := two.claim(leader.App)
+			if err == nil {
+				release()
+			}
+			if kept != stored || (err == nil) != stored {
+				t.Errorf("can store it %v: stored %v, claim of the primary: %v", stored, kept, err)
+			}
+		}}
+		if err := rig.h.afterReplace()(mustGet(t, rig.store, fol.ID), mustGet(t, rig.store, nf.ID)); err != nil || !moved {
+			t.Errorf("can store it %v: %v, the app moved %v", stored, err, moved)
+		}
+	}
 }
 
 // The new primary of a promote whose apps are not moved yet is upgraded, or gets
@@ -1392,7 +1543,15 @@ func (r *promoteRig) follows(app string) string {
 
 type duringDeployCtl struct {
 	*promoteCtl
-	do func()
+	do   func()
+	note *noNoteCtl // if set, it does the updates
+}
+
+func (c *duringDeployCtl) UpdateApp(a *ct.App) error {
+	if c.note != nil {
+		return c.note.UpdateApp(a)
+	}
+	return c.promoteCtl.UpdateApp(a)
 }
 
 func (c *duringDeployCtl) DeployAppRelease(app, rel string, stop <-chan struct{}) error {
