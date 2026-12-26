@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // DefaultEngineVersion is the PostgreSQL version this plugin image ships.
@@ -71,6 +73,7 @@ type InstanceVersion struct {
 	Version          string `json:"version,omitempty"`
 	UpgradeAvailable bool   `json:"upgrade_available"`
 	Followers        int    `json:"followers,omitempty"`
+	*pluginkit.ImageStatus
 }
 
 // VersionReport is GET /version for the dashboard.

@@ -395,7 +395,7 @@ is a fallback.
 | Command | Purpose |
 | --- | --- |
 | `flynn pg` / `pg:list` | List attached instances |
-| `flynn pg:info` | Show leader, followers, lag, and attached apps |
+| `flynn pg:info` | Show leader, followers, lag, plugin image, and attached apps |
 | `flynn pg:create <name>` | Create a logical database on this instance |
 | `flynn pg:follow` | Create a streaming read-only follower |
 | `flynn pg:wait` | Print live copy progress and block until follower lag is zero |
@@ -651,6 +651,12 @@ After an instance moves from an older release to 16.16:
   it again.
 - Logical replication slots can use only the output plugins `pgoutput` and
   `test_decoding`.
+
+The `image` line of `flynn pg:info` and the Overview page in the dashboard show
+the plugin image version of an instance and whether it needs maintenance:
+`1 (current)`, `1 (needs maintenance)`, or `unversioned (needs maintenance)`
+for an image from before image versions. `GET /version` has the same as
+`plugin_image_version` and `needs_maintenance`.
 
 ### Volume size
 

@@ -202,7 +202,7 @@ func TestPluginDocParsesPsql(t *testing.T) {
 		}
 	}
 	for _, phrase := range []string{
-		"Show leader, followers, lag, and attached apps",
+		"Show leader, followers, lag, plugin image, and attached apps",
 		"Create a logical database on this instance",
 		"Create a streaming read-only follower",
 		"Print live copy progress and block until follower lag is zero",

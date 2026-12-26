@@ -9,6 +9,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/datastoreguard"
+	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/httphelper"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
@@ -384,5 +385,15 @@ func (h *handler) versionReport() postgres.VersionReport {
 		}
 		rep.Instances = append(rep.Instances, row)
 	}
+	images := h.images()
+	for i := range rep.Instances {
+		rep.Instances[i].ImageStatus = images.Of(rep.Instances[i].App)
+	}
 	return rep
+}
+
+// images tells which plugin image a resource runs, and whether it needs
+// maintenance (NEW-99).
+func (h *handler) images() *pluginkit.Images {
+	return pluginkit.NewImages(h.client, controllerArtifactID(h.rolloutImageID()), dbruntime.EnginePostgres, postgres.ProcessName)
 }

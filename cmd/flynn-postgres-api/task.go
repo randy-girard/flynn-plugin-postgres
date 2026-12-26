@@ -188,8 +188,8 @@ func runInfoTask(resource string) error {
 	if leader == "" {
 		leader = "-"
 	}
-	fmt.Printf("app\t%s\nrole\t%s\nleader\t%s\nfollows\t%s\nfollowers\t%s\nauto_failover\t%t\nreplica_pending\t%t\nlag_bytes\t%d\nengine\t%s\nhost\t%s\n",
-		info.App, info.Role, leader, firstNonEmpty(info.Follows, "-"), followers, info.AutoFailover, info.ReplicaPending, info.LagBytes, info.EngineVersion, info.Host)
+	fmt.Printf("app\t%s\nrole\t%s\nleader\t%s\nfollows\t%s\nfollowers\t%s\nauto_failover\t%t\nreplica_pending\t%t\nlag_bytes\t%d\nengine\t%s\nimage\t%s\nhost\t%s\n",
+		info.App, info.Role, leader, firstNonEmpty(info.Follows, "-"), followers, info.AutoFailover, info.ReplicaPending, info.LagBytes, info.EngineVersion, info.ImageStatus.Label(), info.Host)
 	if len(info.Attachments) == 0 {
 		fmt.Printf("attached\t-\n")
 		return nil

@@ -190,6 +190,7 @@ type Info struct {
 	PlatformReplica bool             `json:"platform_replica,omitempty"`
 	ReplicaPending  bool             `json:"replica_pending,omitempty"`
 	Attachments     []AttachmentInfo `json:"attachments,omitempty"`
+	*pluginkit.ImageStatus
 }
 
 // ProvisionRequest creates a primary, or a follower when Follow is set.

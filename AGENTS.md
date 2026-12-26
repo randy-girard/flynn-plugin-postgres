@@ -90,6 +90,8 @@ The datastore delete guard (`pg:upgrade` after-drop and the orphan follower reap
 
 Instances from an older plugin (NEW-75): maintenance adds missing limits and engine memory settings with `pluginkit.Backfill`, from `refreshIsolatedImagesOnly` (`live.go`). An instance that lacks them is not current. Give a new setting that every instance needs to `Backfill` in Flynn, not to one plugin. Tests: `backfill_test.go`.
 
+Plugin image of a resource (NEW-99): `GET /version`, `pg:info` and the Overview page show it through `images()` (`upgrade.go`), which is `pluginkit.Images` in Flynn. The top-level `image_version` of `GET /version` is the engine version, not this. Tests: `image_status_test.go`.
+
 ## Dashboard SSO
 
 SSO verification is `github.com/randy-girard/flynn/pkg/pluginui` called from `internal/dashui` (set `dashui.PluginName` to the manifest name; a test checks it). Tests that use `DASHBOARD_SSO_OPTIONAL=1` pass permissions in `X-Flynn-Dashboard-Permissions`; write checks refuse an empty set. Register state-changing routes with `wrapWrite` (a test enforces it).

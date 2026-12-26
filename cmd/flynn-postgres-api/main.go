@@ -442,6 +442,7 @@ func (h *handler) info(w http.ResponseWriter, _ *http.Request, p httprouter.Para
 	if views := h.controllerAttachmentViews(id, info.App, info.ID); len(views) > 0 {
 		info.Attachments = views
 	}
+	info.ImageStatus = h.images().Of(info.App)
 	httphelper.JSON(w, 200, info)
 }
 

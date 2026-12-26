@@ -368,7 +368,12 @@ func writeDash(w http.ResponseWriter, sess *dashui.Session, title, body string) 
 }
 
 func (h *handler) dashOverview(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
-	writeDash(w, sess, "Postgres", overviewHTML(h.instancesFor(sess)))
+	insts := h.instancesFor(sess)
+	apps := make([]string, 0, len(insts))
+	for _, inst := range insts {
+		apps = append(apps, inst.App)
+	}
+	writeDash(w, sess, "Postgres", h.images().HTML("pg", apps...)+overviewHTML(insts))
 }
 
 func (h *handler) dashMetrics(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
