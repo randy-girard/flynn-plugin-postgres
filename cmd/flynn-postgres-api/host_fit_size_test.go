@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
@@ -65,5 +67,92 @@ func TestHostFitsUsesCustomLeaderMemory(t *testing.T) {
 		if got := tags[postgres.ProcessName]["flynn-avoid-host-ids"] == "host-a"; got != c.want {
 			t.Errorf("%s: kept off the primary's host %v", c.what, got)
 		}
+	}
+}
+
+// startingLeaderCtl has a leader whose job is listed only once it is up.
+type startingLeaderCtl struct {
+	*sizeCtl
+	up   *bool
+	tags []map[string]map[string]string
+}
+
+func (c *startingLeaderCtl) JobList(string) ([]*ct.Job, error) {
+	if !*c.up {
+		return nil, nil
+	}
+	return []*ct.Job{{HostID: "host-a", State: ct.JobStateUp}}, nil
+}
+
+func (c *startingLeaderCtl) ScaleAppRelease(_, _ string, opts ct.ScaleOptions) error {
+	c.tags = append(c.tags, opts.Tags)
+	return nil
+}
+
+// A follow of a primary that was just created waits for it. Its host is known only
+// then, and the failover target must not get the same one (NEW-66).
+func TestFailoverTargetOfAStartingPrimaryIsKeptOffItsHost(t *testing.T) {
+	fastReaderRetry(t, 5*time.Second)
+	sql, wait := runSQL, waitInstanceReady
+	t.Cleanup(func() { readerDrops.Wait(); runSQL, waitInstanceReady = sql, wait })
+	waitInstanceReady = func(string, time.Duration) error { return nil }
+	up, tries := false, 0
+	runSQL = func(_, query string) (string, error) {
+		if tries++; tries < 3 {
+			return "", errors.New("psql: exit status 2: Connection refused")
+		}
+		up = true
+		return "", nil
+	}
+	leader, fol := readerFollowerPair()
+	fol.AutoFailover, fol.LeaderID = true, leader.App
+	ctl := &startingLeaderCtl{sizeCtl: newSizeCtl(t, true), up: &up}
+	const gib = 1 << 30
+	limits := make(resource.Resources)
+	resource.ApplyNamedLimitsWithReserve(limits, gib, 1000, false)
+	ctl.current[leader.App] = &ct.Release{Processes: map[string]ct.ProcessType{postgres.ProcessName: {
+		Resources: limits, Volumes: []ct.VolumeReq{{Path: postgres.VolumePath, Size: gib}},
+	}}}
+	h := newHandler(postgres.NewStore())
+	h.client, h.imageID = ctl, "00000000-0000-0000-0000-0000000000aa"
+	h.store.Adopt(leader)
+	h.hostFits = func() ([]postgres.HostFit, error) {
+		return []postgres.HostFit{{ID: "host-b", StatsKnown: true, MemoryAvailable: 1000 * gib, DiskFree: 1000 * gib}}, nil
+	}
+	if err := h.startInstance(fol); err != nil {
+		t.Fatal(err)
+	}
+	if len(ctl.tags) != 1 || ctl.tags[0][postgres.ProcessName]["flynn-avoid-host-ids"] != "host-a" {
+		t.Errorf("tags %v", ctl.tags)
+	}
+}
+
+// NEW-74: a platform replica has the size of its primary, which only the release of
+// the primary says.
+func TestPlatformReplicaFitsTheReleaseOfItsPrimary(t *testing.T) {
+	const gib = 1 << 30
+	h := newHandler(postgres.NewStore())
+	leader, _, err := h.store.Provision(postgres.ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := make(resource.Resources)
+	resource.ApplyNamedLimitsWithReserve(limits, 3*gib, 1000, false)
+	ctl := runningSizeCtl{newSizeCtl(t, true)}
+	ctl.current[leader.App] = &ct.Release{Processes: map[string]ct.ProcessType{postgres.ProcessName: {
+		Resources: limits, Volumes: []ct.VolumeReq{{Path: postgres.VolumePath, Size: gib}},
+	}}}
+	h.client, h.imageID = ctl, "00000000-0000-0000-0000-0000000000aa"
+	h.hostFits = func() ([]postgres.HostFit, error) {
+		return []postgres.HostFit{{ID: "host-b", StatsKnown: true, MemoryAvailable: 3 * gib, DiskFree: gib}}, nil
+	}
+	sql, wait := runSQL, waitInstanceReady
+	t.Cleanup(func() { runSQL, waitInstanceReady = sql, wait })
+	waitInstanceReady = func(string, time.Duration) error { return nil }
+	runSQL = func(string, string) (string, error) { return "", nil }
+	h.startMissingPlatformReplicas(termWith(newFailoverDowntime()))
+	waitForWork(h)
+	if len(h.store.PlatformReplicas()) != 1 {
+		t.Error("the watch did not make one")
 	}
 }

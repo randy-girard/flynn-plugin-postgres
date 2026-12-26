@@ -302,12 +302,11 @@ func (h *handler) startInstance(inst *postgres.Instance) error {
 	if inst != nil && inst.Role == postgres.RoleFollower && (leader == nil || strings.TrimSpace(leader.ConnectionURL()) == "") {
 		return fmt.Errorf("follow requires a running primary")
 	}
-	tags, err := h.autoFailoverPlacementTags(inst, leader)
-	if err != nil {
-		return err
+	place := func() (map[string]map[string]string, error) {
+		tags, err := h.autoFailoverPlacementTags(inst, leader)
+		return dbruntime.MergeProcessTags(h.runtimePlacementTags(inst), tags), err
 	}
-	tags = dbruntime.MergeProcessTags(h.runtimePlacementTags(inst), tags)
-	err = startIsolatedInstance(h.client, h.rolloutImageID(), inst, leader, tags, waitInstanceReady)
+	err := startIsolatedInstance(h.client, h.rolloutImageID(), inst, leader, place, waitInstanceReady)
 	if err != nil && inst != nil && inst.Role == postgres.RoleFollower {
 		h.dropFollowerReader(inst, leader)
 	}
@@ -321,7 +320,8 @@ func (h *handler) startInstance(inst *postgres.Instance) error {
 	return err
 }
 
-func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Instance, leader *postgres.Instance, tags map[string]map[string]string, wait func(string, time.Duration) error) error {
+// startIsolatedInstance starts inst on the hosts that place says, if it is not nil.
+func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Instance, leader *postgres.Instance, place func() (map[string]map[string]string, error), wait func(string, time.Duration) error) error {
 	if c == nil {
 		return fmt.Errorf("missing controller")
 	}
@@ -350,6 +350,13 @@ func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Ins
 		// NEW-06: the follower's own login must exist on the leader before
 		// pg_basebackup copies the role table.
 		if err := createFollowerReader(leader, inst); err != nil {
+			return err
+		}
+	}
+	var tags map[string]map[string]string
+	if place != nil {
+		// After the wait for the leader: one that was just created has no host before.
+		if tags, err = place(); err != nil {
 			return err
 		}
 	}
