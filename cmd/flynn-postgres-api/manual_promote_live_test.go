@@ -72,6 +72,7 @@ type promoteRig struct {
 func (r *promoteRig) connect(h *handler, addr string) {
 	h.records = r.records
 	h.sightings.Store = r.discoverd.Meta(failoverServiceName)
+	h.sightings.Later = laterWAL
 	h.sightings.Resolve = func(_ context.Context, host string) ([]string, error) {
 		return []string{"ip-of-" + host}, nil
 	}

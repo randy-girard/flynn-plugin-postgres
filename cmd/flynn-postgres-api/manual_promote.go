@@ -505,11 +505,15 @@ func (h *handler) seeFinished(inst *postgres.Instance) (*postgres.Instance, erro
 func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool, timeout time.Duration) (int64, bool, error) {
 	target, ok := readPrimaryWAL(leader.MaintenanceURL())
 	if !ok {
+		runs := h.stillRuns(leader)
+		if runs && !force {
+			return 0, false, fmt.Errorf("promote refused: primary %s still runs, and the controller lists its job as down; nothing was changed. Look at flynn-host on its host. Use --force only when that host is off: two primaries would take writes", leader.App)
+		}
 		if !force {
 			return 0, false, fmt.Errorf("promote refused: cannot read primary %s's WAL position, so %s cannot be shown to have its last writes; nothing was changed. Retry when the primary answers, or pass --force to promote anyway (writes %s has not received are lost)", leader.App, fol.App, fol.App)
 		}
 		if h.log != nil {
-			h.log.Warn("FORCED PROMOTE: primary unreadable; writes the follower has not received are lost", "primary", leader.App, "follower", fol.App)
+			h.log.Warn("FORCED PROMOTE: primary unreadable; writes the follower has not received are lost", "primary", leader.App, "follower", fol.App, "primary_still_runs", runs)
 		}
 		recovering, _, fok := readReplicaRecovery(fol.MaintenanceURL())
 		if !fok {

@@ -179,6 +179,7 @@ func (h *handler) useDiscoverd(dc *discoverd.Client) {
 	h.records = postgres.NewInstanceRecords(dc)
 	h.sightings.Store = dc.Service(failoverServiceName)
 	h.sightings.Resolve = net.DefaultResolver.LookupHost
+	h.sightings.Later = laterWAL
 }
 
 func newHandler(store *postgres.Store) *handler {

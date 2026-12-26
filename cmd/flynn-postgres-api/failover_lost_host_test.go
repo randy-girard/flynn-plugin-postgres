@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -9,6 +11,8 @@ import (
 	"github.com/inconshreveable/log15"
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	discoverd "github.com/randy-girard/flynn/discoverd/client"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // giveUp is what the scheduler does with the primary of a host that it cannot
@@ -255,5 +259,170 @@ func TestOldPrimaryIsStoppedWhenItsHostIsBack(t *testing.T) {
 	}
 	if env := o.ctl.currentRelease(t, o.leader.App).Env; env["FLYNN_POSTGRES_ROLE"] != "deposed" || !o.promoted() {
 		t.Errorf("the old primary is %q", env["FLYNN_POSTGRES_ROLE"])
+	}
+}
+
+// Who runs pg:promote in that state reads that the primary still runs, because a forced
+// promote would make a second one.
+func TestPromoteSaysThatThePrimaryStillRuns(t *testing.T) {
+	o := newOutage(t)
+	o.ticks(o.h, true, 3*autoFailoverTick)
+	refusal := func() string {
+		_, _, err := o.h.followerCaughtUp(o.fol, o.leader, false, time.Millisecond)
+		if err == nil {
+			t.Fatal("not refused")
+		}
+		return err.Error()
+	}
+	const runs = "still runs"
+	o.node(o.leader.App).full = true
+	if got := refusal(); strings.Contains(got, runs) {
+		t.Errorf("with its job up: %s", got)
+	}
+	o.giveUp()
+	o.ticks(o.h, true, 2*autoFailoverTick)
+	if got := refusal(); !strings.Contains(got, runs) || !strings.Contains(got, "flynn-host") || !strings.Contains(got, "--force") {
+		t.Errorf("listed as down: %s", got)
+	}
+	o.primary.jobs[0].State = ct.JobStateUp
+	if got := refusal(); strings.Contains(got, runs) {
+		t.Errorf("with its job up again: %s", got)
+	}
+	o.primary.jobs[0].State = ct.JobStateDown
+	o.node(o.leader.App).up = false
+	o.ticks(o.h, true, autoFailoverGrace)
+	if got := refusal(); strings.Contains(got, runs) {
+		t.Errorf("without power: %s", got)
+	}
+}
+
+// libpq gives up on a server that takes the connection and then says nothing, and so
+// does the plugin on psql. Both mean that the host of the primary runs.
+func TestATimeoutOfPsqlIsATimeout(t *testing.T) {
+	old := runSQL
+	t.Cleanup(func() { runSQL = old })
+	for text, want := range map[string]bool{
+		`psql: exit status 2: psql: error: connection to server at "10.1.0.7", port 5432 failed: timeout expired`:    true,
+		`psql: exit status 2: psql: error: connection to server at "10.1.0.7", port 5432 failed: Connection refused`: false,
+	} {
+		runSQL = func(string, string) (string, error) { return "", errors.New(text) }
+		_, err := readPosition("postgres://10.1.0.7")
+		if got := errors.Is(err, os.ErrDeadlineExceeded); got != want {
+			t.Errorf("%s: %v", text, got)
+		}
+	}
+}
+
+type brokenStore struct{ pluginkit.SightingStore }
+
+func (brokenStore) GetMeta() (*discoverd.ServiceMeta, error) { return nil, errors.New("503") }
+
+// The last question before the fence: a job that is back, or a sighting that nobody can
+// read, stops the failover.
+func TestTheLastQuestionBeforeTheFence(t *testing.T) {
+	for name, tc := range map[string]struct {
+		then    func(o *outage)
+		refused bool
+	}{
+		"nothing answers":                  {func(o *outage) { killPrimary(o.promoteRig, o.leader) }, false},
+		"its job is back":                  {func(o *outage) { killPrimary(o.promoteRig, o.leader); o.primary.jobs[0].State = ct.JobStateUp }, true},
+		"the sightings cannot be read":     {func(o *outage) { killPrimary(o.promoteRig, o.leader); o.h.sightings.Store = brokenStore{} }, true},
+		"the primary answers":              {func(*outage) {}, true},
+		"its tenants use every connection": {func(o *outage) { o.node(o.leader.App).full = true }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := newOutage(t)
+			o.ticks(o.h, true, 3*autoFailoverTick)
+			o.giveUp()
+			tc.then(o)
+			if err := o.h.refuseRunning(o.leader); (err != nil) != tc.refused {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+}
+
+// All of these are answers of a server that runs.
+func TestAPrimaryThatAnswersWithoutAPosition(t *testing.T) {
+	old := runSQL
+	t.Cleanup(func() { runSQL = old })
+	for text, want := range map[string]bool{
+		`FATAL:  too many connections for role "app"`:                                                   true,
+		`FATAL:  sorry, too many clients already`:                                                       true,
+		`FATAL:  remaining connection slots are reserved for roles with the SUPERUSER attribute`:        true,
+		`FATAL:  the database system is starting up`:                                                    true,
+		`FATAL:  the database system is shutting down`:                                                  true,
+		`FATAL:  password authentication failed for user "flynn"`:                                       false,
+		`could not translate host name "leader.x.discoverd" to address: nodename nor servname provided`: false,
+	} {
+		runSQL = func(string, string) (string, error) {
+			return "", errors.New("psql: exit status 2: psql: error: " + text)
+		}
+		if _, err := readPosition("postgres://x"); errors.Is(err, pluginkit.ErrNoPosition) != want {
+			t.Errorf("%s: %v", text, err)
+		}
+	}
+}
+
+// The follower does not tell whether it is connected to the primary. It can be.
+func TestAFollowerWhoseConnectionIsUnknownIsNotPromoted(t *testing.T) {
+	o := newOutage(t)
+	killPrimary(o.promoteRig, o.leader)
+	if behind, why := o.h.failoverTargetBehind(o.fol, 1); behind {
+		t.Fatalf("setup: %s", why)
+	}
+	ask := runSQL
+	runSQL = func(url, query string) (string, error) {
+		if query == sqlReceivers {
+			return "", errors.New("canceling statement due to statement timeout")
+		}
+		return ask(url, query)
+	}
+	t.Cleanup(func() { runSQL = ask })
+	if behind, _ := o.h.failoverTargetBehind(o.fol, 1); !behind {
+		t.Error("promotable")
+	}
+}
+
+// The clean stop of an older release says nothing about what a later one wrote.
+func TestACleanStopCountsForItsReleaseOnly(t *testing.T) {
+	o := newOutage(t)
+	_, index, err := o.h.records.Get(o.leader.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.h.records.Put(o.leader.App, postgres.InstanceRecord{Release: "rel-1", Role: "primary", Stopped: true, WAL: 7}, index); err != nil {
+		t.Fatal(err)
+	}
+	if wal, ok := o.h.stoppedTarget(o.leader.App, "rel-1"); !ok || wal != 8 {
+		t.Errorf("rel-1: %d %v", wal, ok)
+	}
+	if _, ok := o.h.stoppedTarget(o.leader.App, "rel-2"); ok {
+		t.Error("rel-2 never stopped cleanly")
+	}
+}
+
+// A follower whose leader is no primary, for example during a switch, gives nothing to
+// watch.
+func TestOnlyPrimariesAreWatched(t *testing.T) {
+	o := newOutage(t)
+	if got := o.h.failoverPrimaries(); len(got) != 1 {
+		t.Fatalf("setup: %d", len(got))
+	}
+	o.h.store.SyncLiveRole(o.leader.ID, postgres.RoleDeposed, o.fol.ID)
+	if got := o.h.failoverPrimaries(); len(got) != 0 {
+		t.Errorf("%s is watched", got[0].App)
+	}
+}
+
+// A follower can turn out to be behind only when the promote has the lock.
+func TestAFailoverChecksTheFollowerUnderTheLock(t *testing.T) {
+	o := newOutage(t)
+	o.ticks(o.h, true, 3*autoFailoverTick)
+	o.kill()
+	o.ops = nil
+	_, err := o.h.promoteFollower(o.fol.ID, promoteOptions{PrimaryDown: true, Target: 1 << 60})
+	if err == nil || !strings.Contains(err.Error(), "behind") || o.promoted() || len(o.opsWith("scale ")) != 0 {
+		t.Errorf("%v; ops %v", err, o.ops)
 	}
 }

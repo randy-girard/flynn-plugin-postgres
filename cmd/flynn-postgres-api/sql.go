@@ -36,7 +36,7 @@ var runSQL = func(connURL, query string) (string, error) {
 	defer cancel()
 	if err := runPG(ctx, cmd, nil, &out); err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("no answer within %s: %w", sqlTimeout, err)
+			return "", fmt.Errorf("no answer within %s: %w (%w)", sqlTimeout, err, ctx.Err())
 		}
 		return "", err
 	}

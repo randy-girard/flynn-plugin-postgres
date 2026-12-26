@@ -227,7 +227,15 @@ must have replayed one of these positions:
   example after `plugin:update`, or when the host of the primary took both
   processes with it. A stored one does not count when another job of the primary
   ran after it. Replication is asynchronous, so writes after that position can be
-  lost: normally those of the last seconds, at most of the last 30.
+  lost: normally those of the last seconds, at most of the last 30. When the
+  network of the host fails first and the host is lost later, it can be those of up
+  to about 4 minutes: apps can still reach the primary in that time, and the API
+  processes cannot.
+
+The watch compares its clock with the one of the controller's database. When that one is
+10 seconds or more behind and all API processes have just restarted, the stored position
+looks newer than the end of the primary and does not count. Nothing is promoted then, and
+the log says so. Keep the clocks of the hosts in step (NTP).
 
 When the controller saw the job of the primary end, it knows when the primary
 stopped. It does not when it gave up the host, because the power is off or

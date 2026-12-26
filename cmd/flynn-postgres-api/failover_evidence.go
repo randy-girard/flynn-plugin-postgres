@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -166,9 +167,32 @@ func (h *handler) refuseRunning(leader *postgres.Instance) error {
 }
 
 func (h *handler) look(leader *postgres.Instance, jobs []*ct.Job, at time.Time) {
-	h.sightings.Look(leader.App, leader.ServiceHost+":5432", jobs, at, func(addr string) (string, error) {
+	h.sightings.Look(leader.App, leader.ServiceHost+":5432", jobs, at, readsPosition(leader))
+}
+
+func readsPosition(leader *postgres.Instance) pluginkit.Read {
+	return func(addr string) (string, error) {
 		return readPosition(postgres.ProbeURL(leader.MaintenanceURL(), addr))
-	})
+	}
+}
+
+// stillRuns is whether the controller lists the primary as down and the watch gets an
+// answer from it. A forced promote would make a second primary then.
+func (h *handler) stillRuns(leader *postgres.Instance) bool {
+	jobs, err := h.listAppJobs(leader.App)
+	if err != nil || occupied(jobs) {
+		return false
+	}
+	now := h.now()
+	_, err = h.sightings.Last(leader.App, jobs, now, now, failoverSampleMaxAge)
+	return errors.Is(err, pluginkit.ErrRunsOn)
+}
+
+// laterWAL is whether WAL position a is after b.
+func laterWAL(a, b string) bool {
+	x, errX := strconv.ParseInt(a, 10, 64)
+	y, errY := strconv.ParseInt(b, 10, 64)
+	return errX == nil && errY == nil && x > y
 }
 
 // failoverPrimaries are the primaries of this process's auto-failover
@@ -213,10 +237,8 @@ func (h *handler) startPrimarySamples() {
 		left.Add(1)
 		if !h.work.start(context.Background(), h.samples, []string{"sample of " + leader.App}, func(*workTask) {
 			defer done()
-			at := h.now()
-			if jobs, err := h.listAppJobs(leader.App); err == nil {
-				h.look(leader, jobs, at)
-			}
+			list := func() ([]*ct.Job, error) { return h.listAppJobs(leader.App) }
+			h.sightings.Watch(leader.App, leader.ServiceHost+":5432", list, h.now, readsPosition(leader))
 		}) {
 			done() // the read of the last tick still runs
 		}
@@ -230,6 +252,10 @@ func readPosition(connURL string) (string, error) {
 	if err != nil {
 		if runsWithoutAnswer.MatchString(err.Error()) {
 			return "", fmt.Errorf("%w: %w", pluginkit.ErrNoPosition, err)
+		}
+		if strings.Contains(err.Error(), "timeout expired") {
+			// libpq had a connection, or waited for one.
+			err = fmt.Errorf("%w (%w)", err, os.ErrDeadlineExceeded)
 		}
 		return "", err
 	}
@@ -249,10 +275,18 @@ func (h *handler) startFailoverTick(term *failoverTerm) {
 		return
 	}
 	h.work.start(context.Background(), h.checks, []string{"tick"}, func(*workTask) {
+		// The primaries come first: the controller can hang, for example after the
+		// loss of the host that ran its database.
+		known := len(h.failoverPrimaries()) > 0
+		if known {
+			h.startPrimarySamples()
+		}
 		if h.client != nil {
 			h.adoptFailoverTargets(h.client)
 		}
-		h.startPrimarySamples()
+		if !known {
+			h.startPrimarySamples()
+		}
 		if term != nil && term.ctx.Err() == nil {
 			h.startFailoverWork(term)
 		}

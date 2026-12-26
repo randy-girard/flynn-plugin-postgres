@@ -269,7 +269,7 @@ func runInstanceActionTask(action, resource string, force bool) error {
 	body := "{}"
 	if force {
 		body = `{"force":true}`
-		fmt.Fprintf(os.Stderr, "WARNING: --force promotes %s without proving it has the primary's last writes. Writes it has not received are lost.\n", resource)
+		fmt.Fprintf(os.Stderr, "WARNING: --force promotes %s without proving it has the primary's last writes. Writes it has not received are lost. If the host of the primary still runs, two primaries take writes.\n", resource)
 	}
 	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/"+action, "application/json", strings.NewReader(body))
 	if err != nil {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -201,7 +202,7 @@ func TestSightingsAreStoredRarely(t *testing.T) {
 func TestProcessesShareTheSightings(t *testing.T) {
 	h := newHandler(postgres.NewStore())
 	h.useDiscoverd(postgres.NewDiscoverdClient())
-	if h.sightings.Store == nil || h.sightings.Resolve == nil || h.locks == nil || h.records == nil {
+	if h.sightings.Store == nil || h.sightings.Resolve == nil || h.sightings.Later == nil || h.locks == nil || h.records == nil {
 		t.Errorf("sightings %+v, locks %v, records %v", &h.sightings, h.locks, h.records)
 	}
 }
@@ -217,6 +218,45 @@ func TestFailoverWhenTheDatabaseClockIsAhead(t *testing.T) {
 		o.ticks(o.h, true, autoFailoverGrace+2*autoFailoverTick)
 		if !o.promoted() {
 			t.Errorf("%s ahead: not promoted; ops %v", ahead, o.ops)
+		}
+	}
+}
+
+// The host of the primary ran the database of the controller too, so nobody lists the
+// jobs for a while. The follower has every write, and has to take over after that.
+func TestFailoverAfterTheControllerWasAwayToo(t *testing.T) {
+	for _, away := range []time.Duration{20 * time.Second, 40 * time.Second, 60 * time.Second} {
+		t.Run(away.String(), func(t *testing.T) {
+			o := newOutage(t)
+			two := o.restart()
+			o.ticks(two, false, time.Minute)
+			o.ticks(o.h, true, time.Minute)
+			killPrimary(o.promoteRig, o.leader)
+			lists := o.h.jobs
+			fail := func(string) ([]*ct.Job, error) { return nil, errors.New("503") }
+			o.h.jobs, two.jobs = fail, fail
+			o.ticks(o.h, true, away)
+			o.now = o.now.Add(-away)
+			o.ticks(two, false, away)
+			o.h.jobs, two.jobs = lists, lists
+			o.giveUp()
+			o.ticks(two, false, autoFailoverTick)
+			o.ticks(o.h, true, 3*autoFailoverGrace)
+			if !o.promoted() {
+				t.Error("not promoted")
+			}
+		})
+	}
+}
+
+// The clocks of two hosts differ, so the WAL position decides which sighting is later.
+func TestLaterWAL(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{{"200", "100", true}, {"100", "200", false}, {"1000", "999", true}, {"100", "100", false}, {"x", "100", false}, {"100", "x", false}} {
+		if got := laterWAL(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s after %s: %v", tc.a, tc.b, got)
 		}
 	}
 }
