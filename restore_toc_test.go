@@ -110,6 +110,17 @@ func TestPrivilegeStatements(t *testing.T) {
 	}
 }
 
+// pg_restore 16.10 and later puts the script between \restrict and \unrestrict.
+func TestPrivilegeStatementsOfARestrictedScript(t *testing.T) {
+	script := "--\n-- PostgreSQL database dump\n--\n\n\\restrict 3cXWwbY0Kq\n\n-- Dumped by pg_dump version 16.16\n\nSET statement_timeout = 0;\n" +
+		"GRANT SELECT ON TABLE public.a TO alice;\n\n--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict 3cXWwbY0Kq\n\n"
+	batches, skipped := PrivilegeStatements(script)
+	want := []string{"SET statement_timeout = 0", "GRANT SELECT ON TABLE public.a TO alice"}
+	if len(batches) != 1 || !slices.Equal(batches[0], want) || skipped != 0 {
+		t.Fatalf("batches %q, skipped %d", batches, skipped)
+	}
+}
+
 // The script comes from an uploaded dump.
 func TestPrivilegeStatementsTakesNothingElse(t *testing.T) {
 	for _, bad := range []string{`\! id`, "\n \\! id\n", "DROP TABLE a", "COPY a FROM PROGRAM 'id'", "SELECT 1", "GRANT \x00", "GRANT " + strings.Repeat("x", maxPrivilegeStatement)} {

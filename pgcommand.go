@@ -209,8 +209,12 @@ func PrivilegeStatements(script string) (batches [][]string, skipped int) {
 	return batches, skipped
 }
 
+// restrictRE is a line that pg_restore 16.10 and later writes for psql before
+// and after the SQL.
+var restrictRE = regexp.MustCompile(`^\\(un)?restrict [0-9A-Za-z]+(\n|$)`)
+
 // splitStatements splits SQL at its semicolons, apart from those in quotes and
-// comments, and drops the comments.
+// comments, and drops the comments and the \restrict lines.
 func splitStatements(script string) []string {
 	var out []string
 	var b strings.Builder
@@ -240,6 +244,11 @@ func splitStatements(script string) []string {
 		case c == ';':
 			add()
 			continue
+		case c == '\\' && strings.TrimSpace(b.String()) == "":
+			if line := restrictRE.FindString(script[i:]); line != "" {
+				i += len(line) - 1
+				continue
+			}
 		}
 		b.WriteByte(c)
 	}
