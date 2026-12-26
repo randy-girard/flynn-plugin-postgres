@@ -44,8 +44,9 @@ for job in $(jobs_list); do
   body="$(job_body "${job}")"
   if [[ "${job}" == "coverage-badge" ]]; then
     grep -Eq '^      contents:[[:space:]]*write' <<<"${body}" || fail "coverage-badge needs contents: write"
-  elif grep -Eq '^[[:space:]]+(permissions|[a-z-]+):[[:space:]]*write(-all)?[[:space:]]*$' <<<"${body}"; then
-    fail "job ${job} must not get a write permission"
+  elif grep -Eq "^[[:space:]]+[\"']?permissions[\"']?[[:space:]]*:" <<<"${body}"; then
+    # YAML has many ways to write a grant, and the default is read-only.
+    fail "job ${job} must not set its own permissions"
   fi
 done
 
@@ -70,7 +71,8 @@ awk '
   job == "coverage-badge" { next }
   /^      - / || /^  [^[:space:]#]/ { flush() }
   /^[[:space:]]*#/ { next }
-  /secrets[.\[]|github\.token/ { token = 1 }
+  # toJSON(github) has the token too. Expressions ignore case.
+  tolower($0) ~ /secrets|github[[:space:]]*(\.[[:space:]]*token|\[)|tojson\([[:space:]]*github[[:space:]]*\)/ { token = 1 }
   /^[[:space:]]+(- )?run:/ {
     runs++
     if ($0 ~ /run:[[:space:]]*go mod download[[:space:]]*$/) download = 1
@@ -84,5 +86,29 @@ fi
 
 grep -Eq '^[[:space:]]+(run:[[:space:]]*)?go vet \./\.\.\.[[:space:]]*$' <<<"${test_job}" || fail "the test job must run go vet ./..."
 grep -Eq '^[[:space:]]+(run:[[:space:]]*)?go test -race \./\.\.\.[[:space:]]*$' <<<"${test_job}" || fail "the test job must run go test -race ./..."
+
+# Without an argument the checks have to refuse these too. Each is a line of the
+# test job: 4 spaces for a key of the job, 8 for one of a step.
+if [[ $# -eq 0 ]]; then
+  copy="$(mktemp)"
+  trap 'rm -f "${copy}"' EXIT
+  while IFS= read -r line; do
+    awk -v line="${line}" '{ print } /^  test:/ { print line }' "${workflow}" >"${copy}"
+    if "$0" "${copy}" >/dev/null 2>&1; then
+      fail "the checks accept this in the test job: ${line}"
+    fi
+  done <<'LINES'
+    permissions: write-all
+    permissions: 'write-all'
+    permissions: {contents: write}
+    "permissions": {contents: write}
+    permissions: { contents: read, packages: write } # comment
+        env: { T: "${{ secrets.GITHUB_TOKEN }}" }
+        env: { T: "${{ toJSON(secrets) }}" }
+        env: { T: "${{ toJson( github ) }}" }
+        env: { T: "${{ GitHub.Token }}" }
+        env: { T: "${{ github['token'] }}" }
+LINES
+fi
 
 echo "ci permissions: ok"
