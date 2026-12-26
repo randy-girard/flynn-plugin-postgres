@@ -45,11 +45,55 @@ func TestNeedsEngineUpgrade(t *testing.T) {
 }
 
 func TestSameEngineVersion(t *testing.T) {
-	if !SameEngineVersion("16", "16") || !SameEngineVersion("", "16") || !SameEngineVersion("16", "") {
-		t.Fatal("same or unknown must match")
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"16.9", "16.16", true},
+		{"16", "16.16", true}, // images before DATA-42 recorded the major version only
+		{"", "16.16", true},
+		{"16.16", "17.1", false},
+		{"15", "16.16", false},
+		{"1", "16", false},
+	} {
+		if got := SameEngineVersion(tc.a, tc.b); got != tc.want {
+			t.Errorf("SameEngineVersion(%q, %q)=%v", tc.a, tc.b, got)
+		}
+		if got := SameEngineVersion(tc.b, tc.a); got != tc.want {
+			t.Errorf("SameEngineVersion(%q, %q)=%v", tc.b, tc.a, got)
+		}
 	}
-	if SameEngineVersion("16", "17") {
-		t.Fatal("major mismatch")
+}
+
+// A follower on the new image streams from a leader that is one patch release
+// behind: this is how maintenance moves an instance.
+func TestFollowAcrossPatchReleases(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.byID[leader.ID].EngineVersion = "16"
+	t.Setenv("ENGINE_VERSION", "16.16")
+	if _, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID}); err != nil {
+		t.Fatalf("16.16 follower of a leader that recorded 16: %v", err)
+	}
+}
+
+func TestAdoptTakesTheEngineVersionOfTheRelease(t *testing.T) {
+	s := NewStore()
+	inst, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := *inst
+	live.EngineVersion = "16.99"
+	if got := s.Adopt(&live); got.EngineVersion != "16.99" {
+		t.Fatalf("EngineVersion=%q after a refresh to 16.99", got.EngineVersion)
+	}
+	live.EngineVersion = ""
+	if got := s.Adopt(&live); got.EngineVersion != "16.99" {
+		t.Fatalf("EngineVersion=%q, an empty release value must not erase it", got.EngineVersion)
 	}
 }
 

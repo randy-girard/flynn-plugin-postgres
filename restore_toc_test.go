@@ -110,7 +110,7 @@ func TestPrivilegeStatements(t *testing.T) {
 	}
 }
 
-// pg_restore 16.10 and later puts the script between \restrict and \unrestrict.
+// pg_restore since August 2025 puts the script between \restrict and \unrestrict.
 func TestPrivilegeStatementsOfARestrictedScript(t *testing.T) {
 	script := "--\n-- PostgreSQL database dump\n--\n\n\\restrict 3cXWwbY0Kq\n\n-- Dumped by pg_dump version 16.16\n\nSET statement_timeout = 0;\n" +
 		"GRANT SELECT ON TABLE public.a TO alice;\n\n--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict 3cXWwbY0Kq\n\n"

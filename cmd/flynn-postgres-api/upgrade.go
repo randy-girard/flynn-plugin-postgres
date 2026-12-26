@@ -221,6 +221,10 @@ func (h *handler) beginClusterUpgradesOnly(only map[string]struct{}) (started []
 		}
 		seen[inst.App] = struct{}{}
 		seen[inst.ID] = struct{}{}
+		if h.upgradeInProgress(inst.ID) {
+			started = append(started, h.store.LatestUpgrade(inst.ID))
+			continue
+		}
 		if h.alreadyCurrent(inst) {
 			skipped = append(skipped, inst.App+": already current")
 			continue
@@ -316,8 +320,9 @@ func (h *handler) alreadyCurrent(inst *postgres.Instance) bool {
 }
 
 // clusterUpgradeSkip is the live-cluster boot decision. A missing or
-// unreadable release is not "engine behind." Matching or unknown
-// ENGINE_VERSION skips. The plugin image id on the release is irrelevant:
+// unreadable release is not "engine behind." An ENGINE_VERSION that is
+// unknown or of the same major version skips. The plugin image id on the
+// release is irrelevant:
 // plugin:update --rebuild always uploads a new layer, which used to start
 // follow/promote on every instance.
 func clusterUpgradeSkip(rel *ct.Release, err error, storedEngine string) bool {
@@ -334,10 +339,11 @@ func clusterUpgradeSkip(rel *ct.Release, err error, storedEngine string) bool {
 }
 
 // skipClusterUpgrade is true when the instance already runs this plugin's
-// engine. A new plugin image (plugin:update --rebuild) is not an engine
-// upgrade; follow/promote must not run on every API boot.
+// major version. A new plugin image (plugin:update --rebuild) and a new patch
+// release are not an engine upgrade: refreshIsolatedImages moves the instance
+// onto the new image. Follow/promote must not run on every API boot.
 func skipClusterUpgrade(installedEngine string) bool {
-	return !postgres.NeedsEngineUpgrade(installedEngine, postgres.EngineVersion())
+	return postgres.SameEngineVersion(installedEngine, postgres.EngineVersion())
 }
 
 func (h *handler) version(w http.ResponseWriter, _ *http.Request, _ httprouter.Params) {

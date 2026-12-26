@@ -6,7 +6,7 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-PG_VERSION="16.9"
+PG_VERSION="16.16"
 PG_MAJOR="16"
 POSTGIS_VERSION="3.5.2"
 PGROUTING_VERSION="3.7.3"
@@ -54,7 +54,7 @@ assemble_dist "postgresql-${PG_VERSION}.tar.gz" "${PG_TAR}"
 assemble_dist "postgis-${POSTGIS_VERSION}.tar.gz" "${POSTGIS_TAR}"
 assemble_dist "pgrouting-${PGROUTING_VERSION}.tar.gz" "${PGROUTING_TAR}"
 assemble_dist "timescaledb-${TIMESCALEDB_VERSION}.tar.gz" "${TIMESCALEDB_TAR}"
-echo "df5aaddcf7841457cbf9d31b7d79124a2057cdc7cdae47e8e0271c973546618e  ${PG_TAR}" | sha256sum -c -
+echo "3e930f3366f675ab26e873d16201201f8e9b6d9bc13686e4465380271145ea2d  ${PG_TAR}" | sha256sum -c -
 echo "fcad74289d03bfe9d6eb6f0f5682c9cb03a90ba9c377e39727df85f5d66fa8f51ddb9a9bc7302612d13576cca92bff3717ed965d513ededfe8cf1627c1e2f92d  ${POSTGIS_TAR}" | sha512sum -c -
 echo "949ebe7acd60565a5a1c206d8918caa371f836015f6a721bdc29482ca23b8298  ${PGROUTING_TAR}" | sha256sum -c -
 echo "fc74d41062735bd4136ac71b0e10aecf34a64cdb29fd2ff31eae3f406beb8db00866e8ed7e142d47852e1586a6ad2ffa1652fbd792a45e995174b62464963d1e  ${TIMESCALEDB_TAR}" | sha512sum -c -
@@ -158,6 +158,7 @@ popd >/dev/null
 tar -xzf "${TIMESCALEDB_TAR}" -C "${workdir}"
 rm -f "${TIMESCALEDB_TAR}"
 pushd "${workdir}/timescaledb-${TIMESCALEDB_VERSION}" >/dev/null
+patch -p1 --fuzz=0 < "${HERE}/timescaledb-${TIMESCALEDB_VERSION}-pg${PG_VERSION}-jobs.patch"
 ./bootstrap \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DREGRESS_CHECKS=OFF \

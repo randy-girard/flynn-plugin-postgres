@@ -209,7 +209,7 @@ func PrivilegeStatements(script string) (batches [][]string, skipped int) {
 	return batches, skipped
 }
 
-// restrictRE is a line that pg_restore 16.10 and later writes for psql before
+// restrictRE is a line that pg_restore (since August 2025) writes for psql before
 // and after the SQL.
 var restrictRE = regexp.MustCompile(`^\\(un)?restrict [0-9A-Za-z]+(\n|$)`)
 

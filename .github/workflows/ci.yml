@@ -66,6 +66,9 @@ jobs:
       - name: CI token permissions
         run: ./script/test-ci-permissions.sh
 
+      - name: Engine pins
+        run: ./script/test-engine-pins.sh
+
       - name: Local compose contract
         run: ./script/test-local-compose.sh
 

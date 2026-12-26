@@ -526,6 +526,9 @@ func mergeLiveInstance(dst, src *Instance) {
 	if dst.App == "" {
 		dst.App = src.App
 	}
+	if src.EngineVersion != "" {
+		dst.EngineVersion = src.EngineVersion
+	}
 	if dst.Tenant == "" {
 		dst.Tenant = src.Tenant
 	}

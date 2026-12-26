@@ -1,0 +1,25 @@
+Scheduled jobs of TimescaleDB 2.17.2 fail on PostgreSQL 16.16 without this.
+It is the fix of https://github.com/timescale/timescaledb/pull/11015, which
+upstream released for 2.27.3 and later only. Remove it with the bump to a
+TimescaleDB release that has the fix.
+
+diff --git a/tsl/src/bgw_policy/job.c b/tsl/src/bgw_policy/job.c
+index 706789e..6ab923f 100644
+--- a/tsl/src/bgw_policy/job.c
++++ b/tsl/src/bgw_policy/job.c
+@@ -586,6 +586,7 @@ job_execute(BgwJob *job)
+ 		portal = CreatePortal("", true, true);
+ 		portal->visible = false;
+ 		portal->resowner = CurrentResourceOwner;
++		portal->status = PORTAL_ACTIVE;
+ 		ActivePortal = portal;
+ 		PortalContext = portal->portalContext;
+ 
+@@ -671,6 +672,7 @@ job_execute(BgwJob *job)
+ 		if (ActiveSnapshotSet())
+ 			PopActiveSnapshot();
+ 		CommitTransactionCommand();
++		MarkPortalDone(portal);
+ 		PortalDrop(portal, false);
+ 		ActivePortal = NULL;
+ 		PortalContext = NULL;

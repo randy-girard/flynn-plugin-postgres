@@ -256,6 +256,7 @@ func TestSwitchRestartsAPrimaryWithoutRecords(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, false)
 	rel := rig.ctl.releases[rig.ctl.current[leader.App]]
 	rel.ArtifactIDs = []string{oldImage}
+	rel.Env["ENGINE_VERSION"] = "16.9"
 	rig.records.Forget(leader.App)
 	if _, err := rig.h.promoteFollower(fol.ID, promoteOptions{}); err != nil {
 		t.Fatalf("%v; ops %v", err, rig.ops)
@@ -265,6 +266,10 @@ func TestSwitchRestartsAPrimaryWithoutRecords(t *testing.T) {
 	}
 	if got := rig.ctl.currentRelease(t, leader.App); got.ArtifactIDs[0] != rig.h.imageID || got.Env["FLYNN_POSTGRES_ROLE"] != "deposed" {
 		t.Fatalf("%v %v", got.ArtifactIDs, got.Env)
+	}
+	// It runs the PostgreSQL of the current image now (DATA-42).
+	if got := rig.ctl.currentRelease(t, leader.App).Env["ENGINE_VERSION"]; got != postgres.EngineVersion() {
+		t.Fatalf("the release says it runs %s", got)
 	}
 }
 

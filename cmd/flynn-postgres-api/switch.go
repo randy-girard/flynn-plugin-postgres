@@ -224,6 +224,8 @@ func (h *handler) restartOnImage(inst *postgres.Instance, check func() error) er
 			return fmt.Errorf("it runs another PostgreSQL version than %s", postgres.EngineVersion())
 		}
 		rel.ArtifactIDs = []string{image}
+		rel.Env["ENGINE_VERSION"] = postgres.EngineVersion()
+		rel.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
 		stampInstanceMetricsPort(rel.Env)
 		next = rel
 		return nil
@@ -233,6 +235,7 @@ func (h *handler) restartOnImage(inst *postgres.Instance, check func() error) er
 	if err != nil && !errors.Is(err, pluginkit.ErrKept) {
 		return err
 	}
+	h.store.SetEngineVersion(inst.App, postgres.EngineVersion())
 	return ad.Done(h.client, inst.App)
 }
 

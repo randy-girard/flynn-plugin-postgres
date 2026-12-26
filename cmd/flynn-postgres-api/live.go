@@ -1009,7 +1009,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 			// it times out and the stale image never gets replaced. Bounce
 			// onto the current image first; start.sh restores standby.signal.
 			if rel, err := h.client.GetAppRelease(inst.App); err == nil && imageRefreshAction(inst, rel, h.rolloutImageID()) == "inplace" {
-				if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst); err != nil && h.log != nil {
+				if err := h.refreshInstanceImage(inst); err != nil && h.log != nil {
 					h.log.Error("refresh isolated image", "app", inst.App, "err", err)
 				}
 				continue
@@ -1022,7 +1022,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 			}
 			continue
 		}
-		if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst); err != nil && h.log != nil {
+		if err := h.refreshInstanceImage(inst); err != nil && h.log != nil {
 			h.log.Error("refresh isolated image", "app", inst.App, "err", err)
 		}
 	}
@@ -1254,6 +1254,16 @@ func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
 	return h.restartOnImage(inst, check)
 }
 
+// refreshInstanceImage is refreshIsolatedPluginImage with the engine version of
+// the release recorded in the store.
+func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
+	if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst); err != nil {
+		return err
+	}
+	h.store.SetEngineVersion(inst.App, inst.EngineVersion)
+	return nil
+}
+
 // refreshIsolatedPluginImage moves an existing isolated postgres app onto the
 // current plugin squashfs without a logical engine upgrade. plugin:update
 // --rebuild only restarts postgres-plugin; this is what picks up
@@ -1287,6 +1297,8 @@ func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *pos
 	for k, v := range rel.Env {
 		next.Env[k] = v
 	}
+	next.Env["ENGINE_VERSION"] = postgres.EngineVersion()
+	next.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
 	stampInstanceMetricsPort(next.Env)
 	if err := c.CreateRelease(app.ID, &next); err != nil {
 		return err
@@ -1305,5 +1317,9 @@ func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *pos
 	if err := c.ScaleAppRelease(app.ID, next.ID, instanceScaleOptions()); err != nil {
 		return err
 	}
-	return c.SetAppRelease(app.ID, next.ID)
+	if err := c.SetAppRelease(app.ID, next.ID); err != nil {
+		return err
+	}
+	inst.EngineVersion = postgres.EngineVersion()
+	return nil
 }

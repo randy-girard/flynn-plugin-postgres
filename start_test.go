@@ -415,7 +415,7 @@ func TestStartScriptDoesNotExecAShellFunction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"postgresql-16.9.tar.gz", "postgis-3.5.2.tar.gz", "pgrouting-3.7.3.tar.gz", "timescaledb-2.17.2.tar.gz"} {
+	for _, name := range []string{"postgresql-16.16.tar.gz", "postgis-3.5.2.tar.gz", "pgrouting-3.7.3.tar.gz", "timescaledb-2.17.2.tar.gz"} {
 		if !strings.Contains(string(fetch), name) {
 			t.Fatalf("fetch-engine.sh missing %s", name)
 		}

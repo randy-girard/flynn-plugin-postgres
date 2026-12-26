@@ -50,6 +50,22 @@ Postgres packages.
 GOFLAGS='-mod=mod' go test ./...
 ```
 
+## Bump the engine
+
+The image is built from the engine files in `img/`. `script/test-engine-pins.sh` (part of `script/run-unit-tests` and CI, no network) fails when a pin is older than the minimum recorded in it, or when two files name different versions. This section is the same in every database plugin.
+
+1. Take the newest patch release of the release line that the plugin ships, from the project's own site. A change of line (major or minor) is a decision for the user, also when the line is out of support.
+2. Read the release notes of every version in between: security holes that a tenant can use, changes to data files, replication between the old and the new version in both directions, dumps, and work for the operator such as a reindex.
+3. In `script/test-engine-pins.sh`, set the minimum to the new version if it closes a security hole. The test fails now.
+4. Set the version and the digest in `img/fetch-engine.sh` and `img/packages.sh`. Take the digest from the project's official source, not from your own download, and compare it with a signature or a second official source. Do not commit a digest that you could not check.
+5. Delete the old file in `img/` and run `img/fetch-engine.sh`. It checks the digest and splits files over 90 MiB.
+6. Set the same version in the other places that the test names: `ENGINE_VERSION` in `flynn-plugin.json`, `version.go`, `start.sh`, `README.md` and this file. Instances report that version.
+7. Build the image from `img/` for the old and the new version. A data directory of the old one must open with the new one, both must replicate in each direction, and a dump of the old one must restore.
+8. Leave `image_version` in `flynn-plugin.json` as it is. It rises only when an action with `min_image_version` needs something that older images do not have.
+9. Existing instances keep their engine until `<plugin>:maintenance`. Write in the README what else an operator must do.
+
+Only for Postgres: a new minor release can break the extensions that `img/packages.sh` builds, so run their jobs and functions on the new image too. `img/timescaledb-2.17.2-pg16.16-jobs.patch` is there because every TimescaleDB job fails on 16.16 without it; its name holds both versions, so the image build stops until somebody decides if a new pair needs it. `SameEngineVersion` compares the major version: within it, maintenance refreshes the image through a streaming follower, and only another major version takes the logical path.
+
 ## Environment
 
 Cluster, test, and CI steps are the `flynn-environment` skill in the sibling Flynn checkout: `../flynn/.cursor/skills/flynn-environment/SKILL.md`. Read it before booting VMs, running e2e, or pushing. This file stays the repo-specific contract.

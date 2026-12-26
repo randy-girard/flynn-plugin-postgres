@@ -3,10 +3,10 @@
 # packages.sh uses those local files; plugin-build does not fetch
 # ftp.postgresql.org / osgeo / GitHub. Re-run when bumping versions, then
 # commit. Source tarballs are arch-independent (amd64 and arm64).
-# Pins: postgresql-16.9.tar.gz postgis-3.5.2.tar.gz pgrouting-3.7.3.tar.gz timescaledb-2.17.2.tar.gz
+# Pins: postgresql-16.16.tar.gz postgis-3.5.2.tar.gz pgrouting-3.7.3.tar.gz timescaledb-2.17.2.tar.gz
 set -euo pipefail
 
-PG_VERSION="16.9"
+PG_VERSION="16.16"
 POSTGIS_VERSION="3.5.2"
 PGROUTING_VERSION="3.7.3"
 TIMESCALEDB_VERSION="2.17.2"
@@ -93,9 +93,9 @@ fetch() {
   split_if_needed "${dest}"
 }
 
-# https://ftp.postgresql.org/pub/source/v16.9/postgresql-16.9.tar.gz.sha256
+# https://ftp.postgresql.org/pub/source/v16.16/postgresql-16.16.tar.gz.sha256
 fetch sha256 \
-  "df5aaddcf7841457cbf9d31b7d79124a2057cdc7cdae47e8e0271c973546618e" \
+  "3e930f3366f675ab26e873d16201201f8e9b6d9bc13686e4465380271145ea2d" \
   "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.gz" \
   "postgresql-${PG_VERSION}.tar.gz"
 

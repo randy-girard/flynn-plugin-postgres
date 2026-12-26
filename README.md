@@ -498,6 +498,42 @@ one-off jobs are refused) as a plugin CLI job, the `flynn-host` form on
 running. `flynn-*-api` refuses any subcommand it does not know (exit 2) instead
 of starting the API server.
 
+### Engine version
+
+The image ships PostgreSQL 16.16. `flynn pg:info` and the dashboard show the
+version that an instance runs; one from before full versions were recorded
+shows `16`. `plugin:update` does not touch running instances: they keep their
+engine until you run `flynn-host pg:maintenance <name>|<list>|--all` (with
+`MAINTENANCE_AUTO=true` the plugin does this when it starts). Within major
+version 16, maintenance starts a streaming follower on the new image, moves
+the primary role to it (writes wait during the switch) and then moves the
+other followers. Run it soon after an update that raises the version: those
+releases close holes that any user with the instance's password can use.
+Custom-format dumps (`pg:dump`, `pg:backups`) restore between these releases
+in both directions. A plain SQL dump that you make with the new `pg_dump` has a
+`\restrict` line, where an older `psql` with `ON_ERROR_STOP=1` stops.
+
+After an instance moves from an older release to 16.16:
+
+- Rebuild the indexes that old bugs can have damaged. Without that, a query
+  can miss rows. Run this in every database (`flynn pg:psql`), then run the
+  statements that it prints:
+
+  ```sql
+  SELECT DISTINCT format('REINDEX INDEX CONCURRENTLY %s;', i.indexrelid::regclass)
+  FROM pg_index i JOIN pg_opclass o ON o.oid = ANY (i.indclass)
+  WHERE o.opcname IN ('bpchar_ops', 'bpchar_pattern_ops', 'gist_trgm_ops',
+    'gist_float4_ops', 'gist_float8_ops', 'numeric_minmax_multi_ops')
+    AND i.indrelid >= 16384;
+  ```
+
+- `pgp_sym_decrypt` and `pgp_pub_decrypt` of pgcrypto refuse data that an old
+  version stored without real encryption, because OpenSSL lacks the cipher that
+  was asked for. Read it with the option `ignore-cipher-failure=1` and encrypt
+  it again.
+- Logical replication slots can use only the output plugins `pgoutput` and
+  `test_decoding`.
+
 ### Volume size
 
 The `/data` volume is sized from the database runtime's disk (`--runtime`, default `small`; see `flynn-host db-runtime`), or from a raw `--disk` when a cluster admin has run `flynn-host db-runtime:allow-custom`. A raw disk sent without that switch is rejected by the provider too, not only by the CLI. A follower gets its own runtime's disk or its leader's volume size, whichever is larger, so a replica always has room for the leader's data. The size is the volume's ZFS refquota, set when the volume is created. Existing volumes keep their size: instances created before this have the 20 GiB host default. There is no in-place resize.

@@ -7,8 +7,8 @@ import (
 	"strings"
 )
 
-// DefaultEngineVersion is the PostgreSQL major version this plugin image ships.
-const DefaultEngineVersion = "16"
+// DefaultEngineVersion is the PostgreSQL version this plugin image ships.
+const DefaultEngineVersion = "16.16"
 
 // EngineVersion is the database engine version this plugin image installs.
 // ENGINE_VERSION is baked into the plugin app via flynn-plugin.json image_env.
@@ -30,15 +30,28 @@ func LogEngineVersion(w io.Writer) {
 // NeedsEngineUpgrade is true when the plugin image ships a different engine
 // than a known instance version. An empty installed version is not an upgrade:
 // the plugin has not reported what that instance is running yet.
-// SameEngineVersion is true when both sides are empty or they match.
-// Followers require this; a mismatch is an upgrade, not a streaming replica.
+// SameEngineVersion is true when a and b are releases of one major version, or
+// when one of them is unknown. Followers require this: the patch releases of a
+// major version stream to each other and share the data directory, another
+// major version is an upgrade. Images before DATA-42 recorded only the major
+// version.
 func SameEngineVersion(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return true
+	a, _, _ = strings.Cut(strings.TrimSpace(a), ".")
+	b, _, _ = strings.Cut(strings.TrimSpace(b), ".")
+	return a == "" || b == "" || a == b
+}
+
+// SetEngineVersion records the engine version a resource (id or app) runs
+// after its image was refreshed in place.
+func (s *Store) SetEngineVersion(idOrApp, v string) {
+	if s == nil {
+		return
 	}
-	return a == b
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inst := s.lookupLocked(idOrApp); inst != nil {
+		inst.EngineVersion = strings.TrimSpace(v)
+	}
 }
 
 func NeedsEngineUpgrade(installed, available string) bool {
