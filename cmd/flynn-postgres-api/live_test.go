@@ -348,37 +348,6 @@ func TestStartIsolatedInstanceScalesWithoutWaitingForJobUp(t *testing.T) {
 	}
 }
 
-type hangAppDeleter struct {
-	started chan struct{}
-	block   chan struct{}
-}
-
-func (h hangAppDeleter) DeleteApp(string) (*ct.AppDeletion, error) {
-	close(h.started)
-	<-h.block
-	return &ct.AppDeletion{}, nil
-}
-
-func TestStartIsolatedAppDeletionReturnsBeforeTeardown(t *testing.T) {
-	d := hangAppDeleter{started: make(chan struct{}), block: make(chan struct{})}
-	done := make(chan struct{})
-	go func() {
-		startIsolatedAppDeletion(d, "pg-shop")
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("resource delete waited for app teardown")
-	}
-	select {
-	case <-d.started:
-	case <-time.After(time.Second):
-		t.Fatal("DeleteApp was not started")
-	}
-	close(d.block)
-}
-
 func TestStartIsolatedFollowerDoesNotWaitForDiscoverd(t *testing.T) {
 	ctrl := &fakeInstanceControl{}
 	waited := false

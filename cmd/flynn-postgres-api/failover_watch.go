@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -360,8 +361,11 @@ func (h *handler) startFailoverWork(term *failoverTerm) {
 	h.startFollowerChecks(term, target)
 	// A new copy is in no resource until it has caught up, and the reaper would
 	// take it for one that nothing uses.
-	if len(h.copies) == 0 && h.reapDue() {
+	if len(h.copies) == 0 && h.reapDue(&h.lastReap) {
 		h.work.start(term.ctx, h.checks, []string{"reap"}, h.reapOrphanInstances)
+	}
+	if h.reapDue(&h.lastFence) {
+		h.work.start(term.ctx, h.checks, []string{"fence"}, h.fenceRetired)
 	}
 }
 
@@ -377,9 +381,57 @@ func (h *handler) startFollowerChecks(term *failoverTerm, target map[string]bool
 	}
 }
 
-func (h *handler) reapDue() bool {
-	last, now := h.lastReap.Load(), h.now().UnixNano()
-	return now-last >= int64(reapEvery) && h.lastReap.CompareAndSwap(last, now)
+func (h *handler) reapDue(at *atomic.Int64) bool {
+	last, now := at.Load(), h.now().UnixNano()
+	return now-last >= int64(reapEvery) && at.CompareAndSwap(last, now)
+}
+
+// fenceRetired stops every retired primary that still runs or whose formation
+// asks for a job. A failover used to scale only the current release to 0, so an
+// older one could start a second primary when its host came back (NEW-130).
+func (h *handler) fenceRetired(t *workTask) {
+	if h.client == nil {
+		return
+	}
+	all, err := h.liveInstances()
+	if err != nil {
+		h.logFailover("list the retired primaries", "err", err)
+		return
+	}
+	for _, l := range all {
+		if l.Role != postgres.RoleDeposed {
+			continue
+		}
+		ids, err := h.releasesInUse(l.App)
+		if err == nil && len(ids) > 0 {
+			err = h.fenceOneRetired(t, l.Instance)
+		}
+		if err != nil {
+			h.logFailover("stop a retired primary", "app", l.App, "err", err)
+		}
+	}
+}
+
+func (h *handler) fenceOneRetired(t *workTask, inst *postgres.Instance) error {
+	check, release, err := h.claimRemoval(inst) // also refuses while a switch is stored
+	if err != nil {
+		return err
+	}
+	defer release()
+	// A promote that was undone since the list was read made it the primary
+	// again.
+	rel, err := h.instanceRelease(inst)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_ROLE"]), string(postgres.RoleDeposed)) {
+		return err
+	}
+	if err := errors.Join(check(), t.mayChange()); err != nil {
+		return err
+	}
+	if err := h.fenceIsolatedApp(inst.App); err != nil {
+		return err
+	}
+	h.logFailover("stopped a retired primary that could start again", "app", inst.App)
+	return nil
 }
 
 // retargetFollowerJobs restamps each user follower of primary and restarts

@@ -202,8 +202,10 @@ discoverd name instead of step 5, so `DATABASE_URL`
 restarted against it, and a replacement replica is created. When a follower is
 replaced, only the apps attached to that follower move to the replacement,
 never apps on a name its primary serves. The retired old
-primary stays stopped with its volume (role `deposed`); destroying its
-resource (the one that first had `DATABASE_URL`) deletes it.
+primary stays stopped with its volume (role `deposed`). It goes with its own
+resource (the one that first had `DATABASE_URL`) or with the primary that
+replaced it, whichever is destroyed first; see
+[Destroy](#destroy-after-a-promote-or-an-upgrade).
 
 `--force` goes on without the proof of steps 1 and 2: writes the follower has
 not received are lost, and the plugin logs that. It is for a primary that is
@@ -259,7 +261,30 @@ the first three also read its followers from the controller. So they give the
 same answer on both processes. If the controller does not answer, they fail
 with a retryable 503 and change nothing. A destroyed follower stops blocking its
 leader at once, while the controller still deletes its app. The failover check
-brings the lists of both processes up to date every 5 seconds.
+brings the lists of both processes up to date every 5 seconds. Once a minute the
+lease holder also stops a retired primary that still has a job or a formation on
+any of its releases, so a host that comes back does not start it as a second
+primary.
+
+### Destroy after a promote or an upgrade
+
+After a promote or a failover two resources can need one instance: its own, and
+the one of the old primary whose apps or name it took over. The instance goes
+with the last of them. Until then a destroyed resource is noted on the instance's
+app (`flynn-destroyed-resources`). A DELETE that is sent again counts once. When
+the note cannot be saved, or an instance cannot be marked, the destroy fails with
+a retryable 503 and deletes nothing. The dashboard's Remove takes a follower only:
+it refuses an instance that was promoted since the page was loaded.
+
+Destroying an instance also deletes the primaries that it retired in promotes,
+the ones that those retired, and what upgrades of any of them put aside
+(`<name>-retired1`), the oldest first: the controller does not delete an instance
+that another one's release still names. A platform replica goes with its primary;
+any other follower keeps it, and the destroy is refused. The instance's app gets
+the metadata `flynn-postgres-deleting`, and from then on no request finds it.
+When it is still there after 10 minutes, the watch asks the controller again,
+also for the retired primaries of a database that an older version of the plugin
+destroyed.
 
 `pg:unfollow` restarts the follower as a standalone writable copy (no
 `standby.signal`, no `primary_conninfo`), checks it accepts a write, and only
@@ -292,7 +317,8 @@ can use them. The upgrade does not replace a follower that you unfollow or
 destroy meanwhile, and keeps an unfollowed copy with its writes. When you
 promote one, or a failover goes to one, the upgrade stops there: the task fails
 and says to run `pg:upgrade` for that instance, which can still be on the image
-from before.
+from before. Until a new follower has its place the old one stays what a failover
+promotes.
 
 ### When a switch stops in the middle
 

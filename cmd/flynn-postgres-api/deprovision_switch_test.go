@@ -65,7 +65,7 @@ func TestDeprovisionWaitsForASwitch(t *testing.T) {
 		if a, err := rig.ctl.GetApp(inst.App); err == nil && !instanceDeleting(a) {
 			t.Fatalf("%s: the app is still there", target)
 		}
-		if _, release, err = rig.otherProcess().claim(leader.App, fol.App); err != nil {
+		if _, release, err = rig.otherProcess().lock(leader.App, fol.App); err != nil {
 			t.Fatalf("%s: the lock stays: %v", target, err)
 		}
 		release()

@@ -105,6 +105,13 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 	if err != nil {
 		return nil, nil, err
 	}
+	for _, name := range apps {
+		// This process can know it from before another one destroyed it.
+		if app, err := h.client.GetApp(name); err == nil && instanceDeleting(app) {
+			unlock()
+			return nil, nil, fmt.Errorf("%s is being removed; nothing was changed", name)
+		}
+	}
 	unmark := h.markSwitching(apps...)
 	// Once: later the mark can be that of another change.
 	return check, sync.OnceFunc(func() {
@@ -158,19 +165,19 @@ func (h *handler) lock(apps ...string) (check func() error, release func(), err 
 // claimRemoval keeps every switch away from inst until release, so that nobody
 // removes the copy that a switch goes to, or comes back to. It refuses during a
 // switch, also during one that is only stored.
-func (h *handler) claimRemoval(inst *postgres.Instance) (release func(), err error) {
+func (h *handler) claimRemoval(inst *postgres.Instance) (check func() error, release func(), err error) {
 	if !h.live() || h.client == nil || strings.TrimSpace(inst.App) == "" {
-		return func() {}, nil
+		return func() error { return nil }, func() {}, nil
 	}
-	_, release, err = h.lock(inst.App)
+	check, release, err = h.lock(inst.App)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := h.refuseStored(inst.App); err != nil {
 		release()
-		return nil, err
+		return nil, nil, err
 	}
-	return release, nil
+	return check, release, nil
 }
 
 // refuseStored returns an error while a switch of name is stored.
@@ -377,7 +384,7 @@ func (h *handler) followsOrDid(app *ct.App, leader *postgres.Instance) (bool, er
 			return false
 		}
 		inst := postgres.InstanceFromEnv(app.ID, "", cloneEnv(rel.Env)) // It may have the name of a retired app.
-		return inst != nil && liveInstance{inst}.follows(leader)
+		return inst != nil && liveInstance{Instance: inst}.follows(leader)
 	}), nil
 }
 

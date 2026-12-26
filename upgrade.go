@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -408,6 +409,7 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 	}
 	newPrimary, previous := promo.Promoted, promo.PreviousLeader
 	s.succeed(previous, newPrimary)
+	s.keepFollowers(oldFollowers, previous, newPrimary)
 	defer s.Forget(previous.ID)
 	// The new primary serves. A failure from here on does not stop the rest.
 	var errs []error
@@ -454,36 +456,20 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 
 // replaceUpgradeFollower creates a follower of the new primary for old, a
 // follower as it was before the upgrade. When it fails old stays.
-func (s *Store) replaceUpgradeFollower(ctx context.Context, old, primary *Instance, runtime string, opts UpgradeOptions, res *UpgradeResult) (err error) {
+func (s *Store) replaceUpgradeFollower(ctx context.Context, old, primary *Instance, runtime string, opts UpgradeOptions, res *UpgradeResult) error {
 	primaryID := primary.ID
 	if opts.Replaceable != nil {
 		if err := opts.Replaceable(old, primary); err != nil {
 			return err
 		}
 	}
-	// A primary has one failover target. old gives this up for its
-	// replacement, and gets it back when there is none.
-	setFailover := func(auto, platform bool) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if cur := s.lookupLocked(old.ID); cur != nil && cur.Role == RoleFollower {
-			cur.AutoFailover, cur.PlatformReplica = auto, platform
-			cur.LeaderID = primaryID
-			s.linkFollowerLocked(cur)
-		}
-	}
-	setFailover(false, false)
-	defer func() {
-		if err != nil && !errors.Is(err, ErrFollowerLeft) && !errors.Is(err, ErrPrimaryLeft) {
-			setFailover(old.AutoFailover, old.PlatformReplica)
-		}
-	}()
 	nf, _, err := s.ProvisionTrusted(ProvisionRequest{
 		Follow:          primaryID,
 		Mode:            ModeStreaming,
 		Runtime:         firstNonEmpty(runtime, old.Runtime),
 		AutoFailover:    old.AutoFailover,
 		PlatformReplica: old.PlatformReplica,
+		Replaces:        old.ID,
 		Tenant:          old.Tenant,
 		ReaderUser:      old.ReaderUser,
 		ReaderPassword:  old.ReaderPassword,
@@ -562,6 +548,21 @@ func (s *Store) succeed(previous, next *Instance) {
 	}
 	next.Attachments = append([]Attachment(nil), cur.Attachments...)
 	next.ReplicaPending, next.ServiceAlias = cur.ReplicaPending, cur.ServiceAlias
+}
+
+// keepFollowers makes the followers that the old primary had those of the new
+// one. Until its copy is ready each stays what it was, also a failover target.
+func (s *Store) keepFollowers(followers []*Instance, from, to *Instance) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, old := range followers {
+		cur := s.lookupLocked(old.ID)
+		if cur == nil || cur.Role != RoleFollower || !slices.Contains([]string{from.ID, from.App, to.ID, to.App}, cur.LeaderID) {
+			continue
+		}
+		cur.LeaderID, cur.AutoFailover, cur.PlatformReplica = to.ID, old.AutoFailover, old.PlatformReplica
+		s.linkFollowerLocked(cur)
+	}
 }
 
 // dropUpgradeFollower removes a replica this upgrade created and did not

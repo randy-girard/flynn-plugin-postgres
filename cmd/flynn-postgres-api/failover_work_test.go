@@ -189,8 +189,9 @@ func TestFailoverTickNotBlockedByFollowerReplace(t *testing.T) {
 			if name == "another primary" {
 				leader = rig.addPrimary("shop-c")
 			} else {
-				_ = rig.store.SetAutoFailover(broken.ID, false)
-				ctl.releases[ctl.current[broken.App]].Env[postgres.EnvAutoFailover] = ""
+				env := ctl.releases[ctl.current[broken.App]].Env
+				env[postgres.EnvAutoFailover] = ""
+				rig.store.Refresh(postgres.InstanceFromEnv(broken.ID, broken.App, env))
 			}
 			target = rig.addFollower(leader, true)
 			started, finish := rig.slowCopies(leader, broken, target)
@@ -583,5 +584,32 @@ func TestReaperStopsAfterLeaseLoss(t *testing.T) {
 	waitForWork(rig.h)
 	if ops := rig.opsWith("delete "); len(ops) != 1 {
 		t.Fatalf("%v, want only the deletion that ran when the lease was lost (%s)", ops, fol.App)
+	}
+}
+
+// While an upgrade copies the replacement of a follower, that follower stays
+// what a failover promotes, also in the process that upgrades.
+func TestAnUpgradeDoesNotHoldUpAFailover(t *testing.T) {
+	for _, upgrades := range []bool{true, false} {
+		rig, two, leader, fol, nf, finish := upgradeAtReplacement(t, true)
+		if !upgrades {
+			rig.h = two
+		}
+		rig.h.sampleFailoverPrimaries()
+		newWatchRig(t, rig)
+		killPrimary(rig, leader)
+		role := func(app string) string {
+			rel, err := rig.ctl.GetAppRelease(app)
+			if err != nil {
+				return "" // The copy has none yet.
+			}
+			return rel.Env["FLYNN_POSTGRES_ROLE"]
+		}
+		for end := time.Now().Add(5 * time.Second); role(fol.App) != "primary" && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		}
+		if role(fol.App) != "primary" || role(nf) == "primary" {
+			t.Errorf("the upgrading process has the lease %v: the follower is a %s and its unfinished copy a %s", upgrades, role(fol.App), role(nf))
+		}
+		finish()
 	}
 }

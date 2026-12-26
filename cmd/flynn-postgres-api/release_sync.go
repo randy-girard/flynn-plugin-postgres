@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -32,7 +33,10 @@ func isReplica(inst *postgres.Instance) bool {
 
 // liveInstance is an instance as its release has it. This process's store may
 // not have it, or have it differently.
-type liveInstance struct{ *postgres.Instance }
+type liveInstance struct {
+	*postgres.Instance
+	deleting bool
+}
 
 // follows reports whether l's release names inst as the instance it follows,
 // or was replaced by.
@@ -43,13 +47,19 @@ func (l liveInstance) follows(inst *postgres.Instance) bool {
 // liveInstances is every instance app's release. One that cannot be read
 // fails it: it may be the one the caller looks for.
 func (h *handler) liveInstances() ([]liveInstance, error) {
+	all, err := h.everyInstance()
+	return slices.DeleteFunc(all, func(l liveInstance) bool { return l.deleting }), err
+}
+
+// everyInstance is liveInstances and the ones that are being deleted.
+func (h *handler) everyInstance() ([]liveInstance, error) {
 	apps, err := h.client.AppList()
 	if err != nil {
 		return nil, err
 	}
 	var out []liveInstance
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) || instanceDeleting(app) {
+		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
 			continue
 		}
 		rel, err := h.client.GetAppRelease(app.ID)
@@ -61,7 +71,7 @@ func (h *handler) liveInstances() ([]liveInstance, error) {
 		}
 		if inst := postgres.InstanceFromEnv(app.ID, app.Name, cloneEnv(rel.Env)); inst != nil {
 			inst.App = app.Name
-			out = append(out, liveInstance{inst})
+			out = append(out, liveInstance{inst, instanceDeleting(app)})
 		}
 	}
 	return out, nil
@@ -89,7 +99,7 @@ func (h *handler) reviveHalfRetired(fol, leader *postgres.Instance, opts promote
 	if err != nil {
 		return fmt.Errorf("%w; nothing was changed", err)
 	}
-	l := liveInstance{postgres.InstanceFromEnv(leader.ID, leader.App, cloneEnv(rel.Env))}
+	l := liveInstance{Instance: postgres.InstanceFromEnv(leader.ID, leader.App, cloneEnv(rel.Env))}
 	if l.Instance == nil || l.Role != postgres.RoleDeposed || !l.follows(fol) {
 		*leader = *h.refreshFrom(leader, rel)
 		return nil

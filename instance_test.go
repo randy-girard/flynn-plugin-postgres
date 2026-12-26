@@ -874,16 +874,6 @@ func TestAdoptLinksFollowerToLeader(t *testing.T) {
 	if len(names) != 1 || names[0] != "postgresql-valley-30620" {
 		t.Fatalf("followers=%v", names)
 	}
-	if err := s.SetAutoFailover(got.ID, false); err != nil {
-		t.Fatal(err)
-	}
-	fol, err := s.Get(got.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fol.AutoFailover {
-		t.Fatal("SetAutoFailover(false) must stick")
-	}
 }
 
 func TestUnattachedInstanceIsVisibleAsItsOwnApp(t *testing.T) {
@@ -978,5 +968,49 @@ func TestProvisionUnattachedFollowUsesAccountOwns(t *testing.T) {
 	}
 	if inst.Role != RoleFollower || inst.LeaderID != "lead" {
 		t.Fatalf("not a follower: %+v", inst)
+	}
+}
+
+// A copy takes the place of a failover target, and can break before it has it.
+// Then the next copy takes the copy's place, and all three are targets.
+func TestReplacementsAreFailoverTargetsToo(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	follow := func(to *Instance, auto bool, place string) (*Instance, error) {
+		fol, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: to.ID, AutoFailover: auto, Replaces: place})
+		return fol, err
+	}
+	place := ""
+	for range 3 {
+		fol, err := follow(leader, true, place)
+		if err != nil {
+			t.Fatal(err)
+		}
+		place = fol.ID
+	}
+	plain, err := follow(leader, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := follow(other, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		to    *Instance
+		place string
+	}{{leader, ""}, {leader, plain.ID}, {other, place}} {
+		if _, err := follow(c.to, true, c.place); !errors.Is(err, ErrAutoFailoverExists) {
+			t.Errorf("a second target in the place of %q: %v", c.place, err)
+		}
+	}
+	if got, err := s.Unfollow(place); err != nil || got.AutoFailover {
+		t.Errorf("an unfollowed instance is still a failover target: %+v %v", got, err)
 	}
 }

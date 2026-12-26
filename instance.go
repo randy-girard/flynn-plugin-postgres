@@ -209,6 +209,9 @@ type ProvisionRequest struct {
 	ForUpgrade      bool
 	AutoFailover    bool
 	PlatformReplica bool
+	// Replaces is the failover target whose place the new one takes. Both are
+	// targets until it is gone: the copy can take long.
+	Replaces string
 	// ReaderUser and ReaderPassword, when set, are kept as the follower's
 	// login instead of a new one: a replacement follower inherits the login
 	// its predecessor's tenants already use.
@@ -367,10 +370,11 @@ func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, 
 	if req.PlatformReplica && leader == nil {
 		return nil, nil, ErrAutoFailoverFollow
 	}
-	if req.AutoFailover && autoFailoverFollowerLocked(s, leader) != nil {
+	replaces := s.isTargetOf(req.Replaces, leader)
+	if req.AutoFailover && autoFailoverFollowerLocked(s, leader) != nil && !replaces {
 		return nil, nil, ErrAutoFailoverExists
 	}
-	if req.PlatformReplica && platformReplicaLocked(s, leader) != nil {
+	if req.PlatformReplica && platformReplicaLocked(s, leader) != nil && !replaces {
 		return nil, nil, ErrPlatformReplicaExists
 	}
 
@@ -1145,9 +1149,7 @@ func (s *Store) promote(id string, keepService, retire bool) (*PromoteResult, er
 		newURL := fol.appURL()
 		for i := range leader.Attachments {
 			leader.Attachments[i].URL = newURL
-			for k := range leader.Attachments[i].Env {
-				leader.Attachments[i].Env[k] = newURL
-			}
+			leader.Attachments[i].Env = envTo(leader.Attachments[i].Env, newURL)
 			rewritten = append(rewritten, leader.Attachments[i])
 		}
 	} else if name := leader.StableService(); name != "" {
@@ -1199,6 +1201,7 @@ func (s *Store) Unfollow(id string) (*Instance, error) {
 	fol.LeaderID = ""
 	fol.Mode = ""
 	fol.LagBytes = 0
+	fol.AutoFailover, fol.PlatformReplica = false, false
 	return fol.snapshot(), nil
 }
 
@@ -1293,9 +1296,7 @@ func (s *Store) attachLocked(inst *Instance, app, as string, newProvision bool) 
 		if inst.Attachments[i].App == app {
 			url := inst.attachURL()
 			inst.Attachments[i].URL = url
-			for k := range inst.Attachments[i].Env {
-				inst.Attachments[i].Env[k] = url
-			}
+			inst.Attachments[i].Env = envTo(inst.Attachments[i].Env, url)
 			if len(inst.Attachments[i].Env) > 0 {
 				return cloneEnv(inst.Attachments[i].Env)
 			}
@@ -1665,6 +1666,16 @@ func removeFollowerRef(ids []string, fol *Instance) []string {
 			continue
 		}
 		out = append(out, cur)
+	}
+	return out
+}
+
+// envTo is the keys of env with the value url. The snapshots of an instance
+// share env, so it stays as it is.
+func envTo(env map[string]string, url string) map[string]string {
+	out := make(map[string]string, len(env))
+	for k := range env {
+		out[k] = url
 	}
 	return out
 }

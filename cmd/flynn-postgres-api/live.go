@@ -38,7 +38,7 @@ func loadLivePostgresDepth(c appReleaseClient, name string, depth int) *postgres
 		return nil
 	}
 	app, err := c.GetApp(name)
-	if err != nil || app == nil {
+	if err != nil || app == nil || instanceDeleting(app) {
 		return nil
 	}
 	rel, err := c.GetAppRelease(app.ID)
@@ -237,23 +237,6 @@ var peekDiscoverdInstances = func(service string) bool {
 	}
 	insts, err := postgres.NewDiscoverdClient().Service(service).Instances()
 	return err == nil && len(insts) > 0
-}
-
-type appDeleter interface {
-	DeleteApp(string) (*ct.AppDeletion, error)
-}
-
-// startIsolatedAppDeletion enqueues controller app_deletion and returns.
-// Client.DeleteApp waits up to 60s for EventTypeAppDeletion; resource:remove
-// must not block on that teardown.
-func startIsolatedAppDeletion(c appDeleter, name string) {
-	name = strings.TrimSpace(name)
-	if c == nil || name == "" {
-		return
-	}
-	go func() {
-		_, _ = c.DeleteApp(name)
-	}()
 }
 
 // copyClusterDiscoverdEnv copies discoverd address/key from the plugin API
@@ -729,7 +712,7 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
 			continue
 		}
-		if app.Meta["flynn-plugin"] == "true" {
+		if app.Meta["flynn-plugin"] == "true" || instanceDeleting(app) {
 			continue
 		}
 		rel := releases[app.ID]
@@ -804,6 +787,9 @@ func (h *handler) reapOrphanInstances(t *workTask) {
 	retired, rerr := reaper.Reap(c)
 	deleted = append(deleted, retired...)
 	err = errors.Join(err, rerr)
+	if t.mayChange() == nil {
+		err = errors.Join(err, h.redeleteInstances())
+	}
 	if h.log != nil {
 		if err != nil {
 			h.log.Error("reap orphan postgres apps", "err", err, "deleted", len(deleted))

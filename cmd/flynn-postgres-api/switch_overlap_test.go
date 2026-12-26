@@ -118,7 +118,7 @@ func TestUpgradeLeavesAFollowerThatIsNoneAnyMore(t *testing.T) {
 				verb, _, _ := strings.Cut(what, " ")
 				rec := api.post("/databases/"+fol.App+"/"+verb, "{}")
 				if verb == "destroy" {
-					rec = api.del("/databases?id=/databases/" + fol.App)
+					rec = api.del("/databases?id=/databases/" + fol.ID)
 				}
 				if rec.Code != http.StatusOK {
 					t.Fatalf("%s: %d %s", what, rec.Code, rec.Body)
@@ -720,6 +720,7 @@ func TestDeprovisionReadsTheRoleUnderTheLock(t *testing.T) {
 	rig, two, leader, fol := overlapRig(t, false)
 	third := rig.addFollower(leader, false)
 	rig.ctl.apps[third.App].Meta = map[string]string{"flynn-system-app": "true"}
+	rig.ctl.resources = rig.ctl.resources[1:] // no other one keeps the instance
 	reads := 0
 	rig.h.client = &readHook{promoteCtl: rig.ctl, app: fol.App, do: func() {
 		if reads++; reads == 1 {
@@ -728,7 +729,7 @@ func TestDeprovisionReadsTheRoleUnderTheLock(t *testing.T) {
 			}
 		}
 	}}
-	rec := rig.del("/databases?id=/databases/" + fol.App)
+	rec := rig.del("/databases?id=/databases/" + fol.ID)
 	if _, err := rig.ctl.GetApp(fol.App); err != nil || rec.Code == http.StatusOK {
 		t.Fatalf("removed the primary of %s: %d %s", third.App, rec.Code, rec.Body)
 	}

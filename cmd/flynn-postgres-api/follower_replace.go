@@ -214,9 +214,6 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 			return err
 		}
 	} else {
-		// After an API restart old has it again, from its release. The primary
-		// takes one such follower, so nf could not be replaced itself.
-		_ = h.store.SetAutoFailover(old.ID, false)
 		if !h.followerStreaming(nf) {
 			return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
 		}
@@ -235,7 +232,7 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 		}
 		if named, listErr := h.startedReplacement(old, primary); listErr == nil && named == nil {
 			// Nothing moved, so no later try would find nf.
-			h.dropReplacement(old, nf)
+			h.dropReplacement(nf)
 		}
 		return err
 	}
@@ -334,14 +331,13 @@ func (h *handler) startedReplacement(old, primary *postgres.Instance) (*postgres
 // startReplacement starts a replica of primary that can take over from old,
 // and waits until it has caught up.
 func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance) (*postgres.Instance, error) {
-	auto := old.AutoFailover
-	_ = h.store.SetAutoFailover(old.ID, false)
 	nf, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
 		Starting:     true,
 		Follow:       firstNonEmptyLocal(primary.ID, primary.App),
 		Mode:         postgres.ModeStreaming,
 		Runtime:      old.Runtime,
-		AutoFailover: auto,
+		AutoFailover: old.AutoFailover,
+		Replaces:     old.ID,
 		Tenant:       firstNonEmptyLocal(old.Tenant, primary.Tenant, primary.App),
 		// cutoverAttachedApps rewrites only the host; the old follower's
 		// tenants keep authenticating with the same reader login.
@@ -349,7 +345,6 @@ func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance)
 		ReaderPassword: old.ReaderPassword,
 	})
 	if err != nil {
-		_ = h.store.SetAutoFailover(old.ID, auto)
 		return nil, err
 	}
 	h.replacing.Store(nf.App, joining)
@@ -367,17 +362,16 @@ func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance)
 		}
 	}
 	if err != nil {
-		h.dropReplacement(old, nf)
+		h.dropReplacement(nf)
 		return nil, err
 	}
 	return nf, nil
 }
 
-func (h *handler) dropReplacement(old, nf *postgres.Instance) {
+func (h *handler) dropReplacement(nf *postgres.Instance) {
 	h.replacing.Delete(nf.App)
 	_ = h.afterDrop()(nf)
 	h.store.Forget(nf.ID)
-	_ = h.store.SetAutoFailover(old.ID, nf.AutoFailover)
 }
 
 func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance) {

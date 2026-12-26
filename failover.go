@@ -49,16 +49,11 @@ func (s *Store) ConvertDeposedToFollower(deposedID, primaryID string) (*Instance
 	return old.snapshot(), nil
 }
 
-// SetAutoFailover sets whether this instance is the HA replica of its leader.
-func (s *Store) SetAutoFailover(id string, auto bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	inst := s.lookupLocked(id)
-	if inst == nil {
-		return ErrNotFound
-	}
-	inst.AutoFailover = auto
-	return nil
+// isTargetOf is whether the instance ref is a failover target of leader. A copy
+// that takes its place is one more until it is gone: that can take long.
+func (s *Store) isTargetOf(ref string, leader *Instance) bool {
+	cur := s.lookupLocked(ref)
+	return cur != nil && cur.Role == RoleFollower && (cur.LeaderID == leader.ID || cur.LeaderID == leader.App) && (cur.AutoFailover || cur.PlatformReplica)
 }
 
 // SetReplicaPending records that the primary still needs an auto-failover replica.

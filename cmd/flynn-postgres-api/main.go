@@ -139,7 +139,7 @@ type handler struct {
 	// replacing holds the apps of a follower that is being replaced (value
 	// leaving) and of the new one (value joining).
 	replacing    sync.Map
-	releases     instanceReleases
+	releases     pluginkit.Releases
 	availability func() (string, error)
 	// work runs what the failover watch does. checks is for work that takes
 	// seconds, promotes for failovers, copies for new replicas.
@@ -148,6 +148,7 @@ type handler struct {
 	promotes     workSlots
 	copies       workSlots
 	lastReap     atomic.Int64
+	lastFence    atomic.Int64
 	jobs         func(string) ([]*ct.Job, error)
 	formations   func(string) ([]*ct.Formation, error)
 	scaleRelease func(app, release string, opts ct.ScaleOptions) error
@@ -314,77 +315,22 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 		return
 	}
 	known := h.store.Known(id)
-	inst, err := h.refreshInstance(id)
+	inst, err := h.instanceToRemove(id)
 	if errors.Is(err, postgres.ErrNotFound) {
-		if known != nil {
-			// Its app is gone already. Its login on the leader may not be.
-			inst, err = known, nil
-		} else if postgres.IsolatedInstanceApp(id) {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
+		// Its app is gone already. Its login on the leader may not be.
+		inst, err = known, nil
 	}
+	found := false
 	if err == nil {
-		var release func()
-		if release, err = h.claimRemoval(inst); err == nil {
-			defer release()
-			// A promote can have ended before this had the lock.
-			now, readErr := h.refreshInstance(id)
-			if readErr == nil {
-				inst = now
-			} else if !errors.Is(readErr, postgres.ErrNotFound) {
-				err = readErr
-			}
-		}
+		found, err = h.destroyResource(id, inst)
 	}
-	var names []string
-	if err == nil {
-		names, err = h.refreshFollowers(inst)
+	if err == nil && !found && !postgres.IsolatedInstanceApp(id) {
+		// The controller asks again with the name of the instance.
+		err = postgres.ErrNotFound
 	}
 	if err != nil {
 		writeAPIError(w, err)
 		return
-	}
-	platform := map[string]bool{}
-	if h.store != nil {
-		for _, fol := range h.store.PlatformReplicas() {
-			if fol != nil && (fol.LeaderID == inst.ID || fol.LeaderID == inst.App) && fol.App != "" {
-				platform[fol.App] = true
-			}
-		}
-	}
-	if err := postgres.CanDeleteResource(inst, postgres.UserFollowerNames(names, platform)); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	for name := range platform {
-		if h.live() && h.client != nil {
-			h.deleteInstanceApp(name)
-		}
-		if h.store != nil {
-			h.store.Forget(name)
-		}
-	}
-	if h.live() && h.client != nil && strings.TrimSpace(inst.App) != "" {
-		h.deleteResourceBackups(id, inst.App)
-		if inst.Role == postgres.RoleFollower && inst.LeaderID != "" {
-			if leader, err := h.store.Get(inst.LeaderID); err == nil {
-				h.dropFollowerReader(inst, leader)
-			}
-		}
-		h.deleteInstanceApp(inst.App)
-		h.dropRetired(inst.App)
-	}
-	h.store.Forget(inst.ID)
-	if inst.Role == postgres.RoleFollower {
-		h.emitFollowerRemoved(inst, "reason=deleted")
-		if inst.AutoFailover && strings.TrimSpace(inst.LeaderID) != "" {
-			// Destroying the auto-failover replica turns auto-failover off
-			// for its primary: the watch must not make another (DATA-56).
-			if leader, err := h.store.Get(inst.LeaderID); err == nil && leader != nil {
-				h.clearReplicaPending(leader.ID)
-			}
-		}
 	}
 	w.WriteHeader(http.StatusOK)
 }

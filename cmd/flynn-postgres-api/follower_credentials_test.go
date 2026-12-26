@@ -318,6 +318,7 @@ func TestDeprovisionFollowerDropsReader(t *testing.T) {
 	store := postgres.NewStore()
 	h := newHandler(store)
 	h.client = ctl
+	h.backupResources = func() ([]*ct.Resource, error) { return nil, nil }
 	(&promoteRig{records: &fakerecords.Records{}, discoverd: &pluginkittest.Discoverd{}}).connect(h, "10.0.0.1:3000")
 	h.imageID = "00000000-0000-0000-0000-0000000000aa"
 	leader, _, err := store.Provision(postgres.ProvisionRequest{App: "web"})

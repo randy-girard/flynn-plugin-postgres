@@ -21,11 +21,13 @@ import (
 // killPrimary stops the leader the way a lost host does: no job left.
 func killPrimary(rig *promoteRig, leader *postgres.Instance) {
 	rig.ctl.mu.Lock()
-	for id := range rig.ctl.scale[leader.App] {
-		rig.ctl.scale[leader.App][id] = 0
+	key := rig.ctl.key(leader.App)
+	scale := rig.ctl.scale[key]
+	for id := range scale {
+		scale[id] = 0
 	}
 	rig.ctl.mu.Unlock()
-	rig.node(leader.App).up = false
+	rig.node(key).up = false
 	rig.mu.Lock()
 	rig.ops = nil
 	rig.mu.Unlock()

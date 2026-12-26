@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"html"
@@ -1554,71 +1553,12 @@ func (h *handler) removeFollower(id string) error {
 	if h == nil || h.store == nil || id == "" {
 		return fmt.Errorf("choose a follower")
 	}
-	inst, err := h.store.Get(id)
-	if err != nil && !errors.Is(err, postgres.ErrNotFound) {
+	inst, err := h.instanceToRemove(id)
+	if err != nil {
 		return err
 	}
-	if inst != nil {
-		if !replicaCanBeRemoved(string(inst.Role)) {
-			return fmt.Errorf("only a follower can be removed this way")
-		}
-		if err := postgres.CanDeleteResource(inst, h.followerApps(inst)); err != nil {
-			return err
-		}
-		h.deleteIsolatedReplica(inst)
-		h.store.Forget(inst.ID)
-		h.emitFollowerRemoved(inst, "reason=deleted")
-		return nil
-	}
-	if h.client == nil || !postgres.IsolatedInstanceApp(id) {
-		return postgres.ErrNotFound
-	}
-	rel, relErr := h.client.GetAppRelease(id)
-	if relErr != nil || rel == nil || !envIsRemovableReplica(rel.Env, []string{"FLYNN_POSTGRES_ROLE", "POSTGRES_ROLE"}, "FLYNN_POSTGRES_LEADER") {
-		if relErr != nil || rel == nil {
-			return postgres.ErrNotFound
-		}
-		return fmt.Errorf("only a follower can be removed this way")
-	}
-	h.deleteInstanceApp(id)
-	return nil
-}
-
-func (h *handler) deleteIsolatedReplica(inst *postgres.Instance) {
-	if h == nil || h.client == nil || inst == nil {
-		return
-	}
-	name := strings.TrimSpace(inst.App)
-	if name == "" {
-		name = strings.TrimSpace(inst.ID)
-	}
-	if name == "" {
-		return
-	}
-	h.deleteInstanceApp(name)
-}
-
-func replicaCanBeRemoved(role string) bool {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "follower", "deposed":
-		return true
-	default:
-		return false
-	}
-}
-
-func envIsRemovableReplica(env map[string]string, roleKeys []string, leaderKey string) bool {
-	if len(env) == 0 {
-		return false
-	}
-	for _, key := range roleKeys {
-		role := strings.ToLower(strings.TrimSpace(env[key]))
-		if role == "" {
-			continue
-		}
-		return role == "follower" || role == "deposed"
-	}
-	return strings.TrimSpace(env[leaderKey]) != ""
+	_, err = h.removeInstance(inst, nil, nil, false)
+	return err
 }
 
 func (h *handler) dashFollowablePrimaries(insts []*postgres.Instance) []*postgres.Instance {

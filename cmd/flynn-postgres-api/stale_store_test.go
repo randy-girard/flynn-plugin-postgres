@@ -372,9 +372,8 @@ func TestFollowerListReadsAReleaseOnce(t *testing.T) {
 	}
 }
 
-// While a follower is replaced its replacement is the auto-failover follower,
-// but its release still says that it is. The image refresh and the watch may
-// both want to replace it.
+// Until its replacement has its place a follower stays the auto-failover
+// follower. The image refresh and the watch may both want to replace it.
 func TestRequestsDuringAReplacementDoNotChangeTheStore(t *testing.T) {
 	rig, ctl, leader, fol := brokenFollowerRig(t)
 	ctl.failDeploy = nil
@@ -384,8 +383,8 @@ func TestRequestsDuringAReplacementDoNotChangeTheStore(t *testing.T) {
 		if seen++; seen > 1 {
 			return
 		}
-		if getInfo(t, rig.h, fol.App).AutoFailover {
-			t.Error("info turned auto-failover on again for the follower that is being replaced")
+		if !getInfo(t, rig.h, fol.App).AutoFailover {
+			t.Error("the follower that is being replaced is no failover target any more")
 		}
 		if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
 			t.Error(err)

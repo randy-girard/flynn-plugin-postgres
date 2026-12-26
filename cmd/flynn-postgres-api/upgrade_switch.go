@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
-	"github.com/randy-girard/flynn/pkg/datastoreguard"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
@@ -219,25 +218,4 @@ func (h *handler) refuseWritable(app string) error {
 		return fmt.Errorf("%s was promoted or unfollowed, so it stays", app)
 	}
 	return nil
-}
-
-// dropRetired deletes the old primaries that upgrades of app put aside. One
-// that an app still points at stays for the reaper.
-func (h *handler) dropRetired(app string) {
-	apps, err := retiredReaper.Of(h.client, app)
-	if err != nil {
-		if h.log != nil {
-			h.log.Error("list retired primaries", "app", app, "err", err)
-		}
-		return
-	}
-	for _, old := range apps {
-		if err := datastoreguard.RefuseIfReferenced(datastoreguard.NewControllerSource(h.client), old.Name); err != nil {
-			if h.log != nil {
-				h.log.Error("retired primary kept", "app", old.Name, "err", err)
-			}
-			continue
-		}
-		startIsolatedAppDeletion(h.client, old.Name)
-	}
 }

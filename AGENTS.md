@@ -18,8 +18,12 @@ stale: SQL against an instance uses the instance's own listing, not the store.
 Before a decision on an instance's role, leader, followers or login, read it
 with `refreshInstance` / `refreshFollowers` (`fresh.go`), not `store.Get`. They
 leave an instance alone while this process changes it (`changing`): a new
-long-running change must be visible there. Delete an instance app with
-`deleteInstanceApp`, which marks it for the other process.
+long-running change must be visible there. Delete an instance with
+`removeInstance` (`destroy.go`), which takes what it replaced along, in the order
+that the controller needs. More than one resource can need an instance after a
+promote or failover: a DELETE goes through `destroyResource`, which asks
+`pluginkit.AddOns` whether the instance goes too. Every app that goes is marked
+by `deleteInstanceApps`, so that the other process does not use it.
 Tenant resource env never carries `FLYNN_POSTGRES_PRIMARY_URL`.
 No in-place resize: pg:upgrade follows, waits, then promotes.
 Every role change (upgrade, promote, failover, unfollow, restart on the image),
