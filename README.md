@@ -84,13 +84,17 @@ ignores a caller-supplied `app` or `tenant`.
 Each follower gets its own login (`ro_<id>`, a name no other user can take),
 different from the leader's app role (platform replicas and the temporary `pg:upgrade` copy are never attached
 and have none). Apps attached to the follower get only that login in their `*_URL`. It
-can read every table and sequence in `public` (now and later ones the app role
-creates) and cannot write. Streaming replication copies the role table, so the
+can read every table and sequence in `public` that the app role or a user from
+the dashboard owns, now and later, and cannot write. Streaming replication copies the role table, so the
 plugin creates this role on the leader before the follower's base backup; it
 exists on both instances and is read-only on both. The grants cover the
 databases the leader has when you follow, read from the leader itself, so a
 database you dropped with plain SQL (`pg:psql -- -c 'DROP DATABASE ...'`) is
-skipped. If the leader is unreachable (for example right after it starts or a
+skipped. Databases and users that you create later in the dashboard are added
+at once. Those that you create with plain SQL, and those from before this
+change, are added by the next `pg:maintenance`. Other schemas are not covered:
+grant those yourself. If the follow fails, its login is dropped from the leader
+again. If the leader is unreachable (for example right after it starts or a
 network blip on its host), the plugin retries for up to 60 seconds, then fails
 `pg:follow` with a retryable 503 `service_unavailable`; run it again. The leader's app role stays
 the follower's instance login and its replication login, but only in the

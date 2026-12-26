@@ -256,7 +256,7 @@ func grantFollowerReaders(ctx context.Context, connURL, database string) error {
 		if err != nil {
 			return err
 		}
-		cmd, err := postgres.PsqlStatement(connURL, database, "-c", connect, "-c", read)
+		cmd, err := postgres.PsqlStatement(connURL, database, "-c", connect, "-c", read, "-c", postgres.FollowerReaderOwnersSQL())
 		if err != nil {
 			return err
 		}

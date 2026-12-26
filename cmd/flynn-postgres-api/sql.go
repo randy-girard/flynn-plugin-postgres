@@ -78,11 +78,53 @@ func createDatabaseOnInstance(inst *postgres.Instance, name string) error {
 	if _, err := runSQL(inst.MaintenanceURL(), stmts[0]); err != nil {
 		return err
 	}
-	// A database still open to PUBLIC is worse than no database: drop it.
+	// A database still open to PUBLIC, or that the followers cannot read, is
+	// worse than no database: drop it.
 	for _, sql := range stmts[1:] {
 		if _, err := runSQL(inst.MaintenanceURL(), sql); err != nil {
 			_, _ = runSQL(inst.MaintenanceURL(), "DROP DATABASE IF EXISTS "+name)
 			return err
+		}
+	}
+	if err := grantReadersOnDatabase(inst, name); err != nil {
+		_, _ = runSQL(inst.MaintenanceURL(), "DROP DATABASE IF EXISTS "+name)
+		return fmt.Errorf("give the followers access to %s: %w", name, err)
+	}
+	return nil
+}
+
+// grantReadersOnDatabase gives the logins of the instance's followers their
+// access to a database that was made after them.
+func grantReadersOnDatabase(inst *postgres.Instance, database string) error {
+	out, err := runSQL(inst.MaintenanceURL(), followerReadersSQL)
+	if err != nil {
+		return err
+	}
+	for _, name := range strings.Fields(out) {
+		if err := grantReader(inst, name, database); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// grantReader lets a follower's login connect to a database of the instance and
+// read what the app role and the dashboard users have there.
+func grantReader(inst *postgres.Instance, reader, database string) error {
+	connect, err := postgres.GrantReaderDatabaseSQL(reader, database)
+	if err != nil {
+		return err
+	}
+	read, err := postgres.FollowerReaderGrantSQL(reader, inst.AppUser)
+	if err != nil {
+		return err
+	}
+	if _, err := runSQL(inst.MaintenanceURL(), connect); err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	for _, sql := range []string{read, postgres.FollowerReaderOwnersSQL()} {
+		if _, err := runSQL(instanceDatabaseURL(inst, database), sql); err != nil {
+			return fmt.Errorf("read: %w", err)
 		}
 	}
 	return nil
@@ -150,7 +192,11 @@ func createUserOnInstance(inst *postgres.Instance, name, password, database stri
 	if err != nil {
 		return err
 	}
-	_, err = runSQL(instanceDatabaseURL(inst, database), schema)
+	if _, err = runSQL(instanceDatabaseURL(inst, database), schema); err != nil {
+		return err
+	}
+	// The followers must be able to read the tables that this user makes.
+	_, err = runSQL(instanceDatabaseURL(inst, database), postgres.FollowerReaderOwnersSQL())
 	return err
 }
 
@@ -187,6 +233,9 @@ func dropUserOnInstance(inst *postgres.Instance, name, database string) error {
 			if rev, err := postgres.RevokeUserDatabaseSQL(name, db); err == nil {
 				_, _ = runSQL(inst.MaintenanceURL(), rev)
 			}
+		}
+		if rev, err := postgres.RevokeReaderOwnersSQL(name); err == nil {
+			_, _ = runSQL(instanceDatabaseURL(inst, db), rev)
 		}
 		_, _ = runSQL(instanceDatabaseURL(inst, db), cleanup)
 	}
@@ -398,25 +447,8 @@ func createFollowerReaderOnce(leader, fol *postgres.Instance) error {
 		return fmt.Errorf("list databases on %s: %w", leader.App, err)
 	}
 	for _, db := range dbs {
-		connect, err := postgres.GrantReaderDatabaseSQL(fol.ReaderUser, db)
-		if err != nil {
-			return err
-		}
-		if _, err := runSQL(leader.MaintenanceURL(), connect); err != nil {
-			if pgDatabaseMissing(err, db) {
-				continue
-			}
+		if err := grantReader(leader, fol.ReaderUser, db); err != nil && !pgDatabaseMissing(err, db) {
 			return fmt.Errorf("grant follower login on %s/%s: %w", leader.App, db, err)
-		}
-		grant, err := postgres.FollowerReaderGrantSQL(fol.ReaderUser, leader.AppUser)
-		if err != nil {
-			return err
-		}
-		if _, err := runSQL(instanceDatabaseURL(leader, db), grant); err != nil {
-			if pgDatabaseMissing(err, db) {
-				continue
-			}
-			return fmt.Errorf("grant follower reads on %s/%s: %w", leader.App, db, err)
 		}
 	}
 	return nil

@@ -10,6 +10,9 @@ the leader before the base backup, since replication copies roles); its
 That read-only role never gets a write privilege, also not after a promote or an
 unfollow: the resource row switches to the app role instead (`promoted_login.go`),
 and an unfollowed copy's app role gets its own password.
+Its reads on dashboard users' tables come from `FollowerReaderOwnersSQL`: only
+the owner of a table can grant them, or take them back before `DROP ROLE`
+(`RevokeReaderOwnersSQL`), so the app role joins each owner for that statement.
 The store is per API process (web scales to 2), so its database list can be
 stale: SQL against an instance uses the instance's own listing, not the store.
 Before a decision on an instance's role, leader, followers or login, read it

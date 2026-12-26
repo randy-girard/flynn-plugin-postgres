@@ -289,3 +289,67 @@ func GrantReaderDatabaseSQL(name, database string) (string, error) {
 	}
 	return fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO %s", database, name), nil
 }
+
+// FollowerReaderOwnersSQL is run inside a database by the instance's app role,
+// after FollowerReaderGrantSQL. It lets every follower's login read what the
+// roles that the app role manages (the dashboard users) have in public and make
+// there later. Nothing happens without followers.
+func FollowerReaderOwnersSQL() string {
+	return readerOwnersSQL("rolname ~ '^ro_[0-9a-f]{16}$'", "GRANT SELECT", "TO")
+}
+
+// RevokeReaderOwnersSQL takes back what FollowerReaderOwnersSQL gave to name.
+// PostgreSQL does not drop a role that still has privileges.
+func RevokeReaderOwnersSQL(name string) (string, error) {
+	if !ReservedReaderName(name) {
+		return "", fmt.Errorf("%q is not the login of a follower", name)
+	}
+	return readerOwnersSQL("rolname = '"+strings.ToLower(strings.TrimSpace(name))+"'", "REVOKE ALL", "FROM"), nil
+}
+
+// readerOwnersSQL changes what the selected follower logins may do with the
+// tables of the roles that the app role manages. Only a table's owner can do
+// that, so the app role is a member of each owner for the length of the
+// statement; its own rights stay what they were. An owner that cannot be
+// granted, such as one that is itself a member of the app role, is left out
+// with a warning. The fixed order keeps two of these from blocking each other.
+func readerOwnersSQL(readers, change, toFrom string) string {
+	return strings.NewReplacer("<readers>", readers, "<change>", change, "<to>", toFrom).Replace(`DO $flynn_readers$
+DECLARE
+  o record; r name; t name; joined boolean;
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE <readers>) THEN
+    RETURN;
+  END IF;
+  FOR o IN
+    SELECT u.oid, u.rolname FROM pg_roles u JOIN pg_auth_members m ON m.roleid = u.oid
+    WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)
+      AND m.admin_option AND u.rolname !~ '^(pg_|ro_[0-9a-f]{16}$)'
+    ORDER BY u.oid
+  LOOP
+    BEGIN
+      joined := NOT pg_has_role(o.oid, 'USAGE');
+      IF joined THEN
+        EXECUTE format('GRANT %I TO CURRENT_USER', o.rolname);
+      END IF;
+      FOR r IN SELECT f.rolname FROM pg_roles f WHERE <readers> ORDER BY f.oid LOOP
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public <change> ON TABLES <to> %I', o.rolname, r);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public <change> ON SEQUENCES <to> %I', o.rolname, r);
+        FOR t IN
+          SELECT relname FROM pg_class
+          WHERE relnamespace = 'public'::regnamespace AND relowner = o.oid AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+          ORDER BY oid
+        LOOP
+          EXECUTE format('<change> ON TABLE public.%I <to> %I', t, r);
+        END LOOP;
+      END LOOP;
+      IF joined THEN
+        EXECUTE format('REVOKE %I FROM CURRENT_USER', o.rolname);
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'followers and the tables of %: %', o.rolname, SQLERRM;
+    END;
+  END LOOP;
+END
+$flynn_readers$`)
+}

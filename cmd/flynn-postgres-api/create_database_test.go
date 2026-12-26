@@ -30,6 +30,7 @@ func TestCreateDatabaseOnInstanceRevokesPublicConnect(t *testing.T) {
 		"CREATE DATABASE analytics",
 		"REVOKE CONNECT ON DATABASE analytics FROM PUBLIC",
 		"GRANT CONNECT ON DATABASE analytics TO CURRENT_USER",
+		followerReadersSQL,
 	}
 	if strings.Join(queries, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("queries:\n%s\nwant:\n%s", strings.Join(queries, "\n"), strings.Join(want, "\n"))

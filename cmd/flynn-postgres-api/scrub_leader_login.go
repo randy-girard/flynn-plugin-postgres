@@ -87,6 +87,12 @@ func (h *handler) scrubFollowerAttachments(only map[string]struct{}) []string {
 				fol, _ = h.store.Get(fol.ID)
 				note("%s: created its own read-only login", fol.App)
 			}
+		} else if fol != nil && fol.Role == postgres.RoleFollower && leader != nil && fol.ReaderUser != "" && fol.ReaderPassword != "" {
+			// Databases and users made before the plugin gave the followers
+			// access to them (DATA-47), or with plain SQL.
+			if err := createFollowerReaderOnce(leader, fol); err != nil {
+				note("%s: could not renew the grants of its login on %s: %v", fol.App, leader.App, err)
+			}
 		}
 		leaderHosts := map[string]bool{}
 		if leader != nil {

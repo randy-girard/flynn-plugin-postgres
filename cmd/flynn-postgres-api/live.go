@@ -325,6 +325,9 @@ func (h *handler) startInstance(inst *postgres.Instance) error {
 	}
 	tags = dbruntime.MergeProcessTags(h.runtimePlacementTags(inst), tags)
 	err = startIsolatedInstance(h.client, h.rolloutImageID(), inst, leader, tags, waitInstanceReady)
+	if err != nil && inst != nil && inst.Role == postgres.RoleFollower {
+		h.dropFollowerReader(inst, leader)
+	}
 	if err == nil && inst != nil && inst.Role == postgres.RoleFollower {
 		leaderApp := ""
 		if leader != nil {
