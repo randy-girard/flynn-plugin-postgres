@@ -219,16 +219,6 @@ func TestPromoteWhenThePrimaryWasReplaced(t *testing.T) {
 	}
 }
 
-// A promote stops and marks the old primary before it restarts the follower.
-// When its process dies in between, the next promote goes on from there.
-func TestPromoteGoesOnAfterItsProcessDied(t *testing.T) {
-	r := newProcRig(t, "", false)
-	r.stamp(t, r.leader.App, map[string]string{"FLYNN_POSTGRES_ROLE": "deposed", "FLYNN_POSTGRES_LEADER": r.fol.App})
-	if code, body := r.promote(); code != 200 || !strings.Contains(r.appURL(t), "@"+r.fol.ServiceHost+":") {
-		t.Fatalf("promote %d %s; the app is on %s", code, body, r.appURL(t))
-	}
-}
-
 // A replacement that already has the name its primary serves gets none of its
 // apps either.
 func TestReplacementUnderTheServedName(t *testing.T) {

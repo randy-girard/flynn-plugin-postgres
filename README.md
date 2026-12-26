@@ -151,11 +151,17 @@ a primary; the release alone does not change the running process:
    promoted resource's own attachments onto that writable login, deploy
    each attached app, and wait for each deploy. The JSON result's
    `Rewritten` lists exactly those attachments, and `pg:promote` prints the
-   apps and keys it moved (never the URLs). If a deploy fails, the promote
-   reports which app; run `pg:promote <follower>` again to finish (the
-   rest is a no-op). Any API process can finish it, also after a restart: it
-   finds the retired primary by its release (`FLYNN_POSTGRES_ROLE=deposed`,
-   `FLYNN_POSTGRES_LEADER`).
+   apps and keys it moved (never the URLs).
+
+If anything in 4 or 5 fails, the promote does the rest and says what is left;
+run `pg:promote <follower>` again to finish. Any API process can finish it, also
+after a restart: it finds the retired primary by its release
+(`FLYNN_POSTGRES_ROLE=deposed`, `FLYNN_POSTGRES_LEADER`), checks that the promoted
+one takes writes, and does the steps that are not done yet. When the process
+died after it stopped the old primary and before the follower took writes,
+promote again is refused, because the promote may still run in the other
+process. Retry in a minute, and if it is still refused pass `--force`, which
+finishes it.
 
 If step 2 or 3 fails, the follower goes back to its previous release as a
 follower and the old primary is started again on its own release; the error

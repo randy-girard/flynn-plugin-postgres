@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -293,47 +295,62 @@ func (h *handler) reconcileAutoFailover(down *failoverDowntime) {
 	h.replaceBrokenFollowers()
 }
 
-// retargetFollowerJobs restarts user followers so they stream from the
-// stable discoverd name the new primary claims.
-func (h *handler) retargetFollowerJobs(primary *postgres.Instance) {
+// retargetFollowerJobs restamps each user follower of primary and restarts
+// its job when the release changed, or when an earlier try left it without a
+// job on that release.
+func (h *handler) retargetFollowerJobs(primary *postgres.Instance) error {
 	if h == nil || h.store == nil || primary == nil {
-		return
+		return nil
 	}
+	var errs []string
 	for _, id := range primary.Followers {
 		fol, err := h.store.Get(id)
 		if err != nil || fol == nil || fol.Role != postgres.RoleFollower || fol.PlatformReplica {
 			continue
 		}
-		if err := h.retargetFollowerJob(fol); err != nil && h.log != nil {
-			h.log.Error("retarget follower", "app", fol.App, "err", err)
+		if err := h.retargetFollowerJob(fol); err != nil && !isNotFound(err) {
+			errs = append(errs, fol.App+": "+err.Error())
+			if h.log != nil {
+				h.log.Error("retarget follower", "app", fol.App, "err", err)
+			}
 		}
 	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
-	if h == nil || h.client == nil || fol == nil || strings.TrimSpace(fol.App) == "" {
+	if h.client == nil {
 		return nil
 	}
-	var leader *postgres.Instance
-	if h.store != nil && fol.LeaderID != "" {
-		leader, _ = h.store.Get(fol.LeaderID)
-	}
-	app, err := h.client.GetApp(fol.App)
-	if err != nil || app == nil {
+	before, err := h.releaseOf(fol.App)
+	if err != nil || before == nil {
 		return err
 	}
-	oldRel, err := h.client.GetAppRelease(app.ID)
-	if err != nil || oldRel == nil {
+	if err := h.stampIsolatedRole(fol); err != nil {
 		return err
 	}
-	if err := stampIsolatedRole(h.client, fol, leader); err != nil {
+	after, err := h.releaseOf(fol.App)
+	if err != nil || after == nil {
 		return err
 	}
-	newRel, err := h.client.GetAppRelease(app.ID)
-	if err != nil || newRel == nil {
+	if after.ID == before.ID {
+		jobs, err := h.listAppJobs(fol.App)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(jobs, func(j *ct.Job) bool {
+			return j != nil && j.ReleaseID == after.ID && jobOccupies(j.State)
+		}) {
+			return nil
+		}
+	}
+	if err := h.fenceIsolatedApp(fol.App); err != nil {
 		return err
 	}
-	return bounceIsolatedRelease(h.client, app.ID, oldRel.ID, newRel.ID, oldRel)
+	return h.scaleTo(fol.App, after.ID, instanceScaleOptions())
 }
 
 func (h *handler) rejectPlatformReplicaControl(id string) error {
@@ -516,6 +533,10 @@ func (h *handler) releaseWantsReplica(primary *postgres.Instance) bool {
 	if err != nil || rel == nil {
 		return false
 	}
+	return releaseReplicaPending(rel)
+}
+
+func releaseReplicaPending(rel *ct.Release) bool {
 	return strings.EqualFold(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_REPLICA_PENDING"]), "true")
 }
 

@@ -172,15 +172,16 @@ func (c *promoteCtl) ScaleAppRelease(app, id string, opts ct.ScaleOptions) error
 		c.scale[app] = map[string]int{}
 	}
 	c.scale[app][id] = n
+	up := false // while a job of any release runs
+	for _, n := range c.scale[app] {
+		up = up || n > 0
+	}
 	rel := c.releases[id]
 	c.mu.Unlock()
 	c.rig.op("scale %s %s=%d", app, id, n)
 	node := c.rig.node(app)
 	c.rig.mu.Lock()
-	if n == 0 {
-		node.up = false
-	} else {
-		node.up = true
+	if node.up = up; n > 0 {
 		if !node.stuck && rel != nil {
 			node.recovery = rel.Env["FLYNN_POSTGRES_ROLE"] == "follower"
 			if !node.recovery && node.wal < node.replay {
