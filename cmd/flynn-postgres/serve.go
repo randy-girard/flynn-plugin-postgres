@@ -22,38 +22,15 @@ import (
 
 // servePostgres runs the database as a child and registers it with discoverd.
 // The API waits for that registration before it returns the resource.
+//
+// Clients can find the instance only after its record says so (DATA-21): a
+// primary first leaves recovery and takes a write, and a release that the API
+// has given up never registers.
 func servePostgres() error {
 	bin := os.Getenv("POSTGRES_BIN")
 	service := os.Getenv("FLYNN_POSTGRES")
 	if bin == "" || service == "" {
 		return fmt.Errorf("POSTGRES_BIN and FLYNN_POSTGRES are required")
-	}
-	cmd := exec.Command("setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all", bin, "-D", "/data")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	shutdown.BeforeExit(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-		}
-	})
-
-	if err := waitLocalPort("127.0.0.1:5432", 60*time.Second); err != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		return err
-	}
-	postgres.LogEngineVersion(os.Stderr)
-	ensurePgStatStatements(bin)
-	ensureWalKeepSize()
-	if _, err := os.Stat("/data/standby.signal"); err != nil && os.Getenv("FLYNN_POSTGRES_PRIMARY_URL") == "" {
-		if err := ensureConnectIsolation(bin); err != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-			return err
-		}
 	}
 	disc := postgres.NewDiscoverdClient()
 	// Isolated databases are LeaderTypeManual. Oldest election never runs, so
@@ -61,55 +38,95 @@ func servePostgres() error {
 	// claims its own service. A service that already elects its own leader
 	// rejects SetLeader.
 	if err := disc.AddService(service, &discoverd.ServiceConfig{LeaderType: discoverd.LeaderTypeManual}); err != nil && !httphelper.IsObjectExistsError(err) {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
 		return postgres.WrapDiscoverdAuth(err)
+	}
+	role := strings.TrimSpace(firstSet(os.Getenv("FLYNN_POSTGRES_ROLE"), os.Getenv("POSTGRES_ROLE")))
+	inst := &instance{
+		service:     service,
+		release:     os.Getenv("FLYNN_RELEASE_ID"),
+		role:        strings.ToLower(role),
+		records:     postgres.NewInstanceRecords(disc),
+		exited:      make(chan struct{}),
+		controlData: func() (string, error) { return pgControlData(bin) },
+	}
+	if err := inst.starting(); err != nil {
+		return fmt.Errorf("postgres not started: %w", err)
+	}
+	cmd := exec.Command("setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all", bin, "-D", dataDir)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	inst.signal = cmd.Process.Signal
+	go func() {
+		inst.err = cmd.Wait()
+		close(inst.exited)
+	}()
+	shutdown.BeforeExit(inst.stop)
+	// Also when postgres ends first: the process must not exit while stop
+	// still records how.
+	defer inst.stop()
+
+	if err := waitLocalPort("127.0.0.1:5432", 60*time.Second); err != nil {
+		return err
+	}
+	postgres.LogEngineVersion(os.Stderr)
+	ensurePgStatStatements(bin)
+	ensureWalKeepSize()
+	if _, err := os.Stat(filepath.Join(dataDir, "standby.signal")); err != nil && os.Getenv("FLYNN_POSTGRES_PRIMARY_URL") == "" {
+		// It writes, so it also proves that a primary has left recovery.
+		isolated := make(chan error, 1)
+		go func() { isolated <- ensureConnectIsolation(bin) }()
+		select {
+		case err := <-isolated:
+			if err != nil {
+				return err
+			}
+		case <-inst.exited:
+			return fmt.Errorf("postgres ended during its start: %v", inst.err)
+		}
+	}
+	if err := inst.open(); err != nil {
+		return fmt.Errorf("postgres is not opened to clients: %w", err)
 	}
 	// Before the first client can find this instance: the API takes one that
 	// refuses this port for an old image.
 	go serveInstanceMetrics()
-	inst := &discoverd.Instance{
+	reg := &discoverd.Instance{
 		Addr: ":5432",
 		Meta: map[string]string{"flynn-datastore": "true"},
 	}
-	hb, err := disc.RegisterInstance(service, inst)
-	if err != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		return postgres.WrapDiscoverdAuth(err)
-	}
-	shutdown.BeforeExit(func() { hb.Close() })
 	// FLYNN_POSTGRES is this job's own service. A follower must claim it too:
 	// image-swap reads replay from leader.<follower>.discoverd. That claim
 	// does not point leader.<primary>.discoverd at the replica.
-	if err := claimServiceLeader(func() error { return disc.Service(service).SetLeader(inst.ID) }); err != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		return postgres.WrapDiscoverdAuth(err)
-	}
 	// A promoted primary also claims FLYNN_POSTGRES_SERVICE_ALIAS, the original
 	// primary name, so DATABASE_URL stays on leader.<original>.discoverd.
-	role := strings.TrimSpace(firstSet(os.Getenv("FLYNN_POSTGRES_ROLE"), os.Getenv("POSTGRES_ROLE")))
-	alias := strings.TrimSpace(os.Getenv(postgres.EnvServiceAlias))
-	for _, name := range postgres.LeaderServices(role, service, alias) {
-		if name == service {
-			continue
+	names := []string{service}
+	for _, name := range postgres.LeaderServices(role, service, strings.TrimSpace(os.Getenv(postgres.EnvServiceAlias))) {
+		if name != service {
+			names = append(names, name)
 		}
-		if err := disc.AddService(name, &discoverd.ServiceConfig{LeaderType: discoverd.LeaderTypeManual}); err != nil && !httphelper.IsObjectExistsError(err) {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-			return postgres.WrapDiscoverdAuth(err)
+	}
+	for _, name := range names {
+		if name != service {
+			if err := disc.AddService(name, &discoverd.ServiceConfig{LeaderType: discoverd.LeaderTypeManual}); err != nil && !httphelper.IsObjectExistsError(err) {
+				return postgres.WrapDiscoverdAuth(err)
+			}
 		}
-		hbAlias, err := disc.RegisterInstance(name, inst)
+		hb, err := disc.RegisterInstance(name, reg)
 		if err != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
 			return postgres.WrapDiscoverdAuth(err)
 		}
-		shutdown.BeforeExit(func() { hbAlias.Close() })
-		if err := claimServiceLeader(func() error { return disc.Service(name).SetLeader(inst.ID) }); err != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
+		inst.registered(hb)
+		if err := claimServiceLeader(func() error { return disc.Service(name).SetLeader(reg.ID) }); err != nil {
 			return postgres.WrapDiscoverdAuth(err)
 		}
 	}
 
 	logInstanceTopology()
-	return <-exited
+	<-inst.exited
+	return inst.err
 }
 
 // claimServiceLeader sets this instance as the manual leader. discoverd checks
@@ -291,7 +308,7 @@ func localPsqlContext(ctx context.Context, query string) (string, error) {
 }
 
 func ensureWalKeepSize() {
-	if _, err := os.Stat("/data/standby.signal"); err == nil {
+	if _, err := os.Stat(filepath.Join(dataDir, "standby.signal")); err == nil {
 		return
 	}
 	// Own statements: ALTER SYSTEM cannot run in a multi-command transaction.
@@ -369,7 +386,8 @@ var (
 
 func postgresStillStarting(err error) bool {
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not yet accepting connections") ||
+	return strings.Contains(msg, "no such file or directory") ||
+		strings.Contains(msg, "not yet accepting connections") ||
 		strings.Contains(msg, "the database system is starting up") ||
 		strings.Contains(msg, "the database system is in recovery mode")
 }

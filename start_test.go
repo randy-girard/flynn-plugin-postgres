@@ -447,10 +447,13 @@ func TestServeRegistersAfterPostgresListens(t *testing.T) {
 	if listen < 0 || reg < 0 || reg < listen {
 		t.Fatal("discoverd registration must follow a listening postgres")
 	}
+	if open := strings.Index(src, "inst.open()"); open < listen || reg < open {
+		t.Fatal("an instance must record that clients can find it before they can (DATA-21)")
+	}
 	if !strings.Contains(src, `"flynn-datastore": "true"`) {
 		t.Fatal("isolated instances must advertise flynn-datastore so user jobs can resolve leader.<name>.discoverd")
 	}
-	if !strings.Contains(src, "LeaderType: discoverd.LeaderTypeManual") || !strings.Contains(src, ".SetLeader(inst.ID)") {
+	if !strings.Contains(src, "LeaderType: discoverd.LeaderTypeManual") || !strings.Contains(src, ".SetLeader(reg.ID)") {
 		t.Fatal("primaries must claim the manual discoverd leader so leader.<name>.discoverd resolves after a reboot")
 	}
 	if strings.Index(src, "SetLeader(") < strings.Index(src, "RegisterInstance(") {
@@ -459,11 +462,11 @@ func TestServeRegistersAfterPostgresListens(t *testing.T) {
 	regDepth := braceDepthAt(src, strings.Index(src, "RegisterInstance("))
 	// SetLeader runs inside the claimServiceLeader retry closure; the claim
 	// call itself must sit at the registration depth.
-	claimDepth := braceDepthAt(src, strings.Index(src, "claimServiceLeader(func() error { return disc.Service(service).SetLeader(inst.ID) })"))
+	claimDepth := braceDepthAt(src, strings.Index(src, "claimServiceLeader(func() error { return disc.Service(name).SetLeader(reg.ID) })"))
 	if regDepth != claimDepth {
 		t.Fatal("every instance must claim leader.<FLYNN_POSTGRES>.discoverd, including a follower; a follower registers its own service, and without that claim image-swap cannot read its replay LSN")
 	}
-	if !strings.Contains(src, "FLYNN_POSTGRES_SERVICE_ALIAS") || !strings.Contains(src, "LeaderServices(") {
+	if !strings.Contains(src, "postgres.EnvServiceAlias") || !strings.Contains(src, "range postgres.LeaderServices(role, service,") {
 		t.Fatal("a promoted primary must claim leader.<original>.discoverd so DATABASE_URL does not change")
 	}
 }

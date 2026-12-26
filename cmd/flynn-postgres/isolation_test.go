@@ -29,7 +29,11 @@ func TestEnsureConnectIsolationWaitsForCrashRecovery(t *testing.T) {
 	calls := 0
 	stubIsolationPsql(t, func(psql, sql string) error {
 		calls++
-		if calls <= 2 {
+		if calls == 1 {
+			// Postgres listens on TCP first, and serve waits for that port only.
+			return fmt.Errorf(`exit status 2: psql: error: connection to server on socket "/tmp/.s.PGSQL.5432" failed: No such file or directory`)
+		}
+		if calls == 2 {
 			return fmt.Errorf(`exit status 2: psql: error: connection to server on socket "/tmp/.s.PGSQL.5432" failed: FATAL:  the database system is not yet accepting connections`)
 		}
 		if !strings.Contains(sql, "FROM pg_database") {
