@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -158,8 +159,8 @@ func (h *handler) cutoverAttachedApps(previous, promoted *postgres.Instance) err
 // cutoverAttachedAppsReport rewrites the controller resource rows of
 // previous and promoted to promoted, deploys each attached app with the new
 // env and waits for it, and returns the attachments it changed (one per row
-// and app, with the row's *_URL values). It stops at the first failed
-// deploy; running it again finishes the rest (rows already moved and apps
+// and app, with the row's *_URL values). An app that does not
+// move is in the error, and the others move; running it again finishes the rest (rows already moved and apps
 // already deployed are no-ops).
 func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
 	if h == nil || promoted == nil || strings.TrimSpace(promoted.App) == "" {
@@ -205,6 +206,7 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 	seen := map[string]bool{}
 	matched := 0
 	var out []postgres.Attachment
+	var errs []error // one app that does not move leaves the others to move
 	for _, r := range list {
 		if r == nil || r.Env == nil {
 			continue
@@ -232,7 +234,8 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 		changedURLs := changedURLEnv(before, r.Env)
 		if h.client != nil && !envEqual(before, r.Env) {
 			if err := h.client.PutResource(r); err != nil {
-				return out, fmt.Errorf("put resource %s: %w", r.ID, err)
+				errs = append(errs, fmt.Errorf("put resource %s: %w", r.ID, err))
+				continue
 			}
 		}
 		for _, appID := range resourceAppIDs(r) {
@@ -244,7 +247,7 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 			}
 			seen[appID] = true
 			if err := deployTenantPostgresEnv(h.client, appID, previous, promoted); err != nil {
-				return out, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err)
+				errs = append(errs, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err))
 			}
 		}
 	}
@@ -253,9 +256,9 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 		if previous != nil {
 			prev = previous.App
 		}
-		h.log.Info("cutover attached apps", "previous", prev, "promoted", promoted.App, "matched", matched, "deployed", len(seen))
+		h.log.Info("cutover attached apps", "previous", prev, "promoted", promoted.App, "matched", matched, "deployed", len(seen), "failed", len(errs))
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // changedURLEnv is the *_URL keys of after whose value differs from before.

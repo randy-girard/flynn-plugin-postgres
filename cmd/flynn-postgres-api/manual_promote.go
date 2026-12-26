@@ -230,7 +230,7 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, opts promoteOptio
 	var left []string
 	step := func(what string, err error) {
 		if err != nil {
-			left = append(left, what+": "+err.Error())
+			left = append(left, what+": "+strings.ReplaceAll(err.Error(), "\n", "; "))
 		}
 	}
 	step("record it as the primary", h.stampIsolatedRole(res.Promoted))

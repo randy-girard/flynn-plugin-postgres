@@ -312,17 +312,18 @@ type slowCtl struct {
 	*flakyCtl
 	slow    bool
 	running string // the release of the unfinished deployment
+	app     string // of the unfinished deployment
 }
 
 func (c *slowCtl) DeployAppRelease(app, id string, s <-chan struct{}) error {
 	if c.slow {
-		c.running = id
+		c.running, c.app = id, app
 		return errCtl
 	}
 	return c.flakyCtl.DeployAppRelease(app, id, s)
 }
 func (c *slowCtl) DeploymentList(app string) ([]*ct.Deployment, error) {
-	if c.running == "" {
+	if c.running == "" || c.app != "" && app != c.app {
 		return nil, nil
 	}
 	return []*ct.Deployment{{ID: "d1", AppID: app, NewReleaseID: c.running}}, nil
@@ -391,5 +392,24 @@ func TestFenceStopsAPrimaryWhoseHostIsLost(t *testing.T) {
 		if n := f.Processes[postgres.ProcessName]; n > 0 {
 			t.Errorf("the formation of release %s still asks for %d jobs", f.ReleaseID, n)
 		}
+	}
+}
+
+// Another app does not wait for the deploy of the first one, nor for one that
+// fails: it is on a stopped primary.
+func TestPromoteMovesTheOtherAppsWhenOneDoesNotMove(t *testing.T) {
+	r := newProcRig(t, "", false)
+	r.ctl.addApp("blog", map[string]string{"DATABASE_URL": r.url})
+	r.ctl.resources[0].Apps = []string{"shop", "blog"}
+	ctl := &slowCtl{flakyCtl: r.flaky, slow: true}
+	r.h.client = ctl
+	r.promote()
+	ctl.slow, ctl.app = false, "shop"
+	code, body := r.promote()
+	if code == 200 || !strings.Contains(body, "shop") || strings.Contains(body, "blog") {
+		t.Errorf("promote %d %.300s", code, body)
+	}
+	if env := r.env(t, "blog"); env["DATABASE_URL"] == r.url {
+		t.Error("the other app stays on the stopped primary")
 	}
 }
