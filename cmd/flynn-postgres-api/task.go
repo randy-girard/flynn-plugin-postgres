@@ -58,16 +58,7 @@ func runPluginTask(args []string) error {
 		}
 		return runUpgradeTask(target)
 	case "follow":
-		if len(args) < 3 {
-			return fmt.Errorf("usage: flynn-postgres-api task follow <resource> <app> [--auto-failover]")
-		}
-		auto := false
-		for _, a := range args[3:] {
-			if a == "--auto-failover" || a == "auto-failover" {
-				auto = true
-			}
-		}
-		return runFollowTask(strings.TrimSpace(args[1]), strings.TrimSpace(args[2]), auto)
+		return pluginapi.Follow(args[1:], os.Stdout, nil, pluginAPIBase()+"/databases", "FLYNN_POSTGRES")
 	case "create-db":
 		if len(args) < 3 {
 			return fmt.Errorf("usage: flynn-postgres-api task create-db <resource> <database>")
@@ -106,39 +97,6 @@ func runPluginTask(args []string) error {
 // runBackupTask is pg:dump, :backups and :restore.
 func runBackupTask(args []string) error {
 	return tenantbackup.Task{Base: pluginAPIBase() + "/databases", Databases: true, Out: os.Stdout, Err: os.Stderr}.Run(args, nil)
-}
-
-func runFollowTask(leader, app string, autoFailover bool) error {
-	if leader == "" || app == "" {
-		return fmt.Errorf("follow requires a postgres resource and app name")
-	}
-	body, err := json.Marshal(map[string]any{"app": app, "auto_failover": autoFailover})
-	if err != nil {
-		return err
-	}
-	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+leader+"/follow", "application/json", strings.NewReader(string(body)))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("follow %s: %s", resp.Status, strings.TrimSpace(string(raw)))
-	}
-	var out struct {
-		Env map[string]string `json:"env"`
-	}
-	_ = json.Unmarshal(raw, &out)
-	name := ""
-	if out.Env != nil {
-		name = strings.TrimSpace(out.Env["FLYNN_POSTGRES"])
-	}
-	if name != "" {
-		fmt.Printf("started streaming follower %s of %s for %s\n", name, leader, app)
-		return nil
-	}
-	fmt.Printf("started streaming follower of %s for %s\n", leader, app)
-	return nil
 }
 
 func runCreateDBTask(resource, name string) error {

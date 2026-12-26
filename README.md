@@ -30,11 +30,16 @@ flynn addons:create postgres
 flynn addons:create postgres --as ANALYTICS
 flynn addons:create postgres --follow <resource>
 flynn addons:create postgres --follow <resource> --runtime perf-l
+flynn pg:follow <resource> --runtime perf-l
 ```
 
-A follower without `--runtime` gets the leader's runtime. `--unattached
---follow` is allowed when the leader's controller resource is owned by the
-account the controller stamps as `owner_account` (the account that will own
+A follower without `--runtime` gets the leader's runtime. An older version of this
+plugin ignored the `--runtime` of `pg:follow`, and the follower had the size of its
+leader. `flynn` refuses the option there now; `addons:create --follow --runtime`
+works with every version.
+
+`--unattached --follow` is allowed when the leader's controller resource is owned
+by the account the controller stamps as `owner_account` (the account that will own
 the new resource); otherwise the leader is "not found".
 
 `--as ANALYTICS` sets `ANALYTICS_URL`. A new provision also sets
@@ -432,7 +437,7 @@ is a fallback.
 | `flynn pg` / `pg:list` | List attached instances |
 | `flynn pg:info` | Show leader, followers, lag, plugin image, and attached apps |
 | `flynn pg:create <name>` | Create a logical database on this instance |
-| `flynn pg:follow` | Create a streaming read-only follower |
+| `flynn pg:follow [--runtime <name>] [--auto-failover]` | Create a streaming read-only follower |
 | `flynn pg:wait` | Print live copy progress and block until follower lag is zero |
 | `flynn pg:promote [--force] <follower>` | Switchover: refuse unless the follower has the primary's position, stop and retire the primary, restart the follower as the primary, verify it accepts a write, then move the primary's apps to it (`--force`: the primary cannot be read; unreceived writes are lost) |
 | `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL |

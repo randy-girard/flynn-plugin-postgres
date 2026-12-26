@@ -309,6 +309,7 @@
           "${resource}",
           "${app}"
         ],
+        "append": "--runtime",
         "scope": "app"
       },
       {
