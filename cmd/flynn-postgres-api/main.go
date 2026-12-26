@@ -538,6 +538,10 @@ func (h *handler) follow(w http.ResponseWriter, r *http.Request, p httprouter.Pa
 		writeAPIError(w, err)
 		return
 	}
+	if err := h.checkRuntime(body.Runtime); err != nil {
+		writeAPIError(w, err)
+		return
+	}
 	env, err := h.provisionFollow(strings.TrimSpace(body.App), "", strings.TrimSpace(p.ByName("id")), strings.TrimSpace(body.Runtime), body.AutoFailover)
 	if err != nil {
 		writeAPIError(w, err)

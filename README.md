@@ -33,10 +33,10 @@ flynn addons:create postgres --follow <resource> --runtime perf-l
 flynn pg:follow <resource> --runtime perf-l
 ```
 
-A follower without `--runtime` gets the leader's runtime. An older version of this
-plugin ignored the `--runtime` of `pg:follow`, and the follower had the size of its
-leader. `flynn` refuses the option there now; `addons:create --follow --runtime`
-works with every version.
+A follower without `--runtime` gets the leader's runtime, and a runtime that is not
+published is refused. An older version of this plugin ignored the `--runtime` of
+`pg:follow`, and the follower had the size of its leader. `flynn` refuses the
+option there now; `addons:create --follow --runtime` works with every version.
 
 `--unattached --follow` is allowed when the leader's controller resource is owned
 by the account the controller stamps as `owner_account` (the account that will own

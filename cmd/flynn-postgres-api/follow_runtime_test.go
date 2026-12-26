@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,14 @@ import (
 type followCtl struct {
 	*sizeCtl
 	configs []string
+	unread  error
+}
+
+func (c *followCtl) ListDBRuntimes() (*dbruntime.Catalog, error) {
+	if c.unread != nil {
+		return nil, c.unread
+	}
+	return c.sizeCtl.ListDBRuntimes()
 }
 
 func (c *followCtl) GetProvider(name string) (*ct.Provider, error) {
@@ -83,5 +93,30 @@ func TestStartFollowerOnALargerRuntime(t *testing.T) {
 	want := dbruntime.EngineMemoryEnv(dbruntime.EnginePostgres, large.Memory)[dbruntime.EnvSharedBuffers]
 	if got := ctl.lastEnv(t)[dbruntime.EnvSharedBuffers]; got == "" || got != want {
 		t.Fatalf("follower shared_buffers %q, want %q", got, want)
+	}
+}
+
+// A runtime that nobody published gave the follower the size of its leader
+// without a word.
+func TestFollowRefusesAnUnknownRuntime(t *testing.T) {
+	ctl := &followCtl{sizeCtl: newSizeCtl(t, false)}
+	h := newHandler(postgres.NewStore())
+	h.client = ctl
+	post := func(runtime string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/databases/postgresql-leader-11111/follow", strings.NewReader(`{"app":"shop","runtime":"`+runtime+`"}`)))
+		return w
+	}
+	for _, name := range []string{"larg", "custom", "Not a name"} {
+		if w := post(name); w.Code != 400 || !strings.Contains(strings.ToLower(w.Body.String()), strings.ToLower(name)) {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	ctl.unread = errors.New("no answer")
+	if w := post("large"); w.Code != 503 {
+		t.Errorf("the runtimes are not readable: %d %s", w.Code, w.Body.String())
+	}
+	if len(ctl.configs) != 0 {
+		t.Fatalf("provisioned %v", ctl.configs)
 	}
 }

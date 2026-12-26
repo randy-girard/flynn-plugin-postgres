@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -45,6 +46,20 @@ func instanceResources(c any, engine, runtime string, cpu, memory int64, leaderA
 		}
 	}
 	return nil, nil
+}
+
+// checkRuntime refuses the runtime of a follow request that is not published:
+// the follower would get the size of its leader. No runtime asks for that size.
+func (h *handler) checkRuntime(name string) error {
+	if strings.TrimSpace(name) == "" || h.client == nil {
+		return nil
+	}
+	cat, err := h.client.ListDBRuntimes()
+	if err != nil {
+		return fmt.Errorf("%w: list the runtimes: %w", errControllerUnavailable, err)
+	}
+	_, err = dbruntime.Resolve(dbruntime.EnginePostgres, name, *cat, false)
+	return err
 }
 
 // releaseResources is a copy of the CPU and memory limits of the first
