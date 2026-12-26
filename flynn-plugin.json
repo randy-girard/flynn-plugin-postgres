@@ -108,7 +108,152 @@
         "path": "/settings",
         "title": "Settings"
       }
-    ]
+    ],
+    "resource": {
+      "noun": "database",
+      "description": "Isolated PostgreSQL for this app. Provisioning attaches DATABASE_URL and FLYNN_POSTGRESQL_<COLOR>_URL. Requires the postgres plugin. The cluster appliance is not used.",
+      "sizes": "PostgreSQL instance sizes",
+      "env": {
+        "instance": [
+          "FLYNN_POSTGRES"
+        ],
+        "database": "PGDATABASE",
+        "user": "PGUSER",
+        "host": "PGHOST",
+        "client": [
+          "FLYNN_POSTGRES_ROLE",
+          "FLYNN_POSTGRES_LEADER",
+          "FLYNN_POSTGRES_PRIMARY_URL"
+        ]
+      },
+      "commands": {
+        "connect": "pg:psql {instance}",
+        "dump": "pg dump {instance}",
+        "restore": "pg restore {instance}",
+        "backups": "pg backups {instance}"
+      },
+      "sections": [
+        "databases",
+        "users",
+        "followers"
+      ],
+      "create_databases": true,
+      "attach_existing": true,
+      "backup": {
+        "scheduled": true,
+        "file": "postgres.dump",
+        "note": "Each database is backed up on a schedule. Choose a backup to restore it. There is no file to download."
+      },
+      "slow_queries": {
+        "title": "Slow queries",
+        "empty": "pg_stat_statements has no rows yet, or the extension is still starting.",
+        "source": "pg_stat_statements",
+        "otherwise": "or currently running queries if the extension is not ready"
+      },
+      "metrics": {
+        "empty": "No samples yet. Postgres posts connections, database size, cache hit rates, commits, lag, and slow-query counts every 20s.",
+        "overview": [
+          "service_available",
+          "active_connections",
+          "max_connections",
+          "waiting_connections",
+          "db_size_bytes",
+          "index_size_bytes",
+          "tables",
+          "index_cache_hit_rate",
+          "table_cache_hit_rate",
+          "follower_lag_bytes"
+        ],
+        "alert": "active_connections",
+        "alerts": [
+          {
+            "key": "service_available",
+            "label": "Service available",
+            "description": "1 when Postgres answered this sample"
+          },
+          {
+            "key": "db_size_bytes",
+            "label": "Database size",
+            "unit": "bytes",
+            "description": "Sum of database sizes"
+          },
+          {
+            "key": "index_size_bytes",
+            "label": "Index size",
+            "unit": "bytes",
+            "description": "Sum of user index sizes in the instance database"
+          },
+          {
+            "key": "tables",
+            "label": "Tables",
+            "description": "User tables"
+          },
+          {
+            "key": "active_connections",
+            "label": "Active connections",
+            "description": "Non-idle backends"
+          },
+          {
+            "key": "waiting_connections",
+            "label": "Waiting connections",
+            "description": "Backends waiting on a lock"
+          },
+          {
+            "key": "max_connections",
+            "label": "Max connections",
+            "description": "Configured connection limit"
+          },
+          {
+            "key": "index_cache_hit_rate",
+            "label": "Index cache hit rate",
+            "description": "Index blocks hit as a 0–1 fraction"
+          },
+          {
+            "key": "table_cache_hit_rate",
+            "label": "Table cache hit rate",
+            "description": "Heap blocks hit as a 0–1 fraction"
+          },
+          {
+            "key": "current_transaction",
+            "label": "Current transaction",
+            "description": "Current transaction id"
+          },
+          {
+            "key": "xact_commit",
+            "label": "Committed transactions",
+            "description": "Committed transactions"
+          },
+          {
+            "key": "wal_bytes",
+            "label": "WAL bytes",
+            "unit": "bytes",
+            "description": "WAL generated"
+          },
+          {
+            "key": "replay_lag_seconds",
+            "label": "Replay lag",
+            "unit": "s",
+            "description": "Seconds behind on a follower"
+          },
+          {
+            "key": "follower_lag_bytes",
+            "label": "Follower lag",
+            "unit": "bytes",
+            "description": "WAL bytes not yet replayed"
+          },
+          {
+            "key": "slow_query_count",
+            "label": "Slow queries",
+            "description": "Rows currently in the slow-query list"
+          },
+          {
+            "key": "errors",
+            "label": "Errors",
+            "description": "Failed metric samples"
+          }
+        ]
+      }
+    }
   },
   "cli": {
     "command": "pg",

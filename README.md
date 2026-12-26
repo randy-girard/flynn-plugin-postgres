@@ -413,6 +413,12 @@ names an instance (settings destroy and detach, replication, users,
 databases, progress) resolves it only among that app's own resources; naming
 another app's instance is refused.
 
+`dashboard.resource` in `flynn-plugin.json` tells the dashboard what to say and
+offer for a Postgres resource: names, commands, tabs, metrics and alerts. The fields
+are in Flynn's `docs/content/plugins.md`. A change there needs no change in the
+dashboard, except in its copy for plugins without the block
+(`web/src/api/resourceEngines.json`).
+
 The Settings tab destroys or detaches a resource through the controller as
 the signed-in user (the SSO token's controller token, else the dashboard
 proxy's `X-Flynn-Access-Token`; never the plugin's `CONTROLLER_KEY`, and with
