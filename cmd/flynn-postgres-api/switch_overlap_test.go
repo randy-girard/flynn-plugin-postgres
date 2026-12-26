@@ -974,7 +974,7 @@ func TestImageSwapClaimTakesTheLockAndGoes(t *testing.T) {
 		if act := imageRefreshAction(mustGet(t, rig.store, app), rel, rig.h.rolloutImageID(), pluginkit.Backfill{Engine: "postgres"}); act != "swap" {
 			t.Fatalf("action %s", act)
 		}
-		rig.h.refreshIsolatedImages()
+		rig.h.refreshIsolatedImagesOnly(nil)
 		if got := claim(rig, app); got != "" {
 			t.Errorf("claimed during a switch: %q", got)
 		}

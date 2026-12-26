@@ -372,7 +372,7 @@ func TestStartScriptDoesNotExecAShellFunction(t *testing.T) {
 	if !strings.Contains(string(cutoverSrc), "DeployAppRelease") {
 		t.Fatal("follower-swap must deploy attached apps with the new URL and wait before dropping the old primary")
 	}
-	if !strings.Contains(string(liveSrc), "imageSwapReplicaExists") {
+	if !strings.Contains(string(liveSrc), "h.swapCopies().Of(") {
 		t.Fatal("HA postgres-plugin workers must skip a second swap when a refresh replica already exists")
 	}
 	if !strings.Contains(string(liveSrc), "claimImageSwap") {

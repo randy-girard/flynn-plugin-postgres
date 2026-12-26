@@ -887,123 +887,152 @@ func (h *handler) backfill() (pluginkit.Backfill, error) {
 	return pluginkit.NewBackfill(h.client, dbruntime.EnginePostgres, postgres.ProcessName)
 }
 
-func (h *handler) refreshIsolatedImages() {
-	h.refreshIsolatedImagesOnly(nil)
-}
-
-func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
+// refreshIsolatedImagesOnly moves the instances to the plugin's image.
+func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) (done pluginkit.Refreshed) {
 	if h == nil || !h.live() {
-		return
+		return done
 	}
-	fill, err := h.backfill()
-	if err != nil {
-		if h.log != nil {
-			h.log.Error("image refresh", "err", err)
+	// Without the runtimes no instance is moved, because it would restart again
+	// for its limits.
+	fill, noRuntimes := h.backfill()
+	failed := func(app string, err error) {
+		if err == nil || isNotFound(err) || errors.Is(err, postgres.ErrNotFound) {
+			return // Or it is being destroyed.
 		}
-		return
+		done.Failed(app, err)
+		if h.log != nil {
+			h.log.Error("image refresh", "app", app, "err", err)
+		}
+	}
+	// action is what inst needs, "skip" also when that is not possible.
+	action := func(inst *postgres.Instance) string {
+		rel, err := h.client.GetAppRelease(inst.App)
+		if err != nil {
+			failed(inst.App, fmt.Errorf("read its release: %w", err))
+			return "skip"
+		}
+		do := imageRefreshAction(inst, rel, h.rolloutImageID(), fill)
+		if noRuntimes != nil && (do != "skip" || fill.Unknown(rel) != nil) && clusterUpgradeSkip(rel, nil, inst.EngineVersion) {
+			failed(inst.App, noRuntimes)
+			return "skip"
+		}
+		return do
 	}
 	swapping := map[string]bool{}
 	for _, inst := range h.imageRefreshCandidates() {
-		if inst == nil || inst.Role == postgres.RoleFollower {
+		if inst == nil || inst.Role == postgres.RoleFollower || !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
 			continue
 		}
-		if !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
+		done.Saw(inst.App, inst.ID)
+		if h.upgradeInProgress(inst.ID) || h.upgradeInProgress(inst.App) {
+			markImageSwap(swapping, inst) // The answer has its task.
 			continue
 		}
-		rel, err := h.client.GetAppRelease(inst.App)
-		if err != nil || imageRefreshAction(inst, rel, h.rolloutImageID(), fill) != "swap" {
+		if action(inst) != "swap" {
 			continue
 		}
-		if imageSwapReplicaExists(h.client, inst.App, h.rolloutImageID()) {
-			markImageSwap(swapping, inst)
-			if h.log != nil {
-				h.log.Info("image refresh follower-swap already in progress", "app", inst.App)
-			}
-			continue
-		}
-		claimed := false
-		if !h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }) || !claimed {
-			markImageSwap(swapping, inst)
-			if h.log != nil {
-				h.log.Info("image refresh follower-swap claimed by another worker", "app", inst.App)
-			}
-			continue
-		}
-		if imageSwapReplicaExists(h.client, inst.App, h.rolloutImageID()) {
-			markImageSwap(swapping, inst)
-			if h.log != nil {
-				h.log.Info("image refresh follower-swap already in progress", "app", inst.App)
-			}
-			continue
-		}
-		h.emitTopology(postgres.CodeSwapStarted, inst, inst.App, "", "reason=image-refresh action=create-replica")
-		task, err := h.startUpgrade(inst.ID, h.imageRefreshOptions(inst))
-		if err == nil || errors.Is(err, postgres.ErrUpgradeInProgress) {
-			markImageSwap(swapping, inst)
-			if err == nil && task != nil {
-				h.watchUpgradeTask(inst.App, task.ID)
-			}
-			continue
-		}
-		h.emitTopology(postgres.CodeSwapFailed, inst, inst.App, "", "reason=image-refresh err="+err.Error())
-		if h.log != nil {
-			h.log.Error("image refresh follower-swap", "app", inst.App, "err", err)
-		}
-		h.endImageSwap(inst.App)
-		if err := h.refreshPrimaryInPlace(inst); err != nil && h.log != nil {
-			h.log.Error("refresh isolated image", "app", inst.App, "err", err)
-		}
+		markImageSwap(swapping, inst)
+		failed(inst.App, h.startImageSwap(inst))
 	}
 	for _, inst := range h.imageRefreshCandidates() {
-		if inst == nil || swapping[inst.ID] || swapping[inst.App] || swapping[inst.LeaderID] {
+		if inst == nil || inst.Role != postgres.RoleFollower || !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
 			continue
 		}
-		if !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
+		done.Saw(inst.App, inst.ID)
+		if swapping[inst.ID] || swapping[inst.App] || swapping[inst.LeaderID] {
 			continue
 		}
-		if inst.Role != postgres.RoleFollower {
-			continue
-		}
-		if skip := h.skipFollowerReplace(inst); skip != "" {
-			continue
-		}
-		if !h.followerStreaming(inst) {
-			// A crash-looping replica is not streaming, so recreate waits until
-			// it times out and the stale image never gets replaced. Bounce
-			// onto the current image first; start.sh restores standby.signal.
-			if rel, err := h.client.GetAppRelease(inst.App); err == nil && imageRefreshAction(inst, rel, h.rolloutImageID(), fill) == "inplace" {
-				if err := h.refreshInstanceImage(inst); err != nil && h.log != nil {
-					h.log.Error("refresh isolated image", "app", inst.App, "err", err)
-				}
-				continue
-			}
-			primary, err := h.store.Get(inst.LeaderID)
-			if err == nil && primary != nil {
-				if err := h.recreateFollower(nil, inst, primary); err != nil && h.log != nil {
-					h.log.Error("replace leftover follower", "app", inst.App, "err", err)
-				}
+		skip, do := h.skipFollowerReplace(inst), action(inst)
+		if skip != "" {
+			if do == "inplace" {
+				failed(inst.App, fmt.Errorf("it does not run on the current image yet: %s", skip))
 			}
 			continue
 		}
-		if err := h.refreshInstanceImage(inst); err != nil && h.log != nil {
-			h.log.Error("refresh isolated image", "app", inst.App, "err", err)
+		// A crash-looping replica is not streaming, so recreate waits until
+		// it times out and the stale image never gets replaced. Bounce
+		// onto the current image first; start.sh restores standby.signal.
+		if do == "inplace" {
+			err := h.refreshInstanceImage(inst)
+			if err == nil {
+				done.Moved(inst.App)
+			}
+			failed(inst.App, err)
+			continue
 		}
+		if h.followerStreaming(inst) {
+			continue
+		}
+		if primary, err := h.store.Get(inst.LeaderID); err == nil && primary != nil {
+			if err := h.recreateFollower(nil, inst, primary); err != nil {
+				failed(inst.App, fmt.Errorf("replace it, because it does not stream: %w", err))
+			}
+		}
+	}
+	return done
+}
+
+// startImageSwap starts the upgrade that makes a new primary on the plugin's
+// image in the place of inst, which goes on meanwhile. Nothing else may be done to
+// its followers then, and not when it cannot start: another change is running.
+func (h *handler) startImageSwap(inst *postgres.Instance) error {
+	if h.locks != nil {
+		held, err := h.locks.Held()
+		if err != nil {
+			return err
+		}
+		if held["upgrade/"+inst.App] {
+			return errors.New("another API process is upgrading it or making a new primary for it")
+		}
+	}
+	left, err := h.swapCopies().Of(h.client, inst.App)
+	if err != nil {
+		return err
+	}
+	if left != "" {
+		return fmt.Errorf("%s, which was made to take its place, is still there", left)
+	}
+	claimed := false
+	if err := h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }); err != nil {
+		return err
+	}
+	if !claimed {
+		return errors.New("another API process is making a new primary for it")
+	}
+	h.emitTopology(postgres.CodeSwapStarted, inst, inst.App, "", "reason=image-refresh action=create-replica")
+	task, err := h.startUpgrade(inst.ID, h.imageRefreshOptions(inst))
+	if err == nil {
+		h.watchUpgradeTask(inst.App, task.ID)
+		return nil
+	}
+	if !errors.Is(err, postgres.ErrUpgradeInProgress) { // Its claim can be the same one.
+		h.emitTopology(postgres.CodeSwapFailed, inst, inst.App, "", "reason=image-refresh err="+err.Error())
+		h.endImageSwap(inst.App)
+	}
+	return err
+}
+
+// swapCopies finds what startImageSwap made. Only a copy on the current image
+// counts, so that one that a failed swap left behind does not stop a later image.
+func (h *handler) swapCopies() pluginkit.SwapCopy {
+	return pluginkit.SwapCopy{
+		AddOns: addOns, LeaderEnv: "FLYNN_POSTGRES_LEADER", Image: controllerArtifactID(h.rolloutImageID()), Instance: postgres.IsolatedInstanceApp,
+		Failover: func(env map[string]string) bool {
+			return env[postgres.EnvAutoFailover] == "true" || env[postgres.EnvPlatformReplica] == "true"
+		},
 	}
 }
 
 // locked runs change, which writes the whole meta of app, while no switch can
-// store itself there. It returns false when it did not get the lock.
-func (h *handler) locked(app string, change func()) bool {
+// store itself there.
+func (h *handler) locked(app string, change func()) error {
 	_, release, err := h.lock(app)
 	if err != nil {
-		if h.log != nil {
-			h.log.Info("image refresh", "app", app, "err", err)
-		}
-		return false
+		return err
 	}
 	defer release()
 	change()
-	return true
+	return nil
 }
 
 func markImageSwap(swapping map[string]bool, inst *postgres.Instance) {
@@ -1020,39 +1049,6 @@ func markImageSwap(swapping map[string]bool, inst *postgres.Instance) {
 type appListReleaser interface {
 	AppList() ([]*ct.App, error)
 	GetAppRelease(string) (*ct.Release, error)
-}
-
-// imageSwapReplicaExists is true when another worker already started a
-// follower of this primary on the current plugin image.
-func imageSwapReplicaExists(c appListReleaser, leaderApp, imageID string) bool {
-	if c == nil {
-		return false
-	}
-	leaderApp = strings.TrimSpace(leaderApp)
-	imageID = strings.TrimSpace(imageID)
-	if leaderApp == "" || imageID == "" {
-		return false
-	}
-	apps, err := c.AppList()
-	if err != nil {
-		return false
-	}
-	for _, app := range apps {
-		if app == nil || app.Name == leaderApp || !postgres.IsolatedInstanceApp(app.Name) {
-			continue
-		}
-		rel, relErr := c.GetAppRelease(app.ID)
-		if relErr != nil || rel == nil || rel.Env == nil {
-			continue
-		}
-		if strings.TrimSpace(rel.Env["FLYNN_POSTGRES_LEADER"]) != leaderApp {
-			continue
-		}
-		if len(rel.ArtifactIDs) > 0 && strings.TrimSpace(rel.ArtifactIDs[0]) == imageID {
-			return true
-		}
-	}
-	return false
 }
 
 const imageSwapMetaKey = "flynn-pg-image-swap"

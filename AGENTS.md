@@ -88,7 +88,7 @@ The datastore delete guard (`pg:upgrade` after-drop and the orphan follower reap
 
 `dashboard.resource` in `flynn-plugin.json` is what the cluster dashboard shows and offers for a resource. `internal/dashui/manifest_resource_test.go` checks its commands, variables and metric names against this plugin. Change `web/src/api/resourceEngines.json` in the dashboard repo too: it has a copy for plugins without the block.
 
-Instances from an older plugin (NEW-75): maintenance adds missing limits and engine memory settings with `pluginkit.Backfill`, from `refreshIsolatedImagesOnly` (`live.go`). An instance that lacks them is not current. Give a new setting that every instance needs to `Backfill` in Flynn, not to one plugin. Tests: `backfill_test.go`.
+Instances from an older plugin (NEW-75): maintenance adds missing limits and engine memory settings with `pluginkit.Backfill`, from `refreshIsolatedImagesOnly` (`live.go`). An instance that lacks them is not current. Give a new setting that every instance needs to `Backfill` in Flynn, not to one plugin. What a run could not do goes into `pluginkit.Refreshed`, so that the answer does not say `already current`. Only a follower that is no resource and no failover replica is the copy of a running swap (`swapCopies`, NEW-151). Tests: `backfill_test.go`.
 
 Plugin image of a resource (NEW-99): `GET /version`, `pg:info` and the Overview page show it through `images()` (`upgrade.go`), which is `pluginkit.Images` in Flynn. The top-level `image_version` of `GET /version` is the engine version, not this. Tests: `image_status_test.go`.
 

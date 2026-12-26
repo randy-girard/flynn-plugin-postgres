@@ -25,12 +25,12 @@ func (h *handler) maintain(w http.ResponseWriter, r *http.Request, _ httprouter.
 		filter = only
 	}
 	scrubbed := scrubFollowerAttachmentsFn(h, filter)
-	h.refreshIsolatedImagesOnly(filter)
+	done := h.refreshIsolatedImagesOnly(filter)
 	started, skipped := h.beginClusterUpgradesOnly(filter)
 	httphelper.JSON(w, http.StatusAccepted, map[string]any{
 		"tasks":    started,
-		"skipped":  skipped,
-		"scrubbed": scrubbed,
+		"skipped":  done.Skipped(skipped),
+		"scrubbed": append(scrubbed, done.Notes...),
 	})
 }
 

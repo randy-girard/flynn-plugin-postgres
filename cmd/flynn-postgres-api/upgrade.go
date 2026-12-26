@@ -179,7 +179,7 @@ func (h *handler) clusterUpgrades(w http.ResponseWriter, _ *http.Request, _ http
 
 // autoStartClusterUpgrades upgrades primaries whose ENGINE_VERSION is behind
 // this plugin image. Image-only rebuilds use a streaming follower swap in
-// refreshIsolatedImages (not a logical dump/restore). Tenant Flynn apps are
+// refreshIsolatedImagesOnly (not a logical dump/restore). Tenant Flynn apps are
 // never candidates: plugin:update restarts this API, and a CreateRelease /
 // ScaleAppRelease on a user app can leave formation at zero if the worker
 // dies mid-rollout.
@@ -196,10 +196,10 @@ func (h *handler) autoStartClusterUpgrades() {
 			return
 		}
 		scrubFollowerAttachmentsFn(h, nil)
-		h.refreshIsolatedImages()
+		done := h.refreshIsolatedImagesOnly(nil)
 		started, skipped := h.beginClusterUpgrades()
 		if h.log != nil {
-			h.log.Info("cluster upgrades", "started", len(started), "skipped", len(skipped))
+			h.log.Info("cluster upgrades", "started", len(started), "skipped", len(done.Skipped(skipped)))
 		}
 	}()
 }
@@ -224,7 +224,7 @@ func (h *handler) beginClusterUpgradesOnly(only map[string]struct{}) (started []
 			continue
 		}
 		if h.alreadyCurrent(inst) {
-			skipped = append(skipped, inst.App+": already current")
+			skipped = append(skipped, inst.App+pluginkit.AlreadyCurrent)
 			continue
 		}
 		task, err := h.startUpgrade(inst.ID, h.upgradeOptions(postgres.ModeLogical, inst.Runtime))
@@ -338,7 +338,7 @@ func clusterUpgradeSkip(rel *ct.Release, err error, storedEngine string) bool {
 
 // skipClusterUpgrade is true when the instance already runs this plugin's
 // major version. A new plugin image (plugin:update --rebuild) and a new patch
-// release are not an engine upgrade: refreshIsolatedImages moves the instance
+// release are not an engine upgrade: refreshIsolatedImagesOnly moves the instance
 // onto the new image. Follow/promote must not run on every API boot.
 func skipClusterUpgrade(installedEngine string) bool {
 	return postgres.SameEngineVersion(installedEngine, postgres.EngineVersion())

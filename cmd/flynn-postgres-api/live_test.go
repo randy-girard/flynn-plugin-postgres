@@ -1081,23 +1081,28 @@ func TestClaimImageSwapMissingApp(t *testing.T) {
 	}
 }
 
-func TestImageSwapReplicaExists(t *testing.T) {
+func TestSwapCopiesAreOnTheCurrentImage(t *testing.T) {
+	const image = "11111111-0000-0000-0000-0000000000bb"
 	c := &fakeOrphanReaper{
-		apps: []*ct.App{
-			{ID: "basin-id", Name: "postgresql-basin-73690"},
-			{ID: "upland-id", Name: "postgresql-upland-22935"},
-			{ID: "meadow-id", Name: "postgresql-meadow-99423"},
-		},
+		apps: []*ct.App{{ID: "basin-id", Name: "postgresql-basin-73690"}, {ID: "meadow-id", Name: "postgresql-meadow-99423"}},
 		releases: map[string]*ct.Release{
-			"upland-id": {ArtifactIDs: []string{"img-old"}, Env: map[string]string{"FLYNN_POSTGRES_LEADER": "postgresql-basin-73690"}},
-			"meadow-id": {ArtifactIDs: []string{"img-new"}, Env: map[string]string{"FLYNN_POSTGRES_LEADER": "postgresql-basin-73690"}},
+			"meadow-id": {ArtifactIDs: []string{image}, Env: map[string]string{"FLYNN_POSTGRES_LEADER": "postgresql-basin-73690"}},
 		},
 	}
-	if !imageSwapReplicaExists(c, "postgresql-basin-73690", "img-new") {
-		t.Fatal("refresh replica on the new image must count as in progress")
+	h := &handler{imageID: image}
+	if got, err := h.swapCopies().Of(c, "postgresql-basin-73690"); err != nil || got != "postgresql-meadow-99423" {
+		t.Errorf("%q %v", got, err)
 	}
-	if imageSwapReplicaExists(c, "postgresql-basin-73690", "img-newer") {
-		t.Fatal("an old user follower must not block a later image")
+	h.imageID = "11111111-0000-0000-0000-0000000000cc"
+	if got, err := h.swapCopies().Of(c, "postgresql-basin-73690"); err != nil || got != "" {
+		t.Errorf("a copy that an earlier swap left behind: %q %v", got, err)
+	}
+	h.imageID = image
+	for _, env := range []string{postgres.EnvAutoFailover, postgres.EnvPlatformReplica} {
+		c.releases["meadow-id"].Env = map[string]string{"FLYNN_POSTGRES_LEADER": "postgresql-basin-73690", env: "true"}
+		if got, err := h.swapCopies().Of(c, "postgresql-basin-73690"); err != nil || got != "" {
+			t.Errorf("%s: %q %v", env, got, err)
+		}
 	}
 }
 

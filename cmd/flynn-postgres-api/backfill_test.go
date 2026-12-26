@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -17,6 +21,43 @@ import (
 type oldCtl struct {
 	*promoteCtl
 	err error
+	// claimed is the job that writes its claim of a swap after each other one.
+	claimed string
+}
+
+func (c *oldCtl) UpdateAppMeta(app *ct.App) error {
+	if c.claimed != "" && app.Meta[imageSwapMetaKey] != "" {
+		app.Meta[imageSwapMetaKey] = c.claimed
+	}
+	return c.promoteCtl.UpdateAppMeta(app)
+}
+
+// CreateApp fails: the rest of a swap has its own tests.
+func (c *oldCtl) CreateApp(*ct.App) error { return errors.New("no more room") }
+
+// maintain is pg:maintenance for apps, or for all, as the CLI gets it.
+func maintain(t *testing.T, h *handler, apps ...string) (tasks int, skipped, notes string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"all": len(apps) == 0, "instances": strings.Join(apps, ",")})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/cluster/maintenance", bytes.NewReader(body)))
+	var res struct {
+		Tasks             []*postgres.Task
+		Skipped, Scrubbed []string
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusAccepted {
+		t.Fatalf("%d %s (%v)", rec.Code, rec.Body, err)
+	}
+	return len(res.Tasks), strings.Join(res.Skipped, "\n"), strings.Join(res.Scrubbed, "\n")
+}
+
+// swapEnds waits until the swap of app is over, which this rig lets fail.
+func (r *promoteRig) swapEnds(app string) {
+	r.t.Helper()
+	eventually(r.t, "the claim of "+app+" is gone", func() bool {
+		a, err := r.ctl.GetApp(app)
+		return err == nil && a.Meta[imageSwapMetaKey] == ""
+	})
 }
 
 func (c *oldCtl) ListDBRuntimes() (*dbruntime.Catalog, error) {
@@ -47,6 +88,9 @@ func newOldRig(t *testing.T, image string) (*promoteRig, *oldCtl, *postgres.Inst
 	}
 	ctl := &oldCtl{promoteCtl: rig.ctl}
 	rig.h.client = ctl
+	settle, scrub := imageSwapSettle, scrubFollowerAttachmentsFn
+	imageSwapSettle, scrubFollowerAttachmentsFn = 0, func(*handler, map[string]struct{}) []string { return nil }
+	t.Cleanup(func() { imageSwapSettle, scrubFollowerAttachmentsFn = settle, scrub })
 	rig.clearOps()
 	return rig, ctl, leader, fol
 }
@@ -88,7 +132,7 @@ func TestRefreshInPlaceGivesAnOldPrimaryItsSize(t *testing.T) {
 
 	rig, ctl, leader, _ = newOldRig(t, "img-before")
 	ctl.err = errors.New("no answer")
-	rig.h.refreshIsolatedImages()
+	rig.h.refreshIsolatedImagesOnly(nil)
 	err := rig.h.refreshPrimaryInPlace(leader)
 	if err == nil || !strings.Contains(err.Error(), "database runtimes") || len(rig.opsWith("scale ")) != 0 {
 		t.Fatalf("err %v ops %v", err, rig.opsWith("scale "))
@@ -117,5 +161,108 @@ func TestAReplacementDoesNotCopyMissingLimits(t *testing.T) {
 	res, err := instanceResources(ctl, dbruntime.EnginePostgres, "standard-1", 0, 0, leader.App)
 	if err != nil || dbruntime.MemoryLimitOf(res) != largeRuntime().Memory {
 		t.Fatalf("%v %v, want the memory of %+v", res, err, largeRuntime())
+	}
+}
+
+// Without the runtimes no instance restarts: it would need another restart for
+// its limits. The answer called them current (review of NEW-75).
+func TestMaintenanceStopsWithoutTheRuntimes(t *testing.T) {
+	rig, ctl, leader, fol := newOldRig(t, "img-before")
+	ctl.err = errors.New("no answer")
+	tasks, skipped, _ := maintain(t, rig.h)
+	if tasks != 0 || len(rig.opsWith("scale ")) != 0 || strings.Contains(skipped, "current") {
+		t.Errorf("%d tasks, skipped %q, ops %v", tasks, skipped, rig.ops)
+	}
+	for _, app := range []string{leader.App, fol.App} {
+		if !strings.Contains(skipped, app+": list database runtimes: no answer") {
+			t.Errorf("%s is not in %q", app, skipped)
+		}
+	}
+	// One on the current image may still lack its limits.
+	ctl.releases[ctl.current[leader.App]].ArtifactIDs = []string{rig.h.imageID}
+	if _, skipped, _ := maintain(t, rig.h, leader.App); skipped != leader.App+": list database runtimes: no answer" {
+		t.Errorf("on the current image: skipped %q", skipped)
+	}
+}
+
+// A follower that was refreshed looked like the copy of a running swap, and the
+// primary was never moved (NEW-151).
+func TestAFollowerOnTheCurrentImageIsNoSwap(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		rig, ctl, leader, fol := newOldRig(t, "img-before")
+		_, skipped, notes := maintain(t, rig.h, fol.App)
+		if ctl.currentRelease(t, fol.App).ArtifactIDs[0] != rig.h.imageID || skipped != "" || notes != fol.App+" was restarted and runs the current image now" {
+			t.Fatalf("the follower: skipped %q, notes %q", skipped, notes)
+		}
+		if auto { // A failover replica is no resource.
+			ctl.releases[ctl.current[fol.App]].Env[postgres.EnvAutoFailover] = "true"
+			ctl.resources = ctl.resources[:1]
+		}
+		if tasks, skipped, _ := maintain(t, rig.h, leader.App); tasks != 1 || skipped != "" {
+			t.Errorf("auto %v: %d tasks, skipped %q", auto, tasks, skipped)
+		}
+		// This swap fails, and then the primary restarts in place.
+		rig.swapEnds(leader.App)
+		checkSized(t, rig, leader.App)
+	}
+}
+
+func TestMaintenanceSaysThatASwapRuns(t *testing.T) {
+	// Its copy is nobody's resource, and no failover replica.
+	rig, ctl, leader, fol := newOldRig(t, "img-before")
+	maintain(t, rig.h, fol.App)
+	ctl.resources = ctl.resources[:1]
+	if tasks, skipped, _ := maintain(t, rig.h, leader.App); tasks != 0 || !strings.Contains(skipped, leader.App+": "+fol.App+", which was made to take its place") {
+		t.Errorf("a copy: %d tasks, skipped %q", tasks, skipped)
+	}
+	// Another process took the swap after the look at the locks.
+	rig, ctl, leader, _ = newOldRig(t, "img-before")
+	ctl.claimed = "job-b"
+	if tasks, skipped, _ := maintain(t, rig.h, leader.App); tasks != 0 || skipped != leader.App+": another API process is making a new primary for it" {
+		t.Errorf("a lost claim: %d tasks, skipped %q", tasks, skipped)
+	}
+	// Another process copies the data, or changes the primary.
+	for _, lock := range []string{"upgrade/", ""} {
+		rig, ctl, leader, _ := newOldRig(t, "img-before")
+		held, err := rig.otherProcess().locks.Acquire(lock + leader.App)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks, skipped, _ := maintain(t, rig.h, leader.App)
+		held.Release()
+		if app, _ := ctl.GetApp(leader.App); tasks != 0 || !strings.HasPrefix(skipped, leader.App+": ") || strings.Contains(skipped, "current") || app.Meta[imageSwapMetaKey] != "" {
+			t.Errorf("lock %q: %d tasks, skipped %q, meta %v", lock, tasks, skipped, app.Meta)
+		}
+	}
+}
+
+// A switch that did not end keeps its claim to itself: no upgrade starts, and the
+// watch can repair the followers again.
+func TestMaintenanceLeavesAnUnfinishedSwitch(t *testing.T) {
+	rig, _, leader, fol := newOldRig(t, "img-before")
+	promoteThenCrash(t, rig, fol)
+	rig.clearOps()
+	tasks, skipped, _ := maintain(t, rig.h, leader.App, fol.App)
+	if tasks != 0 || len(rig.opsWith("scale ")) != 0 || !strings.Contains(skipped, "is not finished") || strings.Contains(skipped, "current\n") {
+		t.Errorf("%d tasks, skipped %q, ops %v", tasks, skipped, rig.ops)
+	}
+	for _, name := range []string{leader.App, fol.App} {
+		if app, err := rig.ctl.GetApp(name); err == nil && app.Meta[imageSwapMetaKey] != "" {
+			t.Errorf("%s keeps the claim", name)
+		}
+	}
+}
+
+// A follower that may be needed for a failover is not restarted.
+func TestMaintenanceDoesNotRestartAFollowerItHasToKeep(t *testing.T) {
+	rig, _, leader, fol := newOldRig(t, "img-before")
+	app, _ := rig.ctl.GetApp(leader.App)
+	app.Meta = map[string]string{imageSwapMetaKey: "job-a"} // Its copy takes over soon.
+	if err := rig.ctl.UpdateAppMeta(app); err != nil {
+		t.Fatal(err)
+	}
+	_, skipped, notes := maintain(t, rig.h, fol.App)
+	if len(rig.opsWith("scale ")) != 0 || notes != "" || !strings.HasPrefix(skipped, fol.App+": it does not run on the current image yet: ") {
+		t.Errorf("skipped %q, notes %q, ops %v", skipped, notes, rig.ops)
 	}
 }
