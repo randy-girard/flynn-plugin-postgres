@@ -147,9 +147,13 @@ func backupTargetHandler(releases map[string]map[string]string) (*handler, *ct.R
 type backupJobs struct {
 	controller.Client
 	releases map[string]map[string]string
+	broken   string // the app whose release cannot be read
 }
 
 func (c backupJobs) GetAppRelease(app string) (*ct.Release, error) {
+	if app == c.broken {
+		return nil, errors.New("status 503")
+	}
 	env, ok := c.releases[app]
 	if !ok {
 		return nil, controller.ErrNotFound
@@ -188,5 +192,12 @@ func TestRestoreLocksTheOtherResourceOfTheInstance(t *testing.T) {
 	}
 	if got := strings.Join(locked, " "); got != "res-1 res-2" {
 		t.Errorf("the restore locked %q", got)
+	}
+
+	// It may be on the same instance, and its backup may start during the restore.
+	locked = nil
+	h.client = backupJobs{releases: h.client.(backupJobs).releases, broken: backupPGC}
+	if err := (liveBackups{h}).Restore("res-2", "20261225T020000Z"); err == nil || !strings.Contains(err.Error(), "res-4") || len(locked) != 0 {
+		t.Errorf("restore while a resource cannot be read: %v, locked %v", err, locked)
 	}
 }

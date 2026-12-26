@@ -267,7 +267,7 @@ func (h *handler) siblings(target tenantbackup.Target) ([]string, error) {
 			return "", err
 		}
 		return inst.App, nil
-	}), nil
+	})
 }
 
 func (h *handler) backupDestination() (tenantbackup.Destination, error) {
@@ -330,7 +330,7 @@ type releasedPG struct {
 func (h *handler) backupInstance(res *ct.Resource) (releasedPG, error) {
 	name := strings.TrimSpace(res.Env["FLYNN_POSTGRES"])
 	if !postgres.IsolatedInstanceApp(name) {
-		return releasedPG{}, errors.New("this postgres resource has no instance of its own to back up")
+		return releasedPG{}, tenantbackup.NoInstance("this postgres resource has no instance of its own to back up")
 	}
 	return tenantbackup.ServingInstance(name, h.releasedInstance, func(p releasedPG) tenantbackup.Served {
 		return tenantbackup.Served{App: p.App, Name: p.StableService(), Role: string(p.Role), Leader: p.LeaderID}
@@ -354,7 +354,7 @@ func (h *handler) releasedInstance(ref string) (releasedPG, error) {
 				return releasedPG{inst, url}, nil
 			}
 		}
-		err = errors.New("it has no postgres instance")
+		err = tenantbackup.NoInstance("it has no postgres instance")
 	}
 	return releasedPG{}, fmt.Errorf("read the release of %s: %w", ref, err)
 }
