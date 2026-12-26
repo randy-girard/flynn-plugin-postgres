@@ -335,12 +335,6 @@ func TestCardDoesNotSayTLSIsRequired(t *testing.T) {
 	}
 }
 
-func TestProgressScriptKeepsTheAppIDInItsString(t *testing.T) {
-	if s := dashProgressScript(`x"</script><script>pwned()</script>`); strings.Count(s, "</script>") != 1 || strings.Contains(s, `x"`) {
-		t.Fatal(s)
-	}
-}
-
 // DATA-35: a name in a handler attribute is script once the browser has decoded
 // the attribute.
 func TestDashFormsAskWithoutInlineScript(t *testing.T) {

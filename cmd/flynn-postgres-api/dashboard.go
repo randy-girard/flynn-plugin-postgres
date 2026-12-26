@@ -1144,7 +1144,7 @@ func (h *handler) dashReplication(w http.ResponseWriter, r *http.Request, sess *
 			b.WriteString(h.dashAddFollowerPanel(followable))
 		}
 	}
-	b.WriteString(dashProgressScript(sess.AppID))
+	b.WriteString(pluginui.ProgressScript(sess.AppID))
 	writeDash(w, sess, "Followers", b.String())
 }
 
@@ -1653,45 +1653,6 @@ func dashAddFollowerFields(primaries []*postgres.Instance, auto bool) string {
 		b.WriteString(`<p class="hint">Cluster availability is system. This follower stays read-only. The platform replica is the failover target.</p>`)
 	}
 	return b.String()
-}
-
-func dashProgressScript(appID string) string {
-	// Unlike strconv.Quote, this leaves no "</script>" in the page.
-	topic, _ := json.Marshal("app:" + strings.TrimSpace(appID) + "/progress")
-	return `<script>
-(function(){
-  async function tick(){
-    try {
-      const r = await fetch('api/progress', {headers:{Accept:'application/json'}, credentials:'same-origin'});
-      if(r.ok){
-        const data = await r.json();
-        const items = data.followers || [];
-        document.querySelectorAll('tr[data-instance]').forEach(row => {
-          const inst = row.getAttribute('data-instance');
-          const cell = row.querySelector('.replica-status');
-          if(!cell || !inst) return;
-          const p = items.find(x => (x.follower||'').toLowerCase() === inst.toLowerCase());
-          if(!p) return;
-          if(p.ready){
-            cell.innerHTML = '<span class="muted">'+(p.message||'ready')+'</span>';
-            return;
-          }
-          const msg = p.message || (p.percent+'%');
-          cell.innerHTML = '<div class="replica-progress"><progress max="100" value="'+(p.percent||0)+'" aria-label="'+msg.replace(/"/g,'')+'"></progress><span class="replica-progress-label">'+msg.replace(/</g,'')+'</span></div>';
-        });
-      }
-    } catch(e) {}
-  }
-  tick();
-  var topic = ` + string(topic) + `;
-  var s = document.createElement('script');
-  s.src = '/api/live.js';
-  s.onload = function(){
-    if (window.FlynnLive && window.FlynnLive.watch) window.FlynnLive.watch(topic, tick);
-  };
-  document.head.appendChild(s);
-})();
-</script>`
 }
 
 type logicalDatabaseView struct {
