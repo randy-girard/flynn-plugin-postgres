@@ -147,25 +147,44 @@ func (r *replaceRetries) waiting(app string, now time.Time) bool {
 	return now.Before(r.byApp[app].at)
 }
 
+const (
+	leaving = "leaving"
+	joining = "joining"
+)
+
 // recreateFollower starts a new streaming replica, rewrites the old follower's
 // controller attachments onto it, then drops the old isolated app. An app that
 // does not deploy leaves both followers up: its URL names the old one, and the
 // resource names the new one. The next try finishes with that new one
 // (DATA-22).
-func (h *handler) recreateFollower(old, primary *postgres.Instance) error {
+func (h *handler) recreateFollower(t *workTask, old, primary *postgres.Instance) error {
 	if h == nil || h.store == nil || old == nil || primary == nil {
 		return nil
 	}
-	if _, running := h.replacing.LoadOrStore(old.App, struct{}{}); running {
+	if _, running := h.replacing.LoadOrStore(old.App, leaving); running {
 		return nil
 	}
 	defer h.replacing.Delete(old.App)
-	err := h.replaceFollower(old, primary)
-	h.replaceRetries.note(old.App, h.now(), err)
+	// The other API process must not promote old meanwhile: it goes at the end.
+	check, release, err := h.claim(old.App)
+	if errors.Is(err, pluginkit.ErrLocked) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	err = h.replaceFollower(t, old, primary, check)
+	if !errors.Is(err, errLeaseLost) {
+		h.replaceRetries.note(old.App, h.now(), err)
+	}
 	return err
 }
 
-func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
+func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, check func() error) error {
+	if err := t.moveTo(h.copies); err != nil {
+		return err
+	}
 	primary, err := h.store.Get(firstNonEmptyLocal(primary.ID, primary.App))
 	if err != nil || primary == nil {
 		return err
@@ -182,7 +201,7 @@ func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
 		if err := h.recordReplacedResources(old); err != nil {
 			return err
 		}
-		if nf, err = h.startReplacement(old, primary); err != nil {
+		if nf, err = h.startReplacement(t, old, primary); err != nil {
 			return err
 		}
 	} else {
@@ -192,8 +211,19 @@ func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
 		if !h.followerStreaming(nf) {
 			return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
 		}
+		if _, running := h.replacing.LoadOrStore(nf.App, joining); running {
+			// nf is new, or it is being replaced itself.
+			return nil
+		}
 	}
-	if err := h.cutoverAttachedApps(old, nf); err != nil {
+	defer h.replacing.Delete(nf.App)
+	if _, err := h.moveAttachedApps(t, old, nf); err != nil {
+		// A failover may have changed the primary while the apps moved.
+		if cur := h.store.Known(old.ID); cur != nil {
+			if now := h.store.Known(cur.LeaderID); now != nil {
+				primary = now
+			}
+		}
 		if named, listErr := h.startedReplacement(old, primary); listErr == nil && named == nil {
 			// Nothing moved, so no later try would find nf.
 			h.dropReplacement(old, nf)
@@ -204,6 +234,9 @@ func (h *handler) replaceFollower(old, primary *postgres.Instance) error {
 		h.log.Info("replaced follower", "from", old.App, "to", nf.App, "primary", primary.App)
 	}
 	h.emitTopology(postgres.CodeFollowerStarted, nf, primary.App, nf.App, "replaced="+old.App)
+	if err := errors.Join(t.mayChange(), check()); err != nil {
+		return err
+	}
 	dropErr := h.afterDrop()(old)
 	h.store.Forget(old.ID)
 	return dropErr
@@ -291,7 +324,7 @@ func (h *handler) startedReplacement(old, primary *postgres.Instance) (*postgres
 
 // startReplacement starts a replica of primary that can take over from old,
 // and waits until it has caught up.
-func (h *handler) startReplacement(old, primary *postgres.Instance) (*postgres.Instance, error) {
+func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance) (*postgres.Instance, error) {
 	auto := old.AutoFailover
 	_ = h.store.SetAutoFailover(old.ID, false)
 	nf, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
@@ -310,11 +343,19 @@ func (h *handler) startReplacement(old, primary *postgres.Instance) (*postgres.I
 		_ = h.store.SetAutoFailover(old.ID, auto)
 		return nil, err
 	}
+	h.replacing.Store(nf.App, joining)
 	err = h.startInstance(nf)
+	if cur := h.store.Known(nf.ID); err == nil && cur != nil && cur.LeaderID != nf.LeaderID {
+		// A failover changed the primary before nf had a release to change.
+		err = h.retargetFollowerJob(cur)
+	}
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), postgres.DefaultUpgradeTimeout)
+		ctx, cancel := context.WithTimeout(t.context(), postgres.DefaultUpgradeTimeout)
 		defer cancel()
 		err = h.store.Wait(ctx, nf.ID)
+		if lost := t.mayChange(); lost != nil {
+			err = lost
+		}
 	}
 	if err != nil {
 		h.dropReplacement(old, nf)
@@ -324,33 +365,33 @@ func (h *handler) startReplacement(old, primary *postgres.Instance) (*postgres.I
 }
 
 func (h *handler) dropReplacement(old, nf *postgres.Instance) {
+	h.replacing.Delete(nf.App)
 	_ = h.afterDrop()(nf)
 	h.store.Forget(nf.ID)
 	_ = h.store.SetAutoFailover(old.ID, nf.AutoFailover)
 }
 
-func (h *handler) replaceBrokenFollowers() {
-	if h == nil || h.store == nil || !h.live() {
+func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance) {
+	if h == nil || h.store == nil || !h.live() || fol == nil {
 		return
 	}
-	for _, fol := range h.store.All() {
-		if fol == nil || fol.Role != postgres.RoleFollower {
-			continue
-		}
-		if skip := h.skipFollowerReplace(fol); skip != "" {
-			continue
-		}
-		recovering, _, ok := queryFollowerReplay(fol.MaintenanceURL())
-		if !ok || recovering {
-			continue
-		}
-		primary, err := h.store.Get(fol.LeaderID)
-		if err != nil || primary == nil {
-			continue
-		}
-		if err := h.recreateFollower(fol, primary); err != nil && h.log != nil {
-			h.log.Error("replace broken follower", "app", fol.App, "err", err)
-		}
+	// This task may just have promoted it.
+	if fol = h.store.Known(fol.ID); fol == nil || fol.Role != postgres.RoleFollower || h.changing(fol) {
+		return
+	}
+	if skip := h.skipFollowerReplace(fol); skip != "" {
+		return
+	}
+	recovering, _, ok := queryFollowerReplay(fol.MaintenanceURL())
+	if !ok || recovering {
+		return
+	}
+	primary, err := h.store.Get(fol.LeaderID)
+	if err != nil || primary == nil {
+		return
+	}
+	if err := h.recreateFollower(t, fol, primary); err != nil && h.log != nil {
+		h.log.Error("replace broken follower", "app", fol.App, "err", err)
 	}
 }
 

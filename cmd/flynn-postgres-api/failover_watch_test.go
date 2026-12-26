@@ -109,7 +109,7 @@ func TestConsiderFailoverFencesBeforePromoteAndKeepsURL(t *testing.T) {
 		return nil
 	}
 	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
-	h.considerFailover(downFor(fol.ID, time.Minute), fol)
+	h.considerFailover(nil, downFor(fol.ID, time.Minute), fol)
 	if scaled != "rel-running" {
 		t.Fatalf("scaled %q", scaled)
 	}
@@ -140,7 +140,7 @@ func TestJobListErrorDoesNotPromote(t *testing.T) {
 	h := newHandler(s)
 	h.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("controller") }
 	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
-	h.considerFailover(downFor(fol.ID, time.Minute), fol)
+	h.considerFailover(nil, downFor(fol.ID, time.Minute), fol)
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {
 		t.Fatalf("role %s", got.Role)
@@ -164,7 +164,7 @@ func TestFenceFailureDoesNotPromote(t *testing.T) {
 	}
 	h.scaleRelease = func(string, string, ct.ScaleOptions) error { return errors.New("host down") }
 	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
-	h.considerFailover(downFor(fol.ID, time.Minute), fol)
+	h.considerFailover(nil, downFor(fol.ID, time.Minute), fol)
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {
 		t.Fatalf("role %s", got.Role)
@@ -232,11 +232,10 @@ func TestFailoverLeaseFollowerDoesNotReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := newHandler(s)
-	h.failoverLeader = func() bool { return false }
 	h.availability = func() (string, error) { return postgres.AvailabilityManual, nil }
 	h.jobs = func(string) ([]*ct.Job, error) { return nil, nil }
 	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
-	h.reconcileAutoFailover(downFor(fol.ID, time.Minute))
+	h.failoverTick(downFor(fol.ID, time.Minute), false)
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {
 		t.Fatalf("non-leader promoted: %s", got.Role)

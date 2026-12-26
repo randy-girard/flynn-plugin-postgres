@@ -20,7 +20,7 @@ import (
 //     lost its lock does nothing more.
 //   - The switch is stored on the app before the first step
 //     (pluginkit.MetaSwitch). The failover watch ends one whose job died
-//     (settleSwitches), and promotes nothing before that.
+//     (startSettling), and promotes nothing before that.
 //   - A primary is replaced only after it shut down cleanly and the replica has
 //     its last record (proveComplete). Else it starts again.
 //   - The new primary registers with discoverd only after it accepted a write
@@ -92,7 +92,7 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 		if err != nil {
 			release()
 			if errors.Is(err, pluginkit.ErrLocked) {
-				return nil, nil, fmt.Errorf("a promote, unfollow or upgrade of %s is already running; retry when it finishes: %w", app, err)
+				return nil, nil, fmt.Errorf("a promote, unfollow, upgrade or replacement of %s is already running; retry when it finishes: %w", app, err)
 			}
 			return nil, nil, fmt.Errorf("nothing was changed: %w", err)
 		}
@@ -428,10 +428,12 @@ func (h *handler) switchOn(app string) (*pluginkit.Switch, error) {
 	return pluginkit.SwitchOf(a)
 }
 
-// settleSwitches ends the switches whose API job died, or lost the controller
-// or its lock in the middle. Only the holder of the failover lease calls it, on
-// every tick, before it looks for a dead primary.
-func (h *handler) settleSwitches(down *failoverDowntime) {
+// startSettling ends the switches whose API job died, or lost the controller or
+// its lock in the middle. Only the holder of the failover lease calls it, on
+// every tick. Until such a switch is settled, considerFailover leaves its
+// instances alone. One that has begun to settle goes on without the lease: it
+// has the lock.
+func (h *handler) startSettling(term *failoverTerm) {
 	if !h.live() || h.locks == nil || h.records == nil {
 		return
 	}
@@ -443,19 +445,33 @@ func (h *handler) settleSwitches(down *failoverDowntime) {
 		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" || !postgresApp(app) {
 			continue
 		}
-		what, err := h.settleSwitch(app)
-		switch {
-		case errors.Is(err, pluginkit.ErrLocked):
-			// It still runs.
-		case err != nil:
-			if down.firstNote("settle "+app.ID, err.Error()) {
-				h.logSwitch("an unfinished switch cannot be settled yet", "app", app.Name, "err", err)
-			}
-		case what != "":
-			delete(down.logged, "settle "+app.ID)
-			h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
+		names := []string{app.Name}
+		if s, err := pluginkit.SwitchOf(app); err == nil {
+			names = switchNames(s)
 		}
+		h.work.start(term.ctx, h.promotes, names, func(*workTask) {
+			what, err := h.settleSwitch(app)
+			switch {
+			case errors.Is(err, pluginkit.ErrLocked):
+				// It still runs.
+			case err != nil:
+				if term.down.firstNote("settle "+app.ID, err.Error()) {
+					h.logSwitch("an unfinished switch cannot be settled yet", "app", app.Name, "err", err)
+				}
+			case what != "":
+				term.down.forget("settle " + app.ID)
+				h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
+			}
+		})
 	}
+}
+
+func switchNames(s *pluginkit.Switch) []string {
+	names := []string{s.Temp}
+	if s.Original != "" {
+		names = append(names, s.Original)
+	}
+	return names
 }
 
 func postgresApp(app *ct.App) bool {
@@ -471,11 +487,7 @@ func (h *handler) settleSwitch(app *ct.App) (what string, err error) {
 	if err != nil {
 		return "", err
 	}
-	names := []string{s.Temp}
-	if s.Original != "" {
-		names = append(names, s.Original)
-	}
-	check, release, err := h.claim(names...)
+	check, release, err := h.claim(switchNames(s)...)
 	if err != nil {
 		return "", err
 	}

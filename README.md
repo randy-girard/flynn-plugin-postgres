@@ -208,7 +208,14 @@ promotes a follower the other process created. A follower of a primary with
 no running job, or one whose job is younger than two minutes, is never
 replaced as broken. The replacement replica is owned by the tenant that owns
 the resource (not the instance app), and destroying it clears the primary's
-pending replica in its release, so neither process makes another. Host
+pending replica in its release, so neither process makes another. The lease
+holder looks after the primaries side by side: a follower that is being copied,
+or a server that does not answer, does not delay the failover of another
+primary, and one instance never has two of these jobs at a time. A process that
+loses the lease stops before its next change, and the next holder goes on from
+there; only a failover that has already stopped the old primary is finished.
+One controller request of the API may take 30 seconds, and one SQL statement a
+minute. Host
 fits for `flynn-avoid-host-ids` count only the jobs the scheduler counts
 toward `flynn-max-processes` (not system apps), and are reused for 5 seconds
 at most on either process; an error is never reused.

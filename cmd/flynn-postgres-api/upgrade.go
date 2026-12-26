@@ -190,7 +190,7 @@ func (h *handler) autoStartClusterUpgrades() {
 		return
 	}
 	go func() {
-		h.reapOrphanInstances()
+		h.reapOrphanInstances(nil)
 		if !pluginkit.MaintenanceAuto() {
 			if h.log != nil {
 				h.log.Info("cluster upgrades", "skipped", "set MAINTENANCE_AUTO=true to upgrade instances when the plugin starts")

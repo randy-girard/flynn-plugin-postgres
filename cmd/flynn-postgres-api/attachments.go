@@ -172,6 +172,12 @@ func (h *handler) allResources() ([]*ct.Resource, error) {
 // deploy; running it again finishes the rest (rows already moved and apps
 // already deployed are no-ops).
 func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
+	return h.moveAttachedApps(nil, previous, promoted)
+}
+
+// moveAttachedApps is cutoverAttachedAppsReport in a task of the watch: it also
+// stops when the lease is lost.
+func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
 	if h == nil || promoted == nil || strings.TrimSpace(promoted.App) == "" {
 		return nil, nil
 	}
@@ -211,6 +217,9 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 		applyPostgresResourceEnv(promoted, r.Env, leader)
 		stripTenantPostgresCredentials(r.Env)
 		changedURLs := changedURLEnv(before, r.Env)
+		if err := t.mayChange(); err != nil {
+			return out, err
+		}
 		if h.client != nil && !envEqual(before, r.Env) {
 			if err := h.client.PutResource(r); err != nil {
 				return out, fmt.Errorf("put resource %s: %w", r.ID, err)
@@ -224,6 +233,9 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 				continue
 			}
 			seen[appID] = true
+			if err := t.mayChange(); err != nil {
+				return out, err
+			}
 			if err := deployTenantPostgresEnv(h.client, appID, previous, promoted); err != nil {
 				return out, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err)
 			}

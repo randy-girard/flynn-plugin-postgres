@@ -15,6 +15,10 @@ import (
 	controller "github.com/randy-girard/flynn/controller/client"
 )
 
+// sqlTimeout is how long one statement of the plugin may take, with the
+// connect. Dumps and restores have their own limits.
+var sqlTimeout = time.Minute
+
 // runSQL runs a single statement against a postgres URL. The password goes
 // to psql in PGPASSWORD, never on argv. Tests replace it.
 var runSQL = func(connURL, query string) (string, error) {
@@ -28,7 +32,12 @@ var runSQL = func(connURL, query string) (string, error) {
 		return "", err
 	}
 	var out bytes.Buffer
-	if err := runPG(context.Background(), cmd, nil, &out); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), sqlTimeout)
+	defer cancel()
+	if err := runPG(ctx, cmd, nil, &out); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("no answer within %s: %w", sqlTimeout, err)
+		}
 		return "", err
 	}
 	return out.String(), nil

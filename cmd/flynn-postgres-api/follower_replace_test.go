@@ -79,7 +79,7 @@ func TestRecreateFollowerRestoresAutoFailoverWhenStartFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &handler{store: s}
-	if err := h.recreateFollower(fol, leader); err == nil {
+	if err := h.recreateFollower(nil, fol, leader); err == nil {
 		t.Fatal("start without controller must fail")
 	}
 	got, err := s.Get(fol.ID)

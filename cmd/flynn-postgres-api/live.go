@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/datastoreguard"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
@@ -818,14 +819,35 @@ func orphanFollowerRelease(rel *ct.Release) bool {
 	return rel.Env["FLYNN_POSTGRES_ROLE"] == string(postgres.RoleFollower) || strings.TrimSpace(rel.Env["FLYNN_POSTGRES_LEADER"]) != ""
 }
 
-func (h *handler) reapOrphanInstances() {
+// leasedClient asks the task before each change that a reaper makes.
+type leasedClient struct {
+	controller.Client
+	task *workTask
+}
+
+func (c leasedClient) DeleteApp(id string) (*ct.AppDeletion, error) {
+	if err := c.task.mayChange(); err != nil {
+		return nil, err
+	}
+	return c.Client.DeleteApp(id)
+}
+
+func (c leasedClient) UpdateAppMeta(app *ct.App) error {
+	if err := c.task.mayChange(); err != nil {
+		return err
+	}
+	return c.Client.UpdateAppMeta(app)
+}
+
+func (h *handler) reapOrphanInstances(t *workTask) {
 	if h == nil || h.client == nil {
 		return
 	}
-	deleted, err := reapOrphanPostgresApps(h.client)
+	c := leasedClient{h.client, t}
+	deleted, err := reapOrphanPostgresApps(c)
 	reaper := retiredReaper
 	reaper.Serving = h.retiredReplaced
-	retired, rerr := reaper.Reap(h.client)
+	retired, rerr := reaper.Reap(c)
 	deleted = append(deleted, retired...)
 	err = errors.Join(err, rerr)
 	if h.log != nil {
@@ -991,7 +1013,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 			}
 			primary, err := h.store.Get(inst.LeaderID)
 			if err == nil && primary != nil {
-				if err := h.recreateFollower(inst, primary); err != nil && h.log != nil {
+				if err := h.recreateFollower(nil, inst, primary); err != nil && h.log != nil {
 					h.log.Error("replace leftover follower", "app", inst.App, "err", err)
 				}
 			}

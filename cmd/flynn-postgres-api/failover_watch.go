@@ -1,10 +1,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -179,14 +179,25 @@ func (h *handler) startFailoverWatch() {
 	if h == nil || h.client == nil || h.store == nil {
 		return
 	}
-	var leader atomic.Bool
-	h.failoverLeader = leader.Load
-	go h.failoverLeaseLoop(&leader)
+	go h.failoverLeaseLoop()
 }
 
-func (h *handler) failoverLeaseLoop(leader *atomic.Bool) {
-	down := newFailoverDowntime()
-	var lastReap time.Time
+// failoverTerm is the time in which this process has the failover lease. down
+// is what it saw in that time: a new term waits a full grace period that it
+// observed itself before promoting. ctx ends with the term, and so do the
+// tasks that have it.
+type failoverTerm struct {
+	ctx  context.Context
+	end  context.CancelFunc
+	down *failoverDowntime
+}
+
+func newFailoverTerm() *failoverTerm {
+	ctx, end := context.WithCancel(context.Background())
+	return &failoverTerm{ctx: ctx, end: end, down: newFailoverDowntime()}
+}
+
+func (h *handler) failoverLeaseLoop() {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3000"
@@ -201,7 +212,6 @@ func (h *handler) failoverLeaseLoop(leader *atomic.Bool) {
 			time.Sleep(time.Second)
 			continue
 		}
-		self := hb.Addr()
 		leaders := make(chan *discoverd.Instance)
 		stream, err := dc.Service(failoverServiceName).Leaders(leaders)
 		if err != nil {
@@ -210,27 +220,7 @@ func (h *handler) failoverLeaseLoop(leader *atomic.Bool) {
 			continue
 		}
 		ticker := time.NewTicker(autoFailoverTick)
-		stopped := false
-		for !stopped {
-			select {
-			case inst, ok := <-leaders:
-				if !ok {
-					h.failoverLeaseChanged(leader, down, false)
-					stopped = true
-					break
-				}
-				if inst == nil {
-					continue
-				}
-				h.failoverLeaseChanged(leader, down, inst.Addr == self)
-			case <-ticker.C:
-				h.failoverTick(down, leader.Load())
-				if leader.Load() && time.Since(lastReap) >= time.Minute {
-					h.reapOrphanInstances()
-					lastReap = time.Now()
-				}
-			}
-		}
+		h.watchFailoverLease(hb.Addr(), leaders, ticker.C)
 		ticker.Stop()
 		_ = hb.Close()
 		if stream != nil {
@@ -240,46 +230,124 @@ func (h *handler) failoverLeaseLoop(leader *atomic.Bool) {
 	}
 }
 
-// failoverLeaseChanged records a postgres-failover leader event. Any lease
-// change drops every down sighting so the holder waits a full grace period
-// it observed itself before promoting.
-func (h *handler) failoverLeaseChanged(leader *atomic.Bool, down *failoverDowntime, isLeader bool) {
-	if down != nil {
-		down.reset()
+// watchFailoverLease starts the ticks and follows the lease until the leader
+// stream ends. It waits for nothing else, so a lost lease ends the running
+// tasks at once.
+func (h *handler) watchFailoverLease(self string, leaders <-chan *discoverd.Instance, ticks <-chan time.Time) {
+	var term *failoverTerm
+	defer func() {
+		if term != nil {
+			term.end()
+		}
+	}()
+	for {
+		select {
+		case inst, ok := <-leaders:
+			if !ok {
+				return
+			}
+			switch {
+			case inst == nil:
+			case inst.Addr != self:
+				if term != nil {
+					term.end()
+					term = nil
+				}
+			case term == nil:
+				term = newFailoverTerm()
+			default:
+				// Still this process, but another one may have been in between.
+				term.down.reset()
+			}
+		case <-ticks:
+			h.startFailoverTick(term)
+		}
 	}
-	leader.Store(isLeader)
 }
 
-func (h *handler) reconcileAutoFailover(down *failoverDowntime) {
-	if h == nil || h.store == nil {
-		return
-	}
-	if h.failoverLeader != nil && !h.failoverLeader() {
-		return
-	}
+// reapEvery is how often the lease holder looks for instances that nothing
+// uses.
+const reapEvery = time.Minute
+
+// startFailoverWork starts what the lease holder does in a tick. A primary with
+// its failover target is one task, and so is each other follower: a slow one
+// does not keep the watch from seeing that another primary is gone.
+func (h *handler) startFailoverWork(term *failoverTerm) {
+	h.startSettling(term)
 	mode, err := h.currentAvailability()
 	if err != nil {
 		return
 	}
-	h.pruneStoreGoneIsolated()
-	switch mode {
-	case postgres.AvailabilitySystem:
-		for _, fol := range h.store.PlatformReplicas() {
-			h.considerFailover(down, fol)
+	system := mode == postgres.AvailabilitySystem
+	type failoverGroup struct {
+		names   []string
+		targets []*postgres.Instance
+		needs   *postgres.Instance
+	}
+	groups, target := map[string]*failoverGroup{}, map[string]bool{}
+	group := func(ref string) *failoverGroup {
+		if leader := h.store.Known(ref); leader != nil {
+			ref = leader.App
 		}
-		h.provisionMissingPlatformReplicas()
-	default:
-		for _, fol := range h.store.AutoFailoverFollowers() {
-			if fol == nil || fol.PlatformReplica {
-				continue
-			}
-			h.considerFailover(down, fol)
+		if groups[ref] == nil {
+			groups[ref] = &failoverGroup{names: []string{ref}}
 		}
+		return groups[ref]
+	}
+	targets := h.store.PlatformReplicas()
+	if !system {
+		targets = h.store.AutoFailoverFollowers()
 		for _, primary := range h.store.NeedsReplica() {
-			_ = h.ensureAutoFailoverReplica(primary)
+			group(primary.ID).needs = primary
 		}
 	}
-	h.replaceBrokenFollowers()
+	for _, fol := range targets {
+		if fol == nil || fol.PlatformReplica != system {
+			continue
+		}
+		g := group(fol.LeaderID)
+		g.names, g.targets = append(g.names, fol.App), append(g.targets, fol)
+		target[fol.App] = true
+	}
+	for _, g := range groups {
+		h.work.start(term.ctx, h.checks, g.names, func(t *workTask) {
+			for _, fol := range g.targets {
+				h.considerFailover(t, term.down, fol)
+			}
+			if g.needs != nil {
+				_ = h.ensureAutoFailoverReplica(t, g.needs)
+			}
+			for _, fol := range g.targets {
+				h.replaceIfBroken(t, fol)
+			}
+		})
+	}
+	if system {
+		h.startMissingPlatformReplicas(term)
+	}
+	h.startFollowerChecks(term, target)
+	// A new copy is in no resource until it has caught up, and the reaper would
+	// take it for one that nothing uses.
+	if len(h.copies) == 0 && h.reapDue() {
+		h.work.start(term.ctx, h.checks, []string{"reap"}, h.reapOrphanInstances)
+	}
+}
+
+// startFollowerChecks replaces the followers that left recovery. The failover
+// targets are checked with their primary.
+func (h *handler) startFollowerChecks(term *failoverTerm, target map[string]bool) {
+	for _, fol := range h.store.All() {
+		if fol != nil && fol.Role == postgres.RoleFollower && !target[fol.App] {
+			h.work.start(term.ctx, h.checks, []string{fol.App}, func(t *workTask) {
+				h.replaceIfBroken(t, fol)
+			})
+		}
+	}
+}
+
+func (h *handler) reapDue() bool {
+	last, now := h.lastReap.Load(), h.now().UnixNano()
+	return now-last >= int64(reapEvery) && h.lastReap.CompareAndSwap(last, now)
 }
 
 // retargetFollowerJobs restarts user followers so they stream from the
@@ -343,10 +411,7 @@ func (h *handler) currentAvailability() (string, error) {
 	return fetchPostgresAvailability()
 }
 
-func (h *handler) provisionMissingPlatformReplicas() {
-	if h == nil || h.store == nil {
-		return
-	}
+func (h *handler) startMissingPlatformReplicas(term *failoverTerm) {
 	var ids []string
 	for _, primary := range h.store.MissingPlatformReplica() {
 		if primary == nil {
@@ -354,34 +419,36 @@ func (h *handler) provisionMissingPlatformReplicas() {
 		}
 		ids = append(ids, firstNonEmptyLocal(primary.ID, primary.App))
 	}
-	created := 0
 	for _, id := range postgres.BatchIDs(ids, postgres.PlatformReplicaBatch) {
-		if created >= postgres.PlatformReplicaBatch {
-			break
-		}
-		primary, err := h.store.Get(id)
-		if err != nil || primary == nil || h.upgradeInProgress(primary.ID) || h.upgradeInProgress(primary.App) {
+		primary := h.store.Known(id)
+		if primary == nil {
 			continue
 		}
-		host, _ := runningAppHost(h.client, primary.App)
-		if host == "" || !h.otherHostFits(host, primary.Runtime) {
-			_ = h.store.SetReplicaPending(primary.ID, true)
-			continue
-		}
-		if err := h.createPlatformReplica(primary); err != nil {
-			_ = h.store.SetReplicaPending(primary.ID, true)
-			if h.log != nil {
-				h.log.Error("platform replica", "primary", primary.App, "err", err)
+		h.work.start(term.ctx, h.checks, []string{primary.App}, func(t *workTask) {
+			if h.upgradeInProgress(primary.ID) || h.upgradeInProgress(primary.App) {
+				return
 			}
-			continue
-		}
-		created++
+			host, _ := runningAppHost(h.client, primary.App)
+			if host == "" || !h.otherHostFits(host, primary.Runtime) {
+				_ = h.store.SetReplicaPending(primary.ID, true)
+				return
+			}
+			if err := h.createPlatformReplica(t, primary); err != nil {
+				_ = h.store.SetReplicaPending(primary.ID, true)
+				if h.log != nil {
+					h.log.Error("platform replica", "primary", primary.App, "err", err)
+				}
+			}
+		})
 	}
 }
 
-func (h *handler) createPlatformReplica(primary *postgres.Instance) error {
+func (h *handler) createPlatformReplica(t *workTask, primary *postgres.Instance) error {
 	if h == nil || h.store == nil || primary == nil {
 		return nil
+	}
+	if err := t.moveTo(h.copies); err != nil {
+		return err
 	}
 	inst, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
 		Starting:        true,
@@ -439,14 +506,7 @@ func (h *handler) currentHostFits() ([]postgres.HostFit, error) {
 	return hosts, nil
 }
 
-func (h *handler) pruneStoreGoneIsolated() {
-	if h == nil || h.store == nil || h.client == nil {
-		return
-	}
-	_ = h.pruneGoneIsolatedInstances(h.store.All())
-}
-
-func (h *handler) ensureAutoFailoverReplica(primary *postgres.Instance) error {
+func (h *handler) ensureAutoFailoverReplica(t *workTask, primary *postgres.Instance) error {
 	if h == nil || h.store == nil || primary == nil {
 		return nil
 	}
@@ -474,7 +534,7 @@ func (h *handler) ensureAutoFailoverReplica(primary *postgres.Instance) error {
 		}
 		recovering, _, ok := queryFollowerReplay(fol.MaintenanceURL())
 		if ok && !recovering {
-			return h.recreateFollower(fol, primary)
+			return h.recreateFollower(t, fol, primary)
 		}
 		return nil
 	}
@@ -487,9 +547,16 @@ func (h *handler) ensureAutoFailoverReplica(primary *postgres.Instance) error {
 	// A user follower still starts when no other host can take the volume.
 	// autoFailoverPlacementTags then omits flynn-avoid-host-ids.
 	tenant := h.replicaOwner(primary)
+	if err := t.moveTo(h.copies); err != nil {
+		return err
+	}
 	_, err = h.provisionFollow(tenant, tenant, firstNonEmptyLocal(primary.App, primary.ID), primary.Runtime, true)
 	if err != nil {
 		_ = h.store.SetReplicaPending(primary.ID, true)
+		return err
+	}
+	if err := t.mayChange(); err != nil {
+		// The next lease holder finds the replica and clears it.
 		return err
 	}
 	h.clearReplicaPending(primary.ID)

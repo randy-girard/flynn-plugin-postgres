@@ -302,6 +302,15 @@ func execPG(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout
 	if cmd.Password != "" {
 		c.Env = append(c.Env, "PGPASSWORD="+cmd.Password)
 	}
+	if os.Getenv("PGCONNECT_TIMEOUT") == "" {
+		c.Env = append(c.Env, "PGCONNECT_TIMEOUT=10")
+	}
+	if end, ok := ctx.Deadline(); ok {
+		// Killing psql does not stop its statement on the server.
+		limit := fmt.Sprintf("-c statement_timeout=%d", max(time.Until(end).Milliseconds(), 1))
+		c.Env = append(c.Env, "PGOPTIONS="+strings.TrimSpace(os.Getenv("PGOPTIONS")+" "+limit))
+	}
+	c.WaitDelay = 5 * time.Second
 	c.Stdin = stdin
 	c.Stdout = stdout
 	var stderr bytes.Buffer

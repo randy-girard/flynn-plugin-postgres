@@ -38,7 +38,7 @@ func runOutage(rig *promoteRig, fol *postgres.Instance, start time.Time, d time.
 	rig.h.clock = func() time.Time { return now }
 	for elapsed := time.Duration(0); elapsed <= d; elapsed += autoFailoverTick {
 		now = start.Add(elapsed)
-		rig.h.considerFailover(down, fol)
+		rig.h.considerFailover(nil, down, fol)
 	}
 	return down
 }
@@ -135,7 +135,6 @@ func TestAutoFailoverDoesNotPromoteWhenDeposedStampFails(t *testing.T) {
 
 func TestFailoverTickSamplesPrimaryOnEveryProcess(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, true)
-	rig.h.failoverLeader = func() bool { return false }
 	now := time.Now()
 	rig.h.clock = func() time.Time { return now }
 	rig.h.failoverTick(newFailoverDowntime(), false)
@@ -284,7 +283,7 @@ func TestNoReplacementReplicaOnceReleaseNoLongerPending(t *testing.T) {
 	// no longer says it needs one (a user destroyed the replica on the
 	// other process).
 	rig.store.Forget(rig.store.AutoFailoverFollowers()[0].ID)
-	if err := rig.h.ensureAutoFailoverReplica(leader); err != nil {
+	if err := rig.h.ensureAutoFailoverReplica(nil, leader); err != nil {
 		t.Fatalf("ensure: %v (it tried to provision a replica)", err)
 	}
 	if got, _ := rig.store.Get(leader.ID); got.ReplicaPending {

@@ -43,6 +43,9 @@ type promoteOptions struct {
 	// replayed it. Only an auto-failover follower or platform replica.
 	PrimaryDown bool
 	Target      int64
+	// Task is the watch's task. It must still have the lease when the promote
+	// starts to change something.
+	Task *workTask
 }
 
 // promoteFollower is pg:promote, the API and the dashboard (DATA-03). A
@@ -142,6 +145,12 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if err != nil {
 			return nil, err
 		}
+	}
+	// From here on the promote is finished or undone, also without the lease:
+	// stopping in the middle would leave no primary. The lock and the stored
+	// switch keep the next lease holder away meanwhile.
+	if err := opts.Task.mayChange(); err != nil {
+		return nil, fmt.Errorf("promote of %s: %w; nothing was changed", fol.App, err)
 	}
 	sw.promoted = promotedCopy(fol, leader, failover)
 	kept, err := h.runSwitch(sw)
@@ -246,7 +255,7 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, code, reason stri
 		_ = h.stampIsolatedRole(res.PreviousLeader)
 		h.logSync(res.PreviousLeader)
 		h.retargetFollowerJobs(res.Promoted)
-		_ = h.ensureAutoFailoverReplica(res.Promoted)
+		_ = h.ensureAutoFailoverReplica(nil, res.Promoted)
 	}
 	h.logSync(res.Promoted)
 	return nil

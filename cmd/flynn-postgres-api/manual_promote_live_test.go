@@ -203,8 +203,10 @@ type promoteCtl struct {
 	// until its background job has run.
 	slowDelete bool
 	// onCreateApp and onDeleteApp run before an app is created or deleted.
-	onCreateApp  func(*ct.App)
-	onDeleteApp  func(string)
+	onCreateApp func(*ct.App)
+	onDeleteApp func(string)
+	// onDeploy runs during a deploy.
+	onDeploy     func(string)
 	releaseReads atomic.Int64
 }
 
@@ -508,6 +510,9 @@ func (c *promoteCtl) DeployAppRelease(app, id string, _ <-chan struct{}) error {
 		return err
 	}
 	c.rig.op("deploy %s", app)
+	if c.onDeploy != nil {
+		c.onDeploy(app)
+	}
 	return nil
 }
 func (c *promoteCtl) resource(id string) *ct.Resource {

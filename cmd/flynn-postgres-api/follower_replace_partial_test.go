@@ -20,6 +20,12 @@ type replaceCtl struct {
 	failMeta         error
 }
 
+func (c *replaceCtl) newApps() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.created...)
+}
+
 func (c *replaceCtl) UpdateAppMeta(app *ct.App) error {
 	if c.failMeta != nil {
 		return c.failMeta
@@ -52,16 +58,16 @@ func (c *replaceCtl) ListDBRuntimes() (*dbruntime.Catalog, error) {
 
 func (c *replaceCtl) CreateApp(app *ct.App) error {
 	app.ID = app.Name
-	c.created = append(c.created, app.Name)
 	c.mu.Lock()
+	c.created = append(c.created, app.Name)
 	c.apps[app.Name] = app
 	c.mu.Unlock()
 	return nil
 }
 
 func (c *replaceCtl) DeleteApp(name string) (*ct.AppDeletion, error) {
-	c.deleted = append(c.deleted, name)
 	c.mu.Lock()
+	c.deleted = append(c.deleted, name)
 	delete(c.apps, name)
 	delete(c.current, name)
 	c.mu.Unlock()
@@ -160,6 +166,7 @@ func TestRecreateFollowerFinishesAfterRestart(t *testing.T) {
 	rig.h.replaceBrokenFollowers()
 	ctl.failDeploy = nil
 	h := newHandler(rig.store)
+	rig.connect(h, "10.0.0.2:3000")
 	h.client, h.imageID, h.availability, h.hostFits = rig.h.client, rig.h.imageID, rig.h.availability, rig.h.hostFits
 	h.replaceBrokenFollowers()
 	if len(ctl.created) != 1 || strings.Join(ctl.deleted, ",") != fol.App {
@@ -179,6 +186,7 @@ func TestReplacementThatBreaksIsReplacedAfterRestart(t *testing.T) {
 	rig.node(first).stuck = true
 
 	h := newHandler(postgres.NewStore())
+	rig.connect(h, "10.0.0.2:3000")
 	h.client, h.imageID, h.availability, h.hostFits = rig.h.client, rig.h.imageID, rig.h.availability, rig.h.hostFits
 	h.store.LoadMissing = func(name string) *postgres.Instance { return loadLivePostgres(h.client, name) }
 	h.clock = func() time.Time { return now }
@@ -287,7 +295,7 @@ func TestRecreateFollowerWaitsForABrokenReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rig.h.recreateFollower(fol, leader); err == nil || !strings.Contains(err.Error(), "not streaming") {
+	if err := rig.h.recreateFollower(nil, fol, leader); err == nil || !strings.Contains(err.Error(), "not streaming") {
 		t.Fatalf("err %v", err)
 	}
 	if got := urlApp(ctl.currentRelease(t, "shop-b").Env); got != fol.App || len(ctl.deleted) != 0 {

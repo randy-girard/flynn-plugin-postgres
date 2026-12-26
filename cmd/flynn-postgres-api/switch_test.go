@@ -198,7 +198,7 @@ func TestFailoverWaitsForASwitch(t *testing.T) {
 		down := runOutage(rig, fol, start, time.Hour)
 		// The primary gets its grace again when the switch is over.
 		mark("")
-		rig.h.considerFailover(down, fol)
+		rig.h.considerFailover(nil, down, fol)
 		if got := mustGet(t, rig.store, fol.ID); got.Role != postgres.RoleFollower {
 			t.Fatalf("promoted during a switch %q", v)
 		}
@@ -389,7 +389,7 @@ func TestRetiredPrimaryGoesOnlyForAWritablePrimary(t *testing.T) {
 		tc.setup(rig, strings.TrimPrefix(current.ID, "id-"))
 		old := rig.ctl.apps[leader.App]
 		old.Meta[pluginkit.MetaRetiredAt] = time.Now().Add(-pluginkit.RetiredGrace - time.Hour).Format(time.RFC3339)
-		rig.h.reapOrphanInstances()
+		rig.h.reapOrphanInstances(nil)
 		if _, err := rig.ctl.GetApp(old.ID); (err != nil) != tc.want {
 			t.Errorf("%s: deleted %v, want %v", name, err != nil, tc.want)
 		}

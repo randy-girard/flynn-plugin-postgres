@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +29,7 @@ const failoverSampleMaxAge = autoFailoverGrace
 // first saw the target's primary down (since) and when it last saw it down
 // (seen). Both are cleared on every lease change.
 type failoverDowntime struct {
+	mu     sync.Mutex
 	since  map[string]time.Time
 	seen   map[string]time.Time
 	logged map[string]string
@@ -39,12 +42,16 @@ func newFailoverDowntime() *failoverDowntime {
 }
 
 func (d *failoverDowntime) reset() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.since = map[string]time.Time{}
 	d.seen = map[string]time.Time{}
 	d.logged = map[string]string{}
 }
 
 func (d *failoverDowntime) forget(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	delete(d.since, id)
 	delete(d.seen, id)
 	delete(d.logged, id)
@@ -53,6 +60,8 @@ func (d *failoverDowntime) forget(id string) {
 // firstNote is true the first time msg is noted for id in this outage, so a
 // target that stays unpromotable is logged once, not every tick.
 func (d *failoverDowntime) firstNote(id, msg string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.logged[id] == msg {
 		return false
 	}
@@ -63,6 +72,8 @@ func (d *failoverDowntime) firstNote(id, msg string) bool {
 // observeDown records a down sighting at now and returns how long the
 // primary has been down without a gap longer than autoFailoverMaxGap.
 func (d *failoverDowntime) observeDown(id string, now time.Time) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	since, ok := d.since[id]
 	if !ok || now.Sub(d.seen[id]) > autoFailoverMaxGap || now.Before(d.seen[id]) {
 		since = now
@@ -154,36 +165,39 @@ func (h *handler) failoverPrimaries() []*postgres.Instance {
 	return out
 }
 
-// sampleFailoverPrimaries records the WAL position of every running primary
-// that has an auto-failover target. It runs on every tick on every API
-// process.
-func (h *handler) sampleFailoverPrimaries() {
+// startPrimarySamples records the WAL position of every running primary that
+// has an auto-failover target. It runs on every tick on every API process.
+func (h *handler) startPrimarySamples() {
 	for _, leader := range h.failoverPrimaries() {
-		if down, known := primaryObservedDown(h, leader.App); !known || down {
-			continue
-		}
-		wal, ok := readPrimaryWAL(leader.MaintenanceURL())
-		if !ok {
-			continue
-		}
-		h.samples.record(leader.App, primarySample{WAL: wal, At: h.now()})
+		h.work.start(context.Background(), h.checks, []string{"sample of " + leader.App}, func(*workTask) {
+			at := h.now()
+			if down, known := primaryObservedDown(h, leader.App); !known || down {
+				return
+			}
+			if wal, ok := readPrimaryWAL(leader.MaintenanceURL()); ok {
+				h.samples.record(leader.App, primarySample{WAL: wal, At: at})
+			}
+		})
 	}
 }
 
-// failoverTick is one watch tick. Every process adopts the failover targets
-// it did not create and samples their primaries; only the lease holder acts.
-func (h *handler) failoverTick(down *failoverDowntime, isLeader bool) {
+// startFailoverTick starts one watch tick and returns. Every process adopts the
+// failover targets it did not create and samples their primaries; only the
+// lease holder acts (term is nil in the others). The next tick starts nothing
+// for an instance whose work still runs.
+func (h *handler) startFailoverTick(term *failoverTerm) {
 	if h == nil || h.store == nil {
 		return
 	}
-	if h.client != nil {
-		h.adoptFailoverTargets(h.client)
-	}
-	h.sampleFailoverPrimaries()
-	if isLeader {
-		h.settleSwitches(down)
-		h.reconcileAutoFailover(down)
-	}
+	h.work.start(context.Background(), h.checks, []string{"tick"}, func(*workTask) {
+		if h.client != nil {
+			h.adoptFailoverTargets(h.client)
+		}
+		h.startPrimarySamples()
+		if term != nil && term.ctx.Err() == nil {
+			h.startFailoverWork(term)
+		}
+	})
 }
 
 // adoptFailoverTargets loads auto-failover followers and platform replicas
@@ -269,7 +283,7 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 // last seen running (NEW-33). With no such sighting it waits and logs once:
 // pg:promote --force is the operator's way out. An upgrade or a manual promote
 // stops the primary itself, in this or the other API process.
-func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instance) {
+func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *postgres.Instance) {
 	if h == nil || h.store == nil || down == nil || fol == nil {
 		return
 	}
@@ -316,7 +330,16 @@ func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instanc
 		}
 		return
 	}
-	res, err := h.promoteFollower(fol.ID, promoteOptions{PrimaryDown: true, Target: target})
+	if t.moveTo(h.promotes) != nil {
+		return
+	}
+	if stillDown, known := primaryObservedDown(h, leader.App); !known || !stillDown {
+		return
+	}
+	res, err := h.promoteFollower(fol.ID, promoteOptions{PrimaryDown: true, Target: target, Task: t})
+	if errors.Is(err, errLeaseLost) {
+		return
+	}
 	if err != nil {
 		if down.firstNote(fol.ID, "promote failed") {
 			h.logFailover("failover promote failed", "primary", leader.App, "target", fol.App, "err", err)

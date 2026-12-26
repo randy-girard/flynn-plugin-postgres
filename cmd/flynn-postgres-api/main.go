@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inconshreveable/log15"
@@ -69,7 +70,7 @@ func main() {
 	}
 	h.imageID = os.Getenv("POSTGRES_IMAGE_ID")
 	if key := os.Getenv("CONTROLLER_KEY"); key != "" && h.imageID != "" {
-		client, err := controller.NewClient("", key)
+		client, err := newControllerClient("", key)
 		if err != nil {
 			shutdown.Fatal(err)
 		}
@@ -135,15 +136,22 @@ type handler struct {
 	records postgres.InstanceRecords
 	// switching holds the apps that this process has claimed (claim).
 	switching sync.Map
-	// replacing holds the apps of followers that a new one takes over from.
-	replacing      sync.Map
-	releases       instanceReleases
-	availability   func() (string, error)
-	failoverLeader func() bool
-	jobs           func(string) ([]*ct.Job, error)
-	scaleRelease   func(app, release string, opts ct.ScaleOptions) error
-	getRelease     func(string) (*ct.Release, error)
-	hostFits       func() ([]postgres.HostFit, error)
+	// replacing holds the apps of a follower that is being replaced (value
+	// leaving) and of the new one (value joining).
+	replacing    sync.Map
+	releases     instanceReleases
+	availability func() (string, error)
+	// work runs what the failover watch does. checks is for work that takes
+	// seconds, promotes for failovers, copies for new replicas.
+	work         instanceWork
+	checks       workSlots
+	promotes     workSlots
+	copies       workSlots
+	lastReap     atomic.Int64
+	jobs         func(string) ([]*ct.Job, error)
+	scaleRelease func(app, release string, opts ct.ScaleOptions) error
+	getRelease   func(string) (*ct.Release, error)
+	hostFits     func() ([]postgres.HostFit, error)
 	// hostFitMu guards the host-fit cache. Both API processes read it from
 	// request handlers and the watch (DATA-25).
 	hostFitMu sync.Mutex
@@ -162,7 +170,10 @@ type handler struct {
 }
 
 func newHandler(store *postgres.Store) *handler {
-	h := &handler{store: store, router: httprouter.New()}
+	h := &handler{
+		store: store, router: httprouter.New(),
+		checks: make(workSlots, 8), promotes: make(workSlots, 8), copies: make(workSlots, 4),
+	}
 	if store != nil {
 		store.SetLiveProgress(h.liveReplicaProgress)
 	}

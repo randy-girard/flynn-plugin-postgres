@@ -8,10 +8,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
+	"github.com/randy-girard/flynn/pkg/httphelper"
 )
 
 func controllerBase() string {
@@ -37,18 +40,30 @@ func fetchPostgresAvailability() (string, error) {
 	}
 }
 
+// controllerTimeout is how long one controller request may take, with its
+// body. Only event streams and a provision may take longer: the controller
+// client runs these without it.
+var controllerTimeout = 30 * time.Second
+
+func newControllerClient(uri, key string) (controller.Client, error) {
+	return controller.NewClientWithHTTP(uri, key, &http.Client{Transport: httphelper.RetryClient.Transport, Timeout: controllerTimeout})
+}
+
 func controllerGET(path string, out any) error {
 	req, err := http.NewRequest(http.MethodGet, controllerBase()+path, nil)
 	if err != nil {
 		return err
 	}
 	req.SetBasicAuth("", strings.TrimSpace(os.Getenv("CONTROLLER_KEY")))
-	res, err := http.DefaultClient.Do(req)
+	res, err := (&http.Client{Timeout: controllerTimeout}).Do(req)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", path, err)
+	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET %s: status %d", path, res.StatusCode)
 	}

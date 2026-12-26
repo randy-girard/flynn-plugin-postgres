@@ -342,7 +342,7 @@ func TestRequestsKeepAFollowerThatIsStarting(t *testing.T) {
 		if got := getInfo(t, r.h, r.leader.App).Followers; len(got) != 2 {
 			t.Errorf("info dropped the follower that is starting: %v", got)
 		}
-		r.h.pruneStoreGoneIsolated()
+		r.h.adoptFailoverTargets(r.ctl)
 		if _, err := r.store.Get(app.Name); err != nil {
 			t.Error("the watch dropped the follower that is starting")
 		}
@@ -387,11 +387,11 @@ func TestRequestsDuringAReplacementDoNotChangeTheStore(t *testing.T) {
 		if getInfo(t, rig.h, fol.App).AutoFailover {
 			t.Error("info turned auto-failover on again for the follower that is being replaced")
 		}
-		if err := rig.h.recreateFollower(fol, leader); err != nil {
+		if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
 			t.Error(err)
 		}
 	}
-	if err := rig.h.recreateFollower(fol, leader); err != nil {
+	if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
 		t.Fatal(err)
 	}
 	if len(ctl.created) != 1 {

@@ -70,7 +70,8 @@ func TestUpgradeSwitchesToTheCopyInOneVerifiedRestart(t *testing.T) {
 				t.Error("the watch can take the stopped primary for a dead one")
 			}
 			// The switch renames the copy, so a watch tick drops it.
-			rig.h.pruneStoreGoneIsolated()
+			rig.ctl.listApps = true
+			rig.h.adoptFailoverTargets(rig.ctl)
 			// The tenants reconnect faster than the plugin (B1).
 			rig.node(app).full = true
 		}
@@ -211,7 +212,7 @@ func TestUpgradeKeepsACopyThatMayServe(t *testing.T) {
 	if len(rig.marked()) != 1 || rig.ctl.runningRelease("id-"+copyApp) == "" {
 		t.Fatal("settled without discoverd")
 	}
-	rig.h.reapOrphanInstances()
+	rig.h.reapOrphanInstances(nil)
 	if gone := rig.opsWith("delete " + leader.App); len(gone) != 0 {
 		t.Fatalf("%v", gone)
 	}
