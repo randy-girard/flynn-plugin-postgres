@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,15 +76,31 @@ type dbSwitch struct {
 }
 
 // claim takes the lock of each app until release. check fails when one of them
-// is lost, or when discoverd does not answer.
+// is lost, or when discoverd does not answer. Until release the store is ahead
+// of the releases (changing).
 func (h *handler) claim(apps ...string) (check func() error, release func(), err error) {
+	check, unlock, err := h.lock(apps...)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, app := range apps {
+		h.switching.Store(app, struct{}{})
+	}
+	return check, func() {
+		for _, app := range apps {
+			h.switching.Delete(app)
+		}
+		unlock()
+	}, nil
+}
+
+func (h *handler) lock(apps ...string) (check func() error, release func(), err error) {
 	if h.locks == nil || h.records == nil {
 		return nil, nil, errors.New("the plugin is not connected to discoverd; nothing was changed")
 	}
 	var held []*pluginkit.Lock
 	release = func() {
-		for i, lock := range held {
-			h.switching.Delete(apps[i])
+		for _, lock := range held {
 			lock.Release()
 		}
 	}
@@ -97,7 +114,6 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 			return nil, nil, fmt.Errorf("nothing was changed: %w", err)
 		}
 		held = append(held, lock)
-		h.switching.Store(app, struct{}{})
 	}
 	return func() error {
 		for _, lock := range held {
@@ -109,6 +125,42 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 	}, release, nil
 }
 
+// claimRemoval keeps every switch away from inst until release, so that nobody
+// removes the copy that a switch goes to, or comes back to. It refuses during a
+// switch, also during one that is only stored.
+func (h *handler) claimRemoval(inst *postgres.Instance) (release func(), err error) {
+	if !h.live() || h.client == nil || strings.TrimSpace(inst.App) == "" {
+		return func() {}, nil
+	}
+	_, release, err = h.lock(inst.App)
+	if err != nil {
+		return nil, err
+	}
+	apps, err := h.client.AppList()
+	if err != nil {
+		err = fmt.Errorf("%w: look for an unfinished switch of %s: %w", errControllerUnavailable, inst.App, err)
+	}
+	for _, app := range apps {
+		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" {
+			continue
+		}
+		// An unreadable one counts for the app that it is on.
+		names := []string{app.Name}
+		if s, serr := pluginkit.SwitchOf(app); serr == nil {
+			names = append(names, switchNames(s)...)
+		}
+		if slices.Contains(names, inst.App) {
+			err = fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed", inst.App)
+			break
+		}
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
 // checkRoles reads the roles under the lock. Until then the other API process
 // can have finished a switch that this one has not seen.
 func (h *handler) checkRoles(leader, fol string) error {
@@ -116,6 +168,9 @@ func (h *handler) checkRoles(leader, fol string) error {
 		inst, err := h.liveInstance(app)
 		if err != nil {
 			return fmt.Errorf("read the role of %s: %w; nothing was changed", app, err)
+		}
+		if a, err := h.client.GetApp(app); err != nil || instanceDeleting(a) {
+			return fmt.Errorf("%s is being removed; nothing was changed", app)
 		}
 		if inst.Role != want {
 			return fmt.Errorf("%s is not the %s any more, its role is %s; nothing was changed", app, want, inst.Role)

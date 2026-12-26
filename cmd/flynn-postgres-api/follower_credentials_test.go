@@ -11,8 +11,10 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
+	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit/pluginkittest"
 )
 
 type sqlCall struct {
@@ -316,6 +318,7 @@ func TestDeprovisionFollowerDropsReader(t *testing.T) {
 	store := postgres.NewStore()
 	h := newHandler(store)
 	h.client = ctl
+	(&promoteRig{records: &fakerecords.Records{}, discoverd: &pluginkittest.Discoverd{}}).connect(h, "10.0.0.1:3000")
 	h.imageID = "00000000-0000-0000-0000-0000000000aa"
 	leader, _, err := store.Provision(postgres.ProvisionRequest{App: "web"})
 	if err != nil {

@@ -273,7 +273,8 @@ app (meta `flynn-switch`) before the first step. If its API process dies, or
 loses the controller, the process that holds the failover lease ends it: it
 looks every 5 seconds and can start when the lock of the dead process expired
 (10 seconds). It goes back to the old primary, unless the new one was already
-open (after a failover: already started); then it finishes the switch. As long as the switch is stored, automatic
+open (after a failover: already started); then it finishes the switch. As long as the switch
+runs or is stored, the instances of it cannot be removed. As long as it is stored, automatic
 failover leaves that database alone.
 
 | What you see | What to do |

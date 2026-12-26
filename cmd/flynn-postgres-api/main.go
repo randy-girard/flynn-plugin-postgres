@@ -323,6 +323,12 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 			return
 		}
 	}
+	if err == nil {
+		var release func()
+		if release, err = h.claimRemoval(inst); err == nil {
+			defer release()
+		}
+	}
 	var names []string
 	if err == nil {
 		names, err = h.refreshFollowers(inst)
