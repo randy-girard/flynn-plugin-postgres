@@ -1530,7 +1530,7 @@ func primaryActionForms(ref string, store *postgres.Store) string {
 		}
 	}
 	esc := html.EscapeString(ref)
-	return `<form method="post" style="margin:0" data-confirm="Upgrade ` + esc + `? A copy on the current image takes over, and apps lose their connections for a moment."><input type="hidden" name="action" value="upgrade"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Upgrade</button></form>`
+	return `<form method="post" style="margin:0" data-confirm="Upgrade ` + esc + `? A copy on the current image takes over, and apps lose their connections for a moment. The old instance stays, stopped, for 7 days."><input type="hidden" name="action" value="upgrade"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Upgrade</button></form>`
 }
 
 func followerActionForms(ref string, autoFailover bool) string {
