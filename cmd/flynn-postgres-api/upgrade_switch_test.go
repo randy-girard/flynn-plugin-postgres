@@ -393,6 +393,41 @@ func TestFollowAfterAnUpgradeVerifiesTheNewCertificate(t *testing.T) {
 	}
 }
 
+// The copy gets another certificate with its new name. Its check for writes has to
+// verify that one, on a copy that has no record of its start.
+func TestUpgradeChecksTheNewCertificateOfTheCopy(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	opts := rig.h.upgradeOptions(postgres.ModeLogical, "")
+	sw := opts.Switch
+	opts.Switch = func(fol, leader *postgres.Instance) error {
+		env := rig.ctl.releases[rig.ctl.current[fol.App]].Env
+		env[postgres.EnvTLSCACert], env[postgres.EnvTLSServerCert], env[postgres.EnvTLSServerKey] = "CA of the copy", "cert", "key"
+		rig.change(fol.App, func(rec *postgres.InstanceRecord) { *rec = postgres.InstanceRecord{} })
+		return sw(fol, leader)
+	}
+	var mu sync.Mutex
+	var used []string
+	sql := runSQL
+	runSQL = func(connURL, query string) (string, error) {
+		if u, err := url.Parse(connURL); err == nil && query == sqlWriteProbe {
+			ca, _ := os.ReadFile(u.Query().Get("sslrootcert"))
+			mu.Lock()
+			used = append(used, strings.TrimSpace(string(ca)))
+			mu.Unlock()
+		}
+		return sql(connURL, query)
+	}
+	if _, _, err := rig.runUpgrade(leader, opts); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(rig.ctl.currentRelease(t, leader.App).Env[postgres.EnvTLSCACert])
+	mu.Lock()
+	defer mu.Unlock()
+	if len(used) == 0 || used[0] != want {
+		t.Errorf("verified with %.60q, want %.60q", used, want)
+	}
+}
+
 func TestDeprovisionAfterUpgradeDeletesLiveInstance(t *testing.T) {
 	gone := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(gone.Close)
