@@ -191,7 +191,7 @@ func TestAFollowerOnTheCurrentImageIsNoSwap(t *testing.T) {
 	for _, auto := range []bool{false, true} {
 		rig, ctl, leader, fol := newOldRig(t, "img-before")
 		_, skipped, notes := maintain(t, rig.h, fol.App)
-		if ctl.currentRelease(t, fol.App).ArtifactIDs[0] != rig.h.imageID || skipped != "" || notes != fol.App+" was restarted and runs the current image now" {
+		if ctl.currentRelease(t, fol.App).ArtifactIDs[0] != rig.h.imageID || skipped != "" || notes != fol.App+" was restarted on the current image" {
 			t.Fatalf("the follower: skipped %q, notes %q", skipped, notes)
 		}
 		if auto { // A failover replica is no resource.
@@ -264,5 +264,42 @@ func TestMaintenanceDoesNotRestartAFollowerItHasToKeep(t *testing.T) {
 	_, skipped, notes := maintain(t, rig.h, fol.App)
 	if len(rig.opsWith("scale ")) != 0 || notes != "" || !strings.HasPrefix(skipped, fol.App+": it does not run on the current image yet: ") {
 		t.Errorf("skipped %q, notes %q, ops %v", skipped, notes, rig.ops)
+	}
+}
+
+// A promote moved the resource, and an app stayed on the old primary. A swap of the
+// new primary comes before pg:promote again: that still finds the app, because the
+// copy has the name that the old primary points at.
+func TestAPromoteIsFinishedAfterASwap(t *testing.T) {
+	rig, _, _, fol := overlapRig(t, false)
+	rig.store.SetLiveProgress(nil) // a copy is complete when its job has started
+	rig.ctl.failDeploy = map[string]error{"shop": errors.New("deploy timed out")}
+	promote := func() (int, string) {
+		rec := rig.post("/databases/"+fol.App+"/promote", "{}")
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := promote(); code == 200 || !strings.Contains(body, "run pg:promote "+fol.App+" again to finish") {
+		t.Fatal(code, body)
+	}
+	rig.ctl.failDeploy = nil
+	rig.onRestart = func(app string, rel *ct.Release) {
+		if rel.Env["FLYNN_POSTGRES_ROLE"] == "follower" {
+			rig.node(app).replay = 6000 // It has caught up.
+		}
+	}
+	was, _ := rig.ctl.GetApp(fol.App)
+	task, err := rig.h.startUpgrade(fol.ID, rig.h.imageRefreshOptions(fol))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the swap ends", func() bool { return !rig.h.upgradeInProgress(fol.ID) })
+	if done, err := rig.store.GetTask(task.ID); err != nil || done.Status != postgres.TaskDone {
+		t.Fatalf("%+v %v", done, err)
+	}
+	if app, err := rig.ctl.GetApp(fol.App); err != nil || app.ID == was.ID {
+		t.Fatalf("no swap: %v %v", app, err)
+	}
+	if code, body := promote(); code != 200 || rig.shopOn() != fol.App {
+		t.Errorf("%d %s, the app is on %s", code, body, rig.shopOn())
 	}
 }
