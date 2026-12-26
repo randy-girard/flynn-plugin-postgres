@@ -368,7 +368,7 @@ type jobBackups struct {
 	restored []string
 }
 
-func (b *jobBackups) View(string) (backupView, error) { return backupView{}, nil }
+func (b *jobBackups) View(string) (tenantbackup.View, error) { return tenantbackup.View{}, nil }
 
 func (b *jobBackups) Create(ref string) (tenantbackup.Result, error) {
 	b.mu.Lock()

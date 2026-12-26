@@ -13,6 +13,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn/pkg/pluginjob"
 	"github.com/randy-girard/flynn/pkg/pluginkit/pluginapi"
+	"github.com/randy-girard/flynn/pkg/tenantbackup"
 )
 
 // pluginAPIBase is the API a task calls: the controller's proxy in a plugin
@@ -92,114 +93,9 @@ func runPluginTask(args []string) error {
 	}
 }
 
-func rejectBackupFileFlags(args []string) error {
-	for _, a := range args {
-		if a == "-f" || a == "--file" || a == "-q" || a == "--quiet" || strings.HasPrefix(a, "--file=") || strings.HasPrefix(a, "-f=") {
-			return fmt.Errorf("pg dump and restore do not take %s; dumps are stored in the blobstore", a)
-		}
-	}
-	return nil
-}
-
+// runBackupTask is pg:dump, :backups and :restore.
 func runBackupTask(args []string) error {
-	if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-		return fmt.Errorf("usage: flynn-postgres-api task dump|backups|restore <resource> [timestamp]")
-	}
-	if err := rejectBackupFileFlags(args); err != nil {
-		return err
-	}
-	resource := strings.TrimSpace(args[1])
-	switch args[0] {
-	case "dump":
-		if len(args) != 2 {
-			return fmt.Errorf("usage: flynn-postgres-api task dump <resource>")
-		}
-		var out struct {
-			Timestamp string `json:"timestamp"`
-			Error     string `json:"error"`
-		}
-		raw, code, err := pluginAPIJSON(http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/backups", strings.NewReader(`{}`))
-		if err != nil {
-			return err
-		}
-		_ = json.Unmarshal(raw, &out)
-		if code != http.StatusOK {
-			if out.Error == "" {
-				out.Error = strings.TrimSpace(string(raw))
-			}
-			return fmt.Errorf("dump: %s", out.Error)
-		}
-		fmt.Println(out.Timestamp)
-		return nil
-	case "backups":
-		if len(args) != 2 {
-			return fmt.Errorf("usage: flynn-postgres-api task backups <resource>")
-		}
-		raw, code, err := pluginAPIJSON(http.MethodGet, pluginAPIBase()+"/databases/"+resource+"/backups", nil)
-		if err != nil {
-			return err
-		}
-		if code != http.StatusOK {
-			return fmt.Errorf("backups: %s", strings.TrimSpace(string(raw)))
-		}
-		var view struct {
-			Backups []struct {
-				Timestamp string   `json:"timestamp"`
-				Databases []string `json:"databases"`
-			} `json:"backups"`
-		}
-		if err := json.Unmarshal(raw, &view); err != nil {
-			return err
-		}
-		for _, row := range view.Backups {
-			fmt.Printf("%s %s\n", row.Timestamp, strings.Join(row.Databases, ","))
-		}
-		return nil
-	case "restore":
-		if len(args) > 3 {
-			return fmt.Errorf("usage: flynn-postgres-api task restore <resource> [timestamp]")
-		}
-		body := "{}"
-		if len(args) == 3 {
-			raw, err := json.Marshal(map[string]string{"timestamp": args[2]})
-			if err != nil {
-				return err
-			}
-			body = string(raw)
-		}
-		raw, code, err := pluginAPIJSON(http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/backups/restore", strings.NewReader(body))
-		if err != nil {
-			return err
-		}
-		if code != http.StatusOK {
-			var out struct {
-				Error string `json:"error"`
-			}
-			_ = json.Unmarshal(raw, &out)
-			if out.Error == "" {
-				out.Error = strings.TrimSpace(string(raw))
-			}
-			return fmt.Errorf("restore: %s", out.Error)
-		}
-		fmt.Println("restore complete")
-		return nil
-	default:
-		return fmt.Errorf("unknown backup task %q", args[0])
-	}
-}
-
-func pluginAPIJSON(method, rawURL string, body io.Reader) ([]byte, int, error) {
-	contentType := ""
-	if body != nil {
-		contentType = "application/json"
-	}
-	resp, err := pluginapi.Do(nil, method, rawURL, contentType, body)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return raw, resp.StatusCode, err
+	return tenantbackup.Task{Base: pluginAPIBase() + "/databases", Databases: true, Out: os.Stdout, Err: os.Stderr}.Run(args, nil)
 }
 
 func runFollowTask(leader, app string, autoFailover bool) error {

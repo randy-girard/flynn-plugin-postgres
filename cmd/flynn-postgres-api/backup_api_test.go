@@ -115,8 +115,8 @@ func TestBackupListJSONUsesLowercaseFields(t *testing.T) {
 
 type jsonBackups struct{}
 
-func (jsonBackups) View(string) (backupView, error) {
-	return backupView{
+func (jsonBackups) View(string) (tenantbackup.View, error) {
+	return tenantbackup.View{
 		Destination: tenantbackup.Destination{Backend: "s3", Bucket: "flynn-backups", Allowed: true},
 		Miss:        true,
 		Backups:     []tenantbackup.Dump{{Timestamp: "20261111T160405Z", Databases: []string{"appdb"}}},

@@ -16,15 +16,8 @@ import (
 	ct "github.com/randy-girard/flynn/controller/types"
 )
 
-type backupView struct {
-	Destination tenantbackup.Destination `json:"destination"`
-	Miss        bool                     `json:"miss"`
-	Status      tenantbackup.Status      `json:"status"`
-	Backups     []tenantbackup.Dump      `json:"backups"`
-}
-
 type backupAPI interface {
-	View(ref string) (backupView, error)
+	View(ref string) (tenantbackup.View, error)
 	Create(ref string) (tenantbackup.Result, error)
 	Restore(ref, timestamp string) error
 }
@@ -118,7 +111,7 @@ func (h *handler) backupRef(sess *dashui.Session) (string, error) {
 func (h *handler) writeBackupView(w http.ResponseWriter, ref string) {
 	api := h.currentBackups()
 	if api == nil {
-		dashui.WriteJSON(w, 200, backupView{
+		dashui.WriteJSON(w, 200, tenantbackup.View{
 			Destination: tenantbackup.Destination{Backend: "postgres", Allowed: false},
 			Miss:        true,
 		})
@@ -185,34 +178,16 @@ func rejectFileBackup(w http.ResponseWriter) {
 
 type liveBackups struct{ h *handler }
 
-func (l liveBackups) View(ref string) (backupView, error) {
+func (l liveBackups) View(ref string) (tenantbackup.View, error) {
 	res, err := l.h.backupResource(ref)
 	if err != nil {
-		return backupView{}, err
+		return tenantbackup.View{}, err
 	}
 	dest, err := l.h.backupDestination()
 	if err != nil {
-		return backupView{}, err
+		return tenantbackup.View{}, err
 	}
-	status := tenantbackup.NewHTTPStatus()
-	st, err := status.Get(res.ID)
-	if errors.Is(err, tenantbackup.ErrStatusMissing) {
-		st = tenantbackup.Status{ResourceID: res.ID}
-		err = nil
-	}
-	if err != nil {
-		return backupView{}, err
-	}
-	dumps, err := status.ListDumps(res.ID)
-	if err != nil {
-		return backupView{}, err
-	}
-	return backupView{
-		Destination: dest,
-		Miss:        tenantbackup.Miss(st.LastSuccessAt, time.Now().UTC()),
-		Status:      st,
-		Backups:     dumps,
-	}, nil
+	return tenantbackup.ReadView(tenantbackup.NewHTTPStatus(), res.ID, dest, time.Now())
 }
 
 // Create takes one backup. An error before the lock is taken (the instance's
@@ -259,16 +234,16 @@ func (l liveBackups) Restore(ref, timestamp string) error {
 	if err != nil {
 		return err
 	}
+	if target.Siblings, err = l.h.siblings(target); err != nil {
+		return err
+	}
 	status := tenantbackup.NewHTTPStatus()
 	if strings.TrimSpace(timestamp) == "" {
-		dumps, err := status.ListDumps(target.ResourceID)
+		newest, err := tenantbackup.Newest(status, target.ResourceID)
 		if err != nil {
 			return err
 		}
-		if len(dumps) == 0 {
-			return tenantbackup.ErrNotListed
-		}
-		timestamp = dumps[0].Timestamp
+		timestamp = newest
 	}
 	return tenantbackup.RunRestore(context.Background(), tenantbackup.Input{
 		Policy: postgres.BackupPolicy,
@@ -277,6 +252,22 @@ func (l liveBackups) Restore(ref, timestamp string) error {
 		Status: status,
 		Dump:   execDump{},
 	}, timestamp)
+}
+
+// siblings are the other resources that the instance of target serves, after a
+// promote or a failover. A restore locks them too (NEW-129).
+func (h *handler) siblings(target tenantbackup.Target) ([]string, error) {
+	list, err := h.postgresResources()
+	if err != nil {
+		return nil, err
+	}
+	return tenantbackup.Siblings(list, target, func(res *ct.Resource) (string, error) {
+		inst, err := h.backupInstance(res)
+		if err != nil {
+			return "", err
+		}
+		return inst.App, nil
+	}), nil
 }
 
 func (h *handler) backupDestination() (tenantbackup.Destination, error) {

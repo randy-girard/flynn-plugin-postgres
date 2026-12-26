@@ -501,8 +501,7 @@ retired by a promotion, is refused: back up the primary.
 
 A backup and a restore from a backup of one resource exclude each other: while
 one runs, the other is refused. After a promotion two resources can name one
-instance. They do not wait for each other, so do not back up one while the
-other restores. Destroying the resource deletes its backups; the daily schedule
+instance. A restore of one holds the backups of the other too. Destroying the resource deletes its backups; the daily schedule
 deletes what could not be deleted then.
 
 A restore runs in one transaction per database: if it fails, that database

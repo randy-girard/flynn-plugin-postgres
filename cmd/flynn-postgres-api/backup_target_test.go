@@ -160,3 +160,33 @@ func (c backupJobs) GetAppRelease(app string) (*ct.Release, error) {
 func (c backupJobs) JobList(app string) ([]*ct.Job, error) {
 	return []*ct.Job{{HostID: "host-" + app, Type: postgres.ProcessName, State: ct.JobStateUp}}, nil
 }
+
+// NEW-129: a promote leaves two resources on one instance. A backup of the one
+// while the other is restored would keep half-restored data.
+func TestRestoreLocksTheOtherResourceOfTheInstance(t *testing.T) {
+	h, _ := backupTargetHandler(map[string]map[string]string{
+		backupPG:  backupReleaseEnv(backupPG, "primary", nil),
+		backupPGB: backupReleaseEnv(backupPGB, "primary", nil),
+	})
+	var list []*ct.Resource
+	for id, app := range map[string]string{"res-1": backupPG, "res-2": backupPG, "res-3": backupPGB, "res-4": backupPGC} {
+		list = append(list, &ct.Resource{ID: id, ExternalID: "ext-" + id, OwnerAccount: "user:shop", Env: map[string]string{"FLYNN_POSTGRES": app}})
+	}
+	h.backupResources = func() ([]*ct.Resource, error) { return list, nil }
+	var locked []string
+	ctl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/tenant-backups/"), "/restore/begin"); ok {
+			locked = append(locked, id)
+		}
+		_, _ = io.WriteString(w, "null")
+	}))
+	defer ctl.Close()
+	t.Setenv("CONTROLLER_URL", ctl.URL)
+	t.Setenv("CONTROLLER_KEY", "k")
+	if err := (liveBackups{h}).Restore("res-2", "20261225T020000Z"); !errors.Is(err, tenantbackup.ErrNotListed) {
+		t.Fatal(err)
+	}
+	if got := strings.Join(locked, " "); got != "res-1 res-2" {
+		t.Errorf("the restore locked %q", got)
+	}
+}

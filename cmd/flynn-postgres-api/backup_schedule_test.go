@@ -72,7 +72,7 @@ func (r *recordingBackups) list() []string {
 	return append([]string(nil), r.created...)
 }
 
-func (r *recordingBackups) View(string) (backupView, error) { return backupView{}, nil }
+func (r *recordingBackups) View(string) (tenantbackup.View, error) { return tenantbackup.View{}, nil }
 func (r *recordingBackups) Create(ref string) (tenantbackup.Result, error) {
 	r.mu.Lock()
 	r.created = append(r.created, ref)
