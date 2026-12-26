@@ -221,13 +221,18 @@ must have replayed one of these positions:
   a drained host). Nothing acknowledged is lost;
 - else the WAL position the watch read when it last saw the primary running.
   Both API processes read it every 5 seconds (each keeps its own, so the
-  process that takes the failover lease after the holder died has one). A
-  sighting older than 30 seconds before the primary job stopped does not count.
-  Replication is asynchronous, so writes after that sighting can be lost.
+  process that takes the failover lease after the holder died has one). When the
+  primary does not answer any more, they store the last one in discoverd (the
+  metadata of the service `postgres-failover`, one write in an outage), so a
+  process that starts later, for example after `plugin:update`, has it too. A
+  sighting older than 30 seconds before the primary job stopped does not count,
+  and a stored one does not count either when another job of the primary ran
+  after it. Replication is asynchronous, so writes after that sighting can be
+  lost: normally those of the last seconds, at most of the last 30.
 
-A follower that is behind, or neither position (the primary was killed while no
-API process ran), leaves everything as it is and is logged once; promote by
-hand with `pg:promote --force`. Each check also loads the auto-failover
+A follower that is behind, or neither position (no API process saw the primary
+run shortly before it stopped, or all of them ended with it), leaves everything
+as it is and is logged once; promote by hand with `pg:promote --force`. Each check also loads the auto-failover
 followers and platform replicas from the controller, so the lease holder
 promotes a follower the other process created. A follower of a primary with
 no running job, or one whose job is younger than two minutes, is never

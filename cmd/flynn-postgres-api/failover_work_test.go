@@ -321,7 +321,7 @@ func TestReconcileStopsAfterLeaseLoss(t *testing.T) {
 			}
 			return next(connURL, query)
 		}
-		rig.h.samples.record(leader.App, primarySample{WAL: 5000, At: time.Now()})
+		rig.h.sightings.Record(leader.App, pluginkit.Sighting{Position: "5000", At: time.Now()})
 		killPrimary(rig, leader)
 		w.Store(newWatchRig(t, rig))
 		select {

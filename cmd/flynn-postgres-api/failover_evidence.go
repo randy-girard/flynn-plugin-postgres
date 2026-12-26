@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -132,56 +133,14 @@ func (h *handler) now() time.Time {
 	return time.Now()
 }
 
-// primarySample is a sighting of a running primary: its WAL position and
-// when it was read.
-type primarySample struct {
-	WAL int64
-	At  time.Time
-}
-
-// failoverSamples holds the newest sample per primary app. Every API process
-// samples (not only the lease holder), so the process that takes the lease
-// after the holder died with the primary's host still has one.
-type failoverSamples struct {
-	mu sync.Mutex
-	m  map[string]primarySample
-}
-
-func (s *failoverSamples) record(app string, sample primarySample) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.m == nil {
-		s.m = map[string]primarySample{}
-	}
-	s.m[app] = sample
-}
-
-func (s *failoverSamples) get(app string) (primarySample, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sample, ok := s.m[app]
-	return sample, ok
-}
-
-// primaryOutage is primaryObservedDown plus when the primary's newest job
-// stopped, as the controller recorded it (zero when unknown), and its release.
-func primaryOutage(h *handler, app string) (down, known bool, stopped time.Time, release string) {
-	jobs, err := h.listAppJobs(app)
+// lastPosition is the position of the last sighting of the primary app before it
+// stopped at stopped (pluginkit.Sightings).
+func (h *handler) lastPosition(app string, stopped time.Time, jobs []*ct.Job) (int64, error) {
+	seen, err := h.sightings.Last(app, stopped, failoverSampleMaxAge, jobs)
 	if err != nil {
-		return false, false, time.Time{}, ""
+		return 0, err
 	}
-	for _, j := range jobs {
-		if j == nil {
-			continue
-		}
-		if jobOccupies(j.State) {
-			return false, true, time.Time{}, ""
-		}
-		if j.UpdatedAt != nil && j.UpdatedAt.After(stopped) {
-			stopped, release = *j.UpdatedAt, j.ReleaseID
-		}
-	}
-	return true, true, stopped, release
+	return strconv.ParseInt(seen.Position, 10, 64)
 }
 
 // failoverPrimaries are the primaries of this process's auto-failover
@@ -208,16 +167,24 @@ func (h *handler) failoverPrimaries() []*postgres.Instance {
 }
 
 // startPrimarySamples records the WAL position of every running primary that
-// has an auto-failover target. It runs on every tick on every API process.
+// has an auto-failover target, and stores the last one of a primary that does not
+// answer any more. It runs on every tick on every API process.
 func (h *handler) startPrimarySamples() {
 	for _, leader := range h.failoverPrimaries() {
 		h.work.start(context.Background(), h.checks, []string{"sample of " + leader.App}, func(*workTask) {
 			at := h.now()
-			if down, known := primaryObservedDown(h, leader.App); !known || down {
+			jobs, err := h.listAppJobs(leader.App)
+			if err != nil {
 				return
 			}
-			if wal, ok := readPrimaryWAL(leader.MaintenanceURL()); ok {
-				h.samples.record(leader.App, primarySample{WAL: wal, At: at})
+			if occupied(jobs) {
+				if wal, ok := readPrimaryWAL(leader.MaintenanceURL()); ok {
+					h.sightings.Record(leader.App, pluginkit.NewSighting(strconv.FormatInt(wal, 10), at, jobs))
+					return
+				}
+			}
+			if err := h.sightings.Save(leader.App, at); err != nil {
+				h.logFailover("last sighting of a primary not stored; the next check tries again", "primary", leader.App, "err", err)
 			}
 		})
 	}
@@ -333,11 +300,12 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 	if err != nil || leader == nil {
 		return
 	}
-	primaryDown, known, stopped, release := primaryOutage(h, leader.App)
-	if !known || !primaryDown {
-		if known {
-			down.forget(fol.ID)
-		}
+	jobs, err := h.listAppJobs(leader.App)
+	if err != nil {
+		return
+	}
+	if occupied(jobs) {
+		down.forget(fol.ID)
 		return
 	}
 	now := h.now()
@@ -350,21 +318,20 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 		down.forget(fol.ID)
 		return
 	}
-	ref := stopped
-	if ref.IsZero() || ref.After(now) {
-		ref = now.Add(-downFor)
+	stopped, release := now.Add(-downFor), ""
+	if last := pluginkit.LastJob(jobs); last != nil {
+		if release = last.ReleaseID; !last.UpdatedAt.After(now) {
+			stopped = *last.UpdatedAt
+		}
 	}
 	target, ok := h.stoppedTarget(leader.App, release)
 	if !ok {
-		var sample primarySample
-		sample, ok = h.samples.get(leader.App)
-		target, ok = sample.WAL, ok && ref.Sub(sample.At) <= failoverSampleMaxAge
-	}
-	if !ok {
-		if down.firstNote(fol.ID, "no sample") {
-			h.logFailover("failover target not promoted: no clean stop is recorded, and no API process saw the running primary within "+failoverSampleMaxAge.String()+" of its stop; run pg:promote --force to promote anyway", "primary", leader.App, "target", fol.App)
+		if target, err = h.lastPosition(leader.App, stopped, jobs); err != nil {
+			if down.firstNote(fol.ID, "no sighting: "+err.Error()) {
+				h.logFailover("failover target not promoted: no clean stop is recorded, and no sighting of the running primary within "+failoverSampleMaxAge.String()+" of its stop; run pg:promote --force to promote anyway", "primary", leader.App, "target", fol.App, "err", err)
+			}
+			return
 		}
-		return
 	}
 	if behind, why := h.failoverTargetBehind(fol, target); behind {
 		if down.firstNote(fol.ID, why) {

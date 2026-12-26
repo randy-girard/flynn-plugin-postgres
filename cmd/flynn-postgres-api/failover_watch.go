@@ -192,12 +192,12 @@ func primaryObservedDown(h *handler, app string) (down, known bool) {
 	if err != nil {
 		return false, false
 	}
-	for _, j := range jobs {
-		if j != nil && jobOccupies(j.State) {
-			return false, true
-		}
-	}
-	return true, true
+	return !occupied(jobs), true
+}
+
+// occupied is whether a job of jobs runs, or is about to start or to stop.
+func occupied(jobs []*ct.Job) bool {
+	return slices.ContainsFunc(jobs, func(j *ct.Job) bool { return j != nil && jobOccupies(j.State) })
 }
 
 const failoverServiceName = "postgres-failover"

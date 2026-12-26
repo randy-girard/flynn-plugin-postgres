@@ -7,6 +7,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 type fakeJobClient struct {
@@ -108,7 +109,7 @@ func TestConsiderFailoverFencesBeforePromoteAndKeepsURL(t *testing.T) {
 		scaled = release
 		return nil
 	}
-	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
+	h.sightings.Record(leader.App, pluginkit.Sighting{Position: "10", At: time.Now().Add(-time.Minute)})
 	h.considerFailover(nil, downFor(fol.ID, time.Minute), fol)
 	if scaled != "rel-running" {
 		t.Fatalf("scaled %q", scaled)
@@ -139,7 +140,7 @@ func TestJobListErrorDoesNotPromote(t *testing.T) {
 	}
 	h := newHandler(s)
 	h.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("controller") }
-	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
+	h.sightings.Record(leader.App, pluginkit.Sighting{Position: "10", At: time.Now().Add(-time.Minute)})
 	h.considerFailover(nil, downFor(fol.ID, time.Minute), fol)
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {
@@ -163,7 +164,7 @@ func TestFenceFailureDoesNotPromote(t *testing.T) {
 		return []*ct.Job{{ReleaseID: "rel-running", State: ct.JobStateUp}}, nil
 	}
 	h.scaleRelease = func(string, string, ct.ScaleOptions) error { return errors.New("host down") }
-	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
+	h.sightings.Record(leader.App, pluginkit.Sighting{Position: "10", At: time.Now().Add(-time.Minute)})
 	h.considerFailover(nil, downFor(fol.ID, time.Minute), fol)
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {
@@ -188,7 +189,7 @@ func TestSystemWatchIgnoresUserFollower(t *testing.T) {
 	h.getRelease = func(string) (*ct.Release, error) { return &ct.Release{ID: "rel"}, nil }
 	h.scaleRelease = func(string, string, ct.ScaleOptions) error { return nil }
 	h.hostFits = func() ([]postgres.HostFit, error) { return nil, errors.New("no hosts") }
-	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
+	h.sightings.Record(leader.App, pluginkit.Sighting{Position: "10", At: time.Now().Add(-time.Minute)})
 	h.reconcileAutoFailover(downFor(fol.ID, time.Minute))
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {
@@ -212,7 +213,7 @@ func TestManualWatchIgnoresPlatformReplica(t *testing.T) {
 	h.jobs = func(string) ([]*ct.Job, error) { return nil, nil }
 	h.getRelease = func(string) (*ct.Release, error) { return &ct.Release{ID: "rel"}, nil }
 	h.scaleRelease = func(string, string, ct.ScaleOptions) error { return nil }
-	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
+	h.sightings.Record(leader.App, pluginkit.Sighting{Position: "10", At: time.Now().Add(-time.Minute)})
 	h.reconcileAutoFailover(downFor(fol.ID, time.Minute))
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {
@@ -234,7 +235,7 @@ func TestFailoverLeaseFollowerDoesNotReconcile(t *testing.T) {
 	h := newHandler(s)
 	h.availability = func() (string, error) { return postgres.AvailabilityManual, nil }
 	h.jobs = func(string) ([]*ct.Job, error) { return nil, nil }
-	h.samples.record(leader.App, primarySample{WAL: 10, At: time.Now().Add(-time.Minute)})
+	h.sightings.Record(leader.App, pluginkit.Sighting{Position: "10", At: time.Now().Add(-time.Minute)})
 	h.failoverTick(downFor(fol.ID, time.Minute), false)
 	got, _ := s.Get(fol.ID)
 	if got.Role != postgres.RoleFollower {

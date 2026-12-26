@@ -78,6 +78,7 @@ func main() {
 		dc := postgres.NewDiscoverdClient()
 		h.locks = pluginkit.NewLocks(switchLocks, dc)
 		h.records = postgres.NewInstanceRecords(dc)
+		h.sightings.Store = dc.Service(failoverServiceName)
 		store.NameTaken = func(name string) bool {
 			_, err := client.GetApp(name)
 			return err == nil
@@ -161,9 +162,9 @@ type handler struct {
 	hostFitAt time.Time
 	// clock replaces time.Now in tests.
 	clock func() time.Time
-	// samples is the last time each primary was seen running, with its
-	// WAL position then (failoverSamples).
-	samples failoverSamples
+	// sightings is the last time each primary was seen running, with its
+	// WAL position then (NEW-33, NEW-62).
+	sightings pluginkit.Sightings
 	// replaceRetries spaces out the replacements of a follower that fail.
 	replaceRetries replaceRetries
 	// adoptSeen is the release each instance app was last adopted from.

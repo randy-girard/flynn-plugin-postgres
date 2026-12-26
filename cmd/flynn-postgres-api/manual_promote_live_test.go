@@ -67,6 +67,7 @@ type promoteRig struct {
 // connect gives h the locks and records of the cluster. addr is its API job.
 func (r *promoteRig) connect(h *handler, addr string) {
 	h.records = r.records
+	h.sightings.Store = r.discoverd.Meta(failoverServiceName)
 	h.locks = pluginkit.NewLocksWith(switchLocks, r.discoverd, addr, 200*time.Millisecond, time.Millisecond)
 }
 

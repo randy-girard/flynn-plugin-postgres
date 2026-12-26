@@ -190,7 +190,7 @@ func TestPromoteNeedsTheProofOfEveryWrite(t *testing.T) {
 func TestFailoverWaitsForASwitch(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, true)
 	start := time.Now()
-	rig.h.samples.record(leader.App, primarySample{WAL: 5000, At: start.Add(-time.Second)})
+	rig.h.sightings.Record(leader.App, pluginkit.Sighting{Position: "5000", At: start.Add(-time.Second)})
 	killPrimary(rig, leader)
 	mark := func(v string) { rig.ctl.apps[leader.App].Meta = map[string]string{pluginkit.MetaSwitch: v} }
 	for _, v := range []string{`{"original":"x"}`, "not a switch"} {

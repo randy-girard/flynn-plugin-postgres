@@ -10,6 +10,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // NEW-33: auto-failover with the primary's job gone. The watch promotes
@@ -48,7 +49,7 @@ func runOutage(rig *promoteRig, fol *postgres.Instance, start time.Time, d time.
 func TestAutoFailoverPromotesCaughtUpFollowerOfDeadPrimary(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, true)
 	start := time.Now()
-	rig.h.samples.record(leader.App, primarySample{WAL: 5000, At: start.Add(-3 * time.Second)})
+	rig.h.sightings.Record(leader.App, pluginkit.Sighting{Position: "5000", At: start.Add(-3 * time.Second)})
 	killPrimary(rig, leader)
 	runOutage(rig, fol, start, autoFailoverGrace+autoFailoverTick)
 
@@ -81,7 +82,7 @@ func TestAutoFailoverRefusesFollowerBehindPrimarysLastSighting(t *testing.T) {
 	start := time.Now()
 	// The primary was at 6000 when last seen; the follower replayed 5000
 	// and, with the primary gone, receives nothing more.
-	rig.h.samples.record(leader.App, primarySample{WAL: 6000, At: start.Add(-2 * time.Second)})
+	rig.h.sightings.Record(leader.App, pluginkit.Sighting{Position: "6000", At: start.Add(-2 * time.Second)})
 	killPrimary(rig, leader)
 	runOutage(rig, fol, start, 2*autoFailoverGrace)
 
@@ -97,7 +98,7 @@ func TestAutoFailoverWaitsWithoutRecentPrimarySighting(t *testing.T) {
 	for name, seed := range map[string]func(*promoteRig, *postgres.Instance, time.Time){
 		"none": func(*promoteRig, *postgres.Instance, time.Time) {},
 		"stale": func(rig *promoteRig, leader *postgres.Instance, start time.Time) {
-			rig.h.samples.record(leader.App, primarySample{WAL: 5000, At: start.Add(-10 * time.Minute)})
+			rig.h.sightings.Record(leader.App, pluginkit.Sighting{Position: "5000", At: start.Add(-10 * time.Minute)})
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -119,7 +120,7 @@ func TestAutoFailoverWaitsWithoutRecentPrimarySighting(t *testing.T) {
 func TestAutoFailoverDoesNotPromoteWhenDeposedStampFails(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, true)
 	start := time.Now()
-	rig.h.samples.record(leader.App, primarySample{WAL: 5000, At: start.Add(-time.Second)})
+	rig.h.sightings.Record(leader.App, pluginkit.Sighting{Position: "5000", At: start.Add(-time.Second)})
 	killPrimary(rig, leader)
 	rig.ctl.failRelease = map[string]error{leader.App: errors.New("controller unavailable")}
 	runOutage(rig, fol, start, autoFailoverGrace+autoFailoverTick)
@@ -140,8 +141,8 @@ func TestFailoverTickSamplesPrimaryOnEveryProcess(t *testing.T) {
 	now := time.Now()
 	rig.h.clock = func() time.Time { return now }
 	rig.h.failoverTick(newFailoverDowntime(), false)
-	sample, ok := rig.h.samples.get(leader.App)
-	if !ok || sample.WAL != 5000 || !sample.At.Equal(now) {
+	sample, ok := rig.h.sightings.Own(leader.App)
+	if !ok || sample.Position != "5000" || !sample.At.Equal(now) {
 		t.Fatalf("sample %+v ok %v, want WAL 5000 at %v", sample, ok, now)
 	}
 	if got, _ := rig.store.Get(fol.ID); got.Role != postgres.RoleFollower {
@@ -175,7 +176,7 @@ func TestLeaseHolderAdoptsFailoverTargetFromController(t *testing.T) {
 	if found.LeaderID != leader.App && found.LeaderID != leader.ID {
 		t.Fatalf("adopted follower leader %q", found.LeaderID)
 	}
-	if _, ok := rig.h.samples.get(leader.App); !ok {
+	if _, ok := rig.h.sightings.Own(leader.App); !ok {
 		t.Fatal("primary of the adopted follower was not sampled")
 	}
 }
