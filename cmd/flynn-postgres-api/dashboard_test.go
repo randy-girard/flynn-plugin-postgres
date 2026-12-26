@@ -99,7 +99,7 @@ func TestDashboardHidesOtherTenants(t *testing.T) {
 		if path == "/dashboard/databases" && !strings.Contains(body, "Add database") {
 			t.Fatalf("missing create database: %s", body)
 		}
-		if path == "/dashboard/backup" && (!strings.Contains(body, "Back up now") || strings.Contains(body, "Download dump") || strings.Contains(body, "flynn-host")) {
+		if path == "/dashboard/backup" && (!strings.Contains(body, "Backups are unavailable") || strings.Contains(body, "Download dump") || strings.Contains(body, "flynn-host")) {
 			t.Fatalf("missing blobstore backup: %s", body)
 		}
 		if path == "/dashboard/replication" && strings.Contains(body, `name="replication"`) {
@@ -871,15 +871,7 @@ func TestDashBackupDumpEndpoint(t *testing.T) {
 		t.Fatalf("backup %d %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{
-		"if(!selected){ out.textContent='Choose a listed backup.'; return; }",
-		"if(!confirm('Restore '+selected+'? This replaces those databases.')) return;",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("the restore button misses %q", want)
-		}
-	}
-	if !strings.Contains(body, "Back up now") || !strings.Contains(body, "Restore selected") || strings.Contains(body, "Download dump") || strings.Contains(body, "<textarea") || strings.Contains(body, `type="file"`) {
+	if !strings.Contains(body, "Backups are unavailable") || strings.Contains(body, "Download dump") || strings.Contains(body, "<textarea") || strings.Contains(body, `type="file"`) {
 		t.Fatalf("backup page: %s", body)
 	}
 	if !strings.Contains(body, "flynn -a shop-a pg dump "+inst.App) {

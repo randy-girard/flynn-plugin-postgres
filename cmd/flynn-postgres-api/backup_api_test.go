@@ -54,7 +54,7 @@ func TestDashBackupDoesNotDownloadAFile(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	body := rec.Body.String()
-	if rec.Code != 200 || !strings.Contains(body, "Back up now") || strings.Contains(body, "Download dump") || strings.Contains(body, `type="file"`) {
+	if rec.Code != 200 || !strings.Contains(body, "Backups are unavailable") || strings.Contains(body, "Download dump") || strings.Contains(body, `type="file"`) {
 		t.Fatalf("backup page %d %s", rec.Code, body)
 	}
 	req = httptest.NewRequest(http.MethodGet, "/dashboard/api/dump", nil)

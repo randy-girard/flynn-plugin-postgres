@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
@@ -924,119 +923,48 @@ func backupCommand(appName, resource, verb string) string {
 	return "flynn pg " + verb
 }
 
-func writeBackupCommands(b *strings.Builder, appName, resource string, single bool) {
+func writeBackupCommands(b *strings.Builder, appName, resource string) {
 	if strings.TrimSpace(resource) == "" {
 		return
 	}
 	for _, item := range []struct{ title, verb string }{
 		{"Back up", "dump"},
 		{"List", "backups"},
-		{"Restore", "restore"},
+		{"Restore the newest, or the one whose timestamp you add", "restore"},
 	} {
-		cmd := backupCommand(appName, resource, item.verb)
-		id := ""
-		if single && item.verb == "restore" {
-			id = ` id="cmd-restore"`
-		}
-		fmt.Fprintf(b, `<div><p class="hint">%s</p><pre class="mono"%s>%s</pre></div>`, html.EscapeString(item.title), id, html.EscapeString(cmd))
+		fmt.Fprintf(b, `<div><p class="hint">%s</p><pre class="mono">%s</pre></div>`, html.EscapeString(item.title), html.EscapeString(backupCommand(appName, resource, item.verb)))
 	}
 }
 
 func (h *handler) dashBackup(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
+	h.writeBackupPage(w, sess, tenantbackup.Page{})
+}
+
+// writeBackupPage writes page with the backups there are now.
+func (h *handler) writeBackupPage(w http.ResponseWriter, sess *dashui.Session, page tenantbackup.Page) {
 	insts := h.instancesFor(sess)
-	var b strings.Builder
 	if len(insts) == 0 {
-		b.WriteString(`<div class="card empty-state"><p>Attach a Postgres resource before taking a backup.</p></div>`)
-		writeDash(w, sess, "Backup", b.String())
+		writeDash(w, sess, "Backup", `<div class="card empty-state"><p>Attach a Postgres resource before taking a backup.</p></div>`)
 		return
 	}
-	unavailable, _ := json.Marshal(tenantbackup.ErrBackend.Error())
-	appName := backupPageApp(sess)
-	var restoreBase string
-	named := 0
-	for _, inst := range insts {
-		if inst != nil && strings.TrimSpace(inst.App) != "" {
-			named++
-		}
+	page.Note = "Each database is backed up on a schedule. There is no file to download. A restore replaces the databases in the backup."
+	page.Question = "Restore the chosen backup? This replaces those databases."
+	ref, err := h.backupRef(sess)
+	if err == nil {
+		page.View, err = h.backupView(ref)
 	}
-	b.WriteString(`<div id="miss" class="alert-bar" role="status" hidden><span class="alert-bar-label">No current backup</span><span class="alert-bar-detail">The last success is missing or older than 25 hours.</span></div>`)
-	b.WriteString(`<div class="card table-card"><div class="card-head"><div class="tab-toolbar is-spread">`)
-	b.WriteString(`<div><h2>Backups</h2><p id="dest" class="muted">Loading…</p><p class="hint">Each database is backed up on a schedule. Choose a backup to restore it. There is no file to download.</p></div>`)
-	b.WriteString(`<div class="tab-toolbar-actions"><button id="now" class="btn btn-sm" type="button">Back up now</button><button id="restore" class="btn btn-sm" type="button">Restore selected</button></div>`)
-	b.WriteString(`</div></div><table class="table"><thead><tr><th>Timestamp</th><th>Databases</th></tr></thead><tbody id="stamps"></tbody></table></div>`)
+	if page.Err == nil {
+		page.Err = err
+	}
+	var b strings.Builder
+	b.WriteString(page.HTML())
 	b.WriteString(`<div class="card"><h2>Command line</h2><p class="hint">The resource name selects the database.</p><div class="backup-commands">`)
 	for _, inst := range insts {
-		if inst == nil {
-			continue
-		}
-		writeBackupCommands(&b, appName, inst.App, named == 1)
-		if named == 1 {
-			restoreBase = backupCommand(appName, inst.App, "restore")
+		if inst != nil {
+			writeBackupCommands(&b, backupPageApp(sess), inst.App)
 		}
 	}
-	restoreJSON, _ := json.Marshal(restoreBase)
-	b.WriteString(`</div></div><pre id="out" class="muted"></pre>
-<script>
-const unavailable = ` + string(unavailable) + `;
-const restoreBase = ` + string(restoreJSON) + `;
-let selected = '';
-function showRestore(){
-  const el=document.getElementById('cmd-restore');
-  if(!el) return;
-  el.textContent=restoreBase+(selected?(' '+selected):'');
-}
-function paint(rows){
-  const bodyEl=document.getElementById('stamps');
-  bodyEl.innerHTML='';
-  if(!rows.length){
-    bodyEl.innerHTML='<tr><td colspan="2" class="muted">No backups yet.</td></tr>';
-    selected='';
-    showRestore();
-    return;
-  }
-  if(!rows.some(row=>row.timestamp===selected)) selected=rows[0].timestamp||'';
-  rows.forEach(row=>{
-    const tr=document.createElement('tr');
-    const on=row.timestamp===selected;
-    tr.className='is-clickable'+(on?' is-selected':'');
-    tr.onclick=()=>{ selected=row.timestamp||''; paint(rows); };
-    const ts=document.createElement('td');
-    ts.textContent=row.timestamp||'';
-    const dbs=document.createElement('td');
-    dbs.textContent=(row.databases||[]).join(', ')||'—';
-    tr.appendChild(ts); tr.appendChild(dbs); bodyEl.appendChild(tr);
-  });
-  showRestore();
-}
-async function load(){
-  const out=document.getElementById('out');
-  const r=await fetch('api/backups',{headers:{Accept:'application/json'}});
-  const body=await r.json().catch(()=>({}));
-  if(!r.ok){ out.textContent=body.error||r.status; return; }
-  const d=body.destination||{};
-  const where=[d.backend,d.bucket,d.container,d.region,d.endpoint].filter(Boolean).join(' · ');
-  document.getElementById('dest').textContent=d.allowed?(where?('Stored in '+where):'Stored in cluster object storage'):unavailable;
-  document.getElementById('miss').hidden=!body.miss;
-  paint(body.backups||[]);
-}
-document.getElementById('now').onclick=async()=>{
-  const out=document.getElementById('out'); out.textContent='Backing up…';
-  const r=await fetch('api/backups',{method:'POST',headers:{Accept:'application/json'}});
-  const body=await r.json().catch(()=>({}));
-  out.textContent=r.ok?(body.timestamp||'Backup started.'):(body.error||r.status);
-  if(r.ok) load();
-};
-document.getElementById('restore').onclick=async()=>{
-  const out=document.getElementById('out');
-  if(!selected){ out.textContent='Choose a listed backup.'; return; }
-  if(!confirm('Restore '+selected+'? This replaces those databases.')) return;
-  out.textContent='Restoring…';
-  const r=await fetch('api/backups/restore',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({timestamp:selected})});
-  const body=await r.json().catch(()=>({}));
-  out.textContent=r.ok?'Restore complete.':(body.error||r.status);
-};
-load();
-</script>`)
+	b.WriteString(`</div></div>`)
 	writeDash(w, sess, "Backup", b.String())
 }
 

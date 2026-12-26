@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/randy-girard/flynn/pkg/pluginui"
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"net/http"
 	"net/url"
@@ -71,8 +72,16 @@ func (h *handler) dashBackupList(w http.ResponseWriter, _ *http.Request, sess *d
 	h.writeBackupView(w, ref)
 }
 
-func (h *handler) dashBackupCreate(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
+func (h *handler) dashBackupCreate(w http.ResponseWriter, r *http.Request, sess *dashui.Session) {
 	ref, err := h.backupRef(sess)
+	if pluginui.FromPage(r) {
+		page := tenantbackup.Page{Err: err}
+		if err == nil {
+			page.BackedUp(h.runBackup(ref))
+		}
+		h.writeBackupPage(w, sess, page)
+		return
+	}
 	if err != nil {
 		writeBackupError(w, err)
 		return
@@ -82,6 +91,14 @@ func (h *handler) dashBackupCreate(w http.ResponseWriter, _ *http.Request, sess 
 
 func (h *handler) dashBackupRestore(w http.ResponseWriter, r *http.Request, sess *dashui.Session) {
 	ref, err := h.backupRef(sess)
+	if pluginui.FromPage(r) {
+		page := tenantbackup.Page{Err: err}
+		if err == nil {
+			page.Restore(r, func(stamp string) error { return h.runRestore(ref, stamp) })
+		}
+		h.writeBackupPage(w, sess, page)
+		return
+	}
 	if err != nil {
 		writeBackupError(w, err)
 		return
@@ -108,16 +125,16 @@ func (h *handler) backupRef(sess *dashui.Session) (string, error) {
 	return inst.ID, nil
 }
 
-func (h *handler) writeBackupView(w http.ResponseWriter, ref string) {
+func (h *handler) backupView(ref string) (tenantbackup.View, error) {
 	api := h.currentBackups()
 	if api == nil {
-		dashui.WriteJSON(w, 200, tenantbackup.View{
-			Destination: tenantbackup.Destination{Backend: "postgres", Allowed: false},
-			Miss:        true,
-		})
-		return
+		return tenantbackup.View{Destination: tenantbackup.Destination{Backend: "postgres"}, Miss: true}, nil
 	}
-	view, err := api.View(ref)
+	return api.View(ref)
+}
+
+func (h *handler) writeBackupView(w http.ResponseWriter, ref string) {
+	view, err := h.backupView(ref)
 	if err != nil {
 		writeBackupError(w, err)
 		return
@@ -128,13 +145,26 @@ func (h *handler) writeBackupView(w http.ResponseWriter, ref string) {
 	dashui.WriteJSON(w, 200, view)
 }
 
-func (h *handler) writeBackupCreate(w http.ResponseWriter, ref string) {
+var errNoBackups = errors.New("backup is not configured")
+
+func (h *handler) runBackup(ref string) (tenantbackup.Result, error) {
 	api := h.currentBackups()
 	if api == nil {
-		writeBackupError(w, fmt.Errorf("backup is not configured"))
-		return
+		return tenantbackup.Result{}, errNoBackups
 	}
-	got, err := api.Create(ref)
+	return api.Create(ref)
+}
+
+func (h *handler) runRestore(ref, timestamp string) error {
+	api := h.currentBackups()
+	if api == nil {
+		return errNoBackups
+	}
+	return api.Restore(ref, timestamp)
+}
+
+func (h *handler) writeBackupCreate(w http.ResponseWriter, ref string) {
+	got, err := h.runBackup(ref)
 	if err != nil {
 		writeBackupError(w, err)
 		return
@@ -147,12 +177,7 @@ func (h *handler) writeBackupCreate(w http.ResponseWriter, ref string) {
 }
 
 func (h *handler) writeBackupRestore(w http.ResponseWriter, ref, timestamp string) {
-	api := h.currentBackups()
-	if api == nil {
-		writeBackupError(w, fmt.Errorf("backup is not configured"))
-		return
-	}
-	if err := api.Restore(ref, timestamp); err != nil {
+	if err := h.runRestore(ref, timestamp); err != nil {
 		writeBackupError(w, err)
 		return
 	}
