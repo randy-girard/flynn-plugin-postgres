@@ -310,7 +310,9 @@ place of an old one stays if it runs; else the old one starts again.
 When the new primary serves and only the rest fails, for example the deploy of
 an app, the plugin tries that again for 2 minutes. Then it gives up and says so
 in the instance's log and as the dashboard event **Switch not finished** (P23),
-with the reason and the command that does the rest.
+with the reason and the command that does the rest. If the new primary fails in
+that time, automatic failover replaces it as always, and what is left of the
+first switch goes to its successor.
 
 | What you see | What to do |
 | --- | --- |

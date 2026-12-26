@@ -126,25 +126,28 @@ func (h *handler) replaceable(old, primary *postgres.Instance) error {
 // taken, so that is only after the copy.
 var followerLockWait = 2 * time.Minute
 
-// replaceUpgraded puts nf, a follower of an upgraded primary, in place of old: it
-// gets the name, and the apps. Nobody can promote or unfollow either of them
-// meanwhile. A crash is settled like that of any switch.
-func (h *handler) replaceUpgraded(old, nf *postgres.Instance) error {
-	var check func() error
-	var release func()
-	var err error
+// claimSoon is claim, and waits for another change that runs.
+func (h *handler) claimSoon(apps ...string) (check func() error, release func(), err error) {
 	for deadline := time.Now().Add(followerLockWait); ; time.Sleep(manualPoll) {
-		check, release, err = h.claim(old.App, nf.App)
+		check, release, err = h.claim(apps...)
 		if !errors.Is(err, pluginkit.ErrLocked) || time.Now().After(deadline) {
-			break
+			return check, release, err
 		}
 	}
+}
+
+// replaceUpgraded puts nf, a follower of an upgraded primary, in place of old: it
+// gets the name, and the apps. Nobody can promote or unfollow either of them, or
+// promote another follower of their primary, meanwhile. A crash is settled like
+// that of any switch.
+func (h *handler) replaceUpgraded(old, nf *postgres.Instance) error {
+	ownCheck, release, err := h.claimSoon(old.App, nf.App)
 	if err != nil {
 		return err
 	}
 	defer release()
 	for _, app := range []string{old.App, nf.App} {
-		if err := h.settleStored(app, false, check); err != nil {
+		if err := h.settleStored(app, false, ownCheck); err != nil {
 			return err
 		}
 	}
@@ -152,6 +155,18 @@ func (h *handler) replaceUpgraded(old, nf *postgres.Instance) error {
 	if err != nil {
 		return fmt.Errorf("the primary %s of %s: %w", nf.LeaderID, nf.App, err)
 	}
+	// A promote of another follower gives both of these a new primary, and does
+	// not take their locks for that. This comes after the settling, which needs
+	// the primary itself.
+	primaryCheck, primaryRelease, err := h.claimSoon(primary.App)
+	if err != nil {
+		return err
+	}
+	defer primaryRelease()
+	if err := h.settleStored(primary.App, false, primaryCheck); err != nil {
+		return err
+	}
+	check := func() error { return errors.Join(ownCheck(), primaryCheck()) }
 	if err := h.replaceable(old, primary); err != nil {
 		return err
 	}

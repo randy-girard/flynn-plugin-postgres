@@ -190,7 +190,11 @@ func (h *handler) finishPromote(fol *postgres.Instance, rel *ct.Release, all []l
 		return nil, fmt.Errorf("the release of %s is not one of an instance", fol.App)
 	}
 	next.App = fol.App
-	if err := h.verifyWritable(withReleasePassword(next, rel), 0, false); err != nil {
+	wait := manualVerifyTimeout
+	if opts.Settling {
+		wait = 0
+	}
+	if err := h.verifyWritable(withReleasePassword(next, rel), 0, false, wait); err != nil {
 		return nil, fmt.Errorf("promote of %s is not complete: %w; its old primary %s is stopped. Run pg:promote %s again", fol.App, err, old.App, fol.App)
 	}
 	was := fol.Role

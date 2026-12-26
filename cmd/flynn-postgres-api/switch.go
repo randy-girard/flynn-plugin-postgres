@@ -63,6 +63,9 @@ var (
 	// that has its new primary, for example to deploy an app. It is longer than a
 	// failover of the controller. The switch keeps other changes away meanwhile.
 	finishWait = 2 * time.Minute
+	// settleAgain is the pause between two such tries. A failover needs the same
+	// instances, and gets its turn then.
+	settleAgain = 20 * time.Second
 )
 
 // errUnfinished says that the instances of a switch are in their new roles, but
@@ -436,7 +439,7 @@ func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 		if records {
 			return h.waitOpen(id.App, next.ID, manualVerifyTimeout)
 		}
-		return h.verifyWritable(sw.promoted, sw.target, sw.haveTarget)
+		return h.verifyWritable(sw.promoted, sw.target, sw.haveTarget, manualVerifyTimeout)
 	}
 	return ad, nil
 }
@@ -626,11 +629,15 @@ func (h *handler) startSettling(term *failoverTerm) {
 		if s, err := pluginkit.SwitchOf(app); err == nil {
 			names = switchNames(s)
 		}
+		key := "settle " + app.ID
+		if term.down.failedSince(key, h.now().Add(-settleAgain)) {
+			continue
+		}
 		h.work.start(term.ctx, h.promotes, names, func(*workTask) {
-			key := "settle " + app.ID
-			what, err := h.settleSwitch(app, "", nil, term.down.failedFor(key, h.now()) >= finishWait)
+			start := h.now()
+			what, err := h.settleSwitch(app, "", nil, term.down.failedFor(key, start) >= finishWait)
 			if errors.Is(err, errUnfinished) {
-				term.down.failed(key, h.now())
+				term.down.failed(key, start, h.now())
 			}
 			switch {
 			case errors.Is(err, pluginkit.ErrLocked):
@@ -715,11 +722,17 @@ func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error,
 func (h *handler) reportUnfinished(s *pluginkit.Switch, err error) {
 	name := switchService(s)
 	command := "pg:promote " + name
+	// A deploy keeps the address and the login of the release that runs. Only
+	// attaching gives the app those of the resource.
+	const attach = "detaching the database from the app and attaching it again (flynn addons:detach, flynn addons:attach)"
+	if now, liveErr := h.liveInstance(s.New.App); liveErr == nil && isReplica(now) {
+		command = attach // finishForSuccessor
+	}
 	switch s.Note[noteKind] {
 	case switchUnfollow:
 		command = "pg:unfollow " + name
 	case switchReplace:
-		command = "a deploy of the app"
+		command = attach
 	}
 	h.logSwitch("a finished switch left work", "app", name, "kind", s.Note[noteKind], "repair", command, "err", err)
 	h.emitTopology(postgres.CodeSwitchUnfinished, &postgres.Instance{App: name}, "", name, fmt.Sprintf("%v; %s does the rest", err, command))
@@ -794,6 +807,9 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 		}
 		return h.afterDrop()(old)
 	}
+	if isReplica(fol) {
+		return h.finishForSuccessor(s, fol)
+	}
 	rel, err := h.instanceRelease(fol)
 	if err != nil {
 		return err
@@ -810,8 +826,48 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 	} else {
 		fol.Role = postgres.RoleFollower // so that this process reports the promotion
 	}
-	_, err = h.finishPromote(fol, rel, all, old, promoteOptions{PrimaryDown: kind == switchFailover})
+	_, err = h.finishPromote(fol, rel, all, old, promoteOptions{PrimaryDown: kind == switchFailover, Settling: true})
 	return err
+}
+
+// finishForSuccessor does what is left of a promote when its new primary, was, is
+// none any more: a failover followed. To record the promote now would make was a
+// primary again, next to the one that serves.
+func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance) error {
+	if s.Note[noteKind] == switchFailover {
+		return nil // The apps use a name that went to the successor.
+	}
+	cur := was
+	for range 10 {
+		if !isReplica(cur) {
+			break
+		}
+		next, err := h.liveInstance(cur.LeaderID)
+		if err != nil {
+			return fmt.Errorf("the primary after %s: %w", cur.App, err)
+		}
+		cur = next
+	}
+	if cur.Role != postgres.RolePrimary {
+		return fmt.Errorf("no primary is known after %s", was.App)
+	}
+	all, old, err := h.retiredFor(was)
+	if err != nil || old == nil {
+		return err // Without an error the old primary was destroyed since.
+	}
+	target := h.store.Refresh(cur)
+	if target.StableService() == was.App {
+		// A failover keeps the name and the login. The apps that had moved to was
+		// stay on them, and the rest goes there too.
+		target = promotedCopy(was, old.Instance, false)
+	}
+	errs := []error{h.cutoverAttachedApps(old.Instance, target)}
+	for _, l := range all {
+		if l.Role == postgres.RoleFollower && l.follows(old.Instance) {
+			errs = append(errs, fmt.Errorf("follower %s copies %s, which is stopped; destroy it and add another one", l.App, old.App))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // retiredReplaced is RetiredReaper.Serving: does current do the work of

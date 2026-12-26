@@ -46,6 +46,9 @@ type promoteOptions struct {
 	// Task is the watch's task. It must still have the lease when the promote
 	// starts to change something.
 	Task *workTask
+	// Settling finishes the promote of a job that is gone. It is tried again, so
+	// it does not wait for a primary that does not answer.
+	Settling bool
 }
 
 // promoteFollower is pg:promote, the API and the dashboard (DATA-03). A
@@ -557,8 +560,8 @@ func (h *handler) waitApplied(fol *postgres.Instance, target int64, haveTarget b
 
 // verifyWritable polls the restarted job until it is out of recovery,
 // accepts a write, and (when known) is at or past target.
-func (h *handler) verifyWritable(inst *postgres.Instance, target int64, haveTarget bool) error {
-	deadline := time.Now().Add(manualVerifyTimeout)
+func (h *handler) verifyWritable(inst *postgres.Instance, target int64, haveTarget bool, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
 	last := ""
 	for {
 		recovering, _, ok := readReplicaRecovery(inst.MaintenanceURL())
@@ -577,7 +580,7 @@ func (h *handler) verifyWritable(inst *postgres.Instance, target int64, haveTarg
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s failed verification within %s: %s", inst.App, manualVerifyTimeout, last)
+			return fmt.Errorf("%s failed verification within %s: %s", inst.App, wait, last)
 		}
 		time.Sleep(manualPoll)
 	}

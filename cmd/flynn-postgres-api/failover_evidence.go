@@ -33,8 +33,7 @@ type failoverDowntime struct {
 	since  map[string]time.Time
 	seen   map[string]time.Time
 	logged map[string]string
-	// tried is when something failed for the first time.
-	tried map[string]time.Time
+	tried  map[string]failures
 }
 
 func newFailoverDowntime() *failoverDowntime {
@@ -49,7 +48,7 @@ func (d *failoverDowntime) reset() {
 	d.since = map[string]time.Time{}
 	d.seen = map[string]time.Time{}
 	d.logged = map[string]string{}
-	d.tried = map[string]time.Time{}
+	d.tried = map[string]failures{}
 }
 
 func (d *failoverDowntime) forget(id string) {
@@ -61,21 +60,33 @@ func (d *failoverDowntime) forget(id string) {
 	delete(d.tried, id)
 }
 
-// failed records a failure of id at now, and failedFor returns how long ago the
-// first one was.
-func (d *failoverDowntime) failed(id string, now time.Time) {
+// failures are when the first try of something began and the last one ended.
+type failures struct{ first, last time.Time }
+
+// failed records a try of id that failed. failedFor returns how long ago the
+// first one began, and failedSince whether one ended after t.
+func (d *failoverDowntime) failed(id string, start, end time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if _, ok := d.tried[id]; !ok {
-		d.tried[id] = now
+	f, ok := d.tried[id]
+	if !ok {
+		f.first = start
 	}
+	f.last = end
+	d.tried[id] = f
+}
+
+func (d *failoverDowntime) failedSince(id string, t time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tried[id].last.After(t)
 }
 
 func (d *failoverDowntime) failedFor(id string, now time.Time) time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if first, ok := d.tried[id]; ok {
-		return now.Sub(first)
+	if f, ok := d.tried[id]; ok {
+		return now.Sub(f.first)
 	}
 	return 0
 }
