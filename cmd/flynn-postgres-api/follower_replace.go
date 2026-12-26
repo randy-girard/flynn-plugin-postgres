@@ -87,6 +87,10 @@ func (h *handler) startUpgrade(id string, opts postgres.UpgradeOptions) (*postgr
 			return nil, err
 		}
 		opts.Finished = lock.Release
+		if err := h.refuseStored(inst.App); err != nil {
+			lock.Release()
+			return nil, err
+		}
 	}
 	task, err := h.store.StartUpgrade(id, opts)
 	if err != nil && opts.Finished != nil {

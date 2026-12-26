@@ -1118,33 +1118,42 @@ func TestSiblingPromoteKeepsAnUnfinishedPromote(t *testing.T) {
 }
 
 // Force goes on without a primary that hangs: a promote of that primary itself
-// starts it again, and one of its follower replaces it. The apps end on the one
-// that serves.
+// starts it again, and one of its follower replaces it. The switch of the first
+// promote is stored meanwhile. What was open once stays, also when it runs on
+// another release now: it can have writes that the old primary lacks.
 func TestForcedPromoteWithAnUnfinishedOne(t *testing.T) {
 	silent := func(rig *promoteRig, app string, yes bool) {
 		rig.mu.Lock()
 		defer rig.mu.Unlock()
 		rig.nodes[app].unreadable = yes
 	}
-	rig, two, _, fol := overlapRig(t, false)
-	promoteThenCrash(t, rig, fol)
-	silent(rig, fol.App, true)
-	restarts := 0
-	rig.onRestart = func(app string, _ *ct.Release) {
-		if app == fol.App {
-			restarts++
-			silent(rig, app, false)
+	for _, opens := range []bool{true, false} {
+		rig, two, leader, fol := overlapRig(t, false)
+		promoteThenCrash(t, rig, fol)
+		silent(rig, fol.App, true)
+		restarts := 0
+		rig.onRestart = func(app string, _ *ct.Release) {
+			if app == fol.App {
+				restarts++
+				silent(rig, app, !opens)
+				rig.node(app).stuck = !opens
+			}
 		}
-	}
-	if _, err := two.promoteFollower(fol.App, promoteOptions{}); !errors.Is(err, errUnfinished) || restarts != 0 {
-		t.Errorf("itself, without force: %v, %d restarts", err, restarts)
-	}
-	if _, err := two.promoteFollower(fol.App, promoteOptions{Force: true}); err != nil || restarts != 1 || rig.shopOn() != fol.App {
-		t.Errorf("itself: %v, %d restarts, the app is on %s", err, restarts, rig.shopOn())
-	}
-	two.settleSwitches(newFailoverDowntime())
-	if len(rig.marked()) != 0 || rig.shopOn() != fol.App {
-		t.Errorf("itself: stored on %v, the app is on %s", rig.marked(), rig.shopOn())
+		if _, err := two.promoteFollower(fol.App, promoteOptions{}); !errors.Is(err, errUnfinished) || restarts != 0 {
+			t.Errorf("without force: %v, %d restarts", err, restarts)
+		}
+		if _, err := two.promoteFollower(fol.App, promoteOptions{Force: true}); (err == nil) != opens || restarts != 1 {
+			t.Errorf("opens %v: %v, %d restarts", opens, err, restarts)
+		}
+		rig.onRestart = nil
+		silent(rig, fol.App, false)
+		rig.node(fol.App).stuck, rig.node(fol.App).recovery = false, false
+		for range 2 {
+			two.settleSwitches(newFailoverDowntime())
+		}
+		if len(rig.marked()) != 0 || rig.shopOn() != fol.App || !slices.Equal(rig.primaries(), []string{fol.App}) || rig.jobs(leader.App) != 0 {
+			t.Errorf("opens %v: stored on %v, the app is on %s, want %s; primaries %v, %d jobs of the old one", opens, rig.marked(), rig.shopOn(), fol.App, rig.primaries(), rig.jobs(leader.App))
+		}
 	}
 
 	rig, two, leader, fol := overlapRig(t, false)
@@ -1162,6 +1171,127 @@ func TestForcedPromoteWithAnUnfinishedOne(t *testing.T) {
 	}
 	if rig.shopOn() != next.App || len(rig.marked()) != 0 || !slices.Equal(rig.primaries(), []string{next.App}) || rig.jobs(leader.App) != 0 {
 		t.Errorf("its follower: the app is on %s, want %s; stored on %v, primaries %v, first primary has %d jobs", rig.shopOn(), next.App, rig.marked(), rig.primaries(), rig.jobs(leader.App))
+	}
+}
+
+// When it cannot be stored that the new primary stays, force must not go on: it
+// would restart that primary, and then nobody could tell.
+func TestForcedPromoteStopsWhenItCannotStoreThatTheOldOneStays(t *testing.T) {
+	rig, two, _, fol := overlapRig(t, false)
+	promoteThenCrash(t, rig, fol)
+	rig.mu.Lock()
+	rig.nodes[fol.App].unreadable = true
+	rig.mu.Unlock()
+	restarts := 0
+	rig.onRestart = func(string, *ct.Release) { restarts++ }
+	two.client = &noUpdateCtl{promoteCtl: rig.ctl}
+	if _, err := two.promoteFollower(fol.App, promoteOptions{Force: true}); err == nil || restarts != 0 || len(rig.marked()) != 1 {
+		t.Errorf("%v, %d restarts, stored on %v", err, restarts, rig.marked())
+	}
+}
+
+// noUpdateCtl fails the first update of an app.
+type noUpdateCtl struct {
+	*promoteCtl
+	failed bool
+}
+
+func (c *noUpdateCtl) UpdateApp(a *ct.App) error {
+	if !c.failed {
+		c.failed = true
+		return errors.New("controller: 500")
+	}
+	return c.promoteCtl.UpdateApp(a)
+}
+
+// The new primary of a promote whose apps are not moved yet is upgraded, or gets
+// another image. Both restart it, or put another one in its place.
+func TestUpgradeOfAPrimaryWhosePromoteIsUnfinished(t *testing.T) {
+	setup := func() (*promoteRig, *handler, *postgres.Instance, *postgres.Instance, func(bool)) {
+		rig, two, leader, fol := overlapRig(t, false)
+		promoteThenCrash(t, rig, fol)
+		deploys := func(ok bool) {
+			rig.mu.Lock()
+			defer rig.mu.Unlock()
+			if rig.ctl.failDeploy = nil; !ok {
+				rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+			}
+		}
+		deploys(false)
+		return rig, two, leader, fol, deploys
+	}
+	ends := func(what string, rig *promoteRig, two *handler, primary, app string, old *postgres.Instance) {
+		for range 2 {
+			two.settleSwitches(newFailoverDowntime())
+		}
+		if got := rig.primaries(); !slices.Equal(got, []string{primary}) || rig.shopOn() != app || len(rig.marked()) != 0 || rig.jobs("id-"+old.App) != 0 {
+			t.Errorf("%s: primaries %v, want %s; the app is on %s, want %s; stored on %v; %d jobs of the first primary", what, got, primary, rig.shopOn(), app, rig.marked(), rig.jobs("id-"+old.App))
+		}
+	}
+
+	rig, two, leader, fol, deploys := setup()
+	if task, err := two.startUpgrade(fol.App, two.upgradeOptions(postgres.ModeLogical, "")); err == nil || !strings.Contains(err.Error(), "not finished") {
+		t.Errorf("start of an upgrade: %v, %v", task, err)
+	}
+	deploys(true)
+	ends("start of an upgrade", rig, two, fol.App, fol.App, leader)
+
+	// The promote came while the upgrade copied.
+	rig, two, leader, fol, deploys = setup()
+	name := fol.App
+	next := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 1)[0]
+	rig.node(next.App).replay = 6000
+	copied := next.App // It gets the name of fol, and the rig keeps the first one.
+	time.AfterFunc(200*time.Millisecond, func() { deploys(true) })
+	if err := two.upgradeSwitch(mustGet(t, two.store, next.App), mustGet(t, two.store, fol.App)); err != nil {
+		t.Errorf("switch of an upgrade: %v", err)
+	}
+	ends("switch of an upgrade", rig, two, copied, name, leader)
+
+	rig, two, leader, fol, deploys = setup()
+	rel := rig.ctl.releases[rig.ctl.current[rig.ctl.key(fol.App)]]
+	rel.ArtifactIDs = []string{"11111111-0000-0000-0000-0000000000aa"}
+	if !isolatedImageStale(rel, controllerArtifactID(two.rolloutImageID()), "") {
+		t.Fatal("the image is not stale")
+	}
+	if err := two.refreshPrimaryInPlace(mustGet(t, two.store, fol.App)); err == nil {
+		t.Error("image refresh: no error")
+	}
+	deploys(true)
+	ends("image refresh", rig, two, fol.App, fol.App, leader)
+}
+
+// A failover of the new primary goes on while its promote is stored, also when that
+// primary ran on a later release by then. When it comes back on one, the promote
+// still counts.
+func TestFailoverStoresThatAnUnfinishedPromoteStays(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		rig, two, leader, fol := overlapRig(t, false)
+		promoteThenCrash(t, rig, fol)
+		auto := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), true, 1)[0]
+		laterRelease := func() {
+			rig.change(fol.App, func(rec *postgres.InstanceRecord) {
+				*rec = postgres.InstanceRecord{Release: "a-later-one", Closed: rec.Closed}
+			})
+		}
+		if before {
+			rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+			two.settleSwitches(newFailoverDowntime())
+			rig.ctl.failDeploy = nil
+			laterRelease()
+		}
+		killPrimary(rig, fol)
+		if _, err := two.promoteFollower(auto.App, promoteOptions{PrimaryDown: true, Target: 5000}); err != nil {
+			t.Errorf("a later release before the failover %v: %v", before, err)
+			continue
+		}
+		laterRelease()
+		for range 2 {
+			two.settleSwitches(newFailoverDowntime())
+		}
+		if got := rig.primaries(); !slices.Equal(got, []string{auto.App}) || rig.jobs(leader.App) != 0 || len(rig.marked()) != 0 {
+			t.Errorf("a later release before the failover %v: primaries %v, want %s; %d jobs of the first primary; stored on %v", before, got, auto.App, rig.jobs(leader.App), rig.marked())
+		}
 	}
 }
 
@@ -1472,5 +1602,53 @@ func TestSiblingPromoteWithAReplacementThatIsNotFinished(t *testing.T) {
 		if app, err := rig.ctl.GetApp(fol.App); err != nil || app.ID == "id-"+fol.App || len(rig.marked()) != 0 || rig.follows(fol.App) != sib.App {
 			t.Errorf("%s is %v, %v; stored on %v, follows %q", fol.App, app, err, rig.marked(), rig.follows(fol.App))
 		}
+	}
+}
+
+// While an upgrade waits for the end of an earlier switch, the watch has the
+// locks from time to time. The upgrade has copied for hours, so it waits for that
+// too. A change that runs before it began to wait refuses it at once.
+func TestClaimSettledWaitsForTheWatch(t *testing.T) {
+	rig, two, _, fol := overlapRig(t, false)
+	promoteThenCrash(t, rig, fol)
+	rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+	_, release, err := rig.h.claim(fol.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if _, _, err := two.claimSettled(fol.App); !errors.Is(err, pluginkit.ErrLocked) || time.Since(began) >= followerLockWait {
+		t.Errorf("a change runs: %v after %s", err, time.Since(began))
+	}
+	release()
+	started, done := make(chan struct{}), make(chan error)
+	go func() {
+		close(started)
+		_, end, err := two.claimSettled(fol.App)
+		if err == nil {
+			end()
+		}
+		done <- err
+	}()
+	<-started
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		app, _ := rig.ctl.GetApp(rig.marked()[0])
+		if s, _ := pluginkit.SwitchOf(app); s != nil && s.Note[noteKept] == "true" {
+			break // it has tried once
+		}
+		if time.Now().After(end) {
+			t.Fatal("it did not try")
+		}
+	}
+	for release = nil; release == nil; {
+		_, release, _ = rig.h.claim(fol.App)
+	}
+	time.Sleep(20 * manualPoll)
+	rig.ctl.mu.Lock()
+	rig.ctl.failDeploy = nil
+	rig.ctl.mu.Unlock()
+	release()
+	if err := <-done; err != nil || len(rig.marked()) != 0 {
+		t.Errorf("%v, stored on %v", err, rig.marked())
 	}
 }

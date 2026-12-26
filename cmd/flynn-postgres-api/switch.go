@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -46,6 +47,8 @@ const (
 	noteRecords = "records"
 	// noteRan is "false" when the new primary never started.
 	noteRan = "ran"
+	// noteKept is "true" once it is decided that the new primary stays.
+	noteKept = "kept"
 
 	switchLocks = "postgres-plugin-locks"
 )
@@ -158,15 +161,20 @@ func (h *handler) claimRemoval(inst *postgres.Instance) (release func(), err err
 	if err != nil {
 		return nil, err
 	}
-	stored, err := h.storedSwitch(inst.App)
-	if stored != nil {
-		err = fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed", inst.App)
-	}
-	if err != nil {
+	if err := h.refuseStored(inst.App); err != nil {
 		release()
 		return nil, err
 	}
 	return release, nil
+}
+
+// refuseStored returns an error while a switch of name is stored.
+func (h *handler) refuseStored(name string) error {
+	stored, err := h.storedSwitch(name)
+	if stored != nil {
+		return fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed", name)
+	}
+	return err
 }
 
 // storedSwitch returns the app that has an unfinished switch of name, or nil. A
@@ -235,6 +243,53 @@ func (h *handler) settleStored(name string, force bool, check func() error) erro
 }
 
 func keepUnfinished(error) bool { return false }
+
+// claimSettled is claim, and ends an unfinished switch of the first app. While that
+// cannot be done yet it waits, without a lock, because the watch needs them.
+func (h *handler) claimSettled(apps ...string) (check func() error, release func(), err error) {
+	waits := false
+	for deadline := time.Now().Add(followerLockWait); ; time.Sleep(manualPoll) {
+		check, release, err = h.claim(apps...)
+		if err == nil {
+			if err = h.settleStored(apps[0], false, check); err == nil {
+				return check, release, nil
+			}
+			release()
+			waits = errors.Is(err, errUnfinished)
+		} else {
+			waits = waits && errors.Is(err, pluginkit.ErrLocked)
+		}
+		if !waits || time.Now().After(deadline) {
+			return nil, nil, err
+		}
+	}
+}
+
+// noteKept stores in the switch on app that its new primary stays. It served
+// clients, and it can run on another release, or not at all, before the rest is
+// done. What the switch left in the records does not tell then.
+func (h *handler) noteKept(id string) error {
+	app, err := h.client.GetApp(id)
+	if err != nil {
+		return err
+	}
+	s, err := pluginkit.SwitchOf(app)
+	if err != nil || s == nil || s.Note[noteKept] == "true" {
+		return err
+	}
+	if s.Note == nil {
+		s.Note = map[string]string{}
+	}
+	s.Note[noteKept] = "true"
+	data, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	next := *app
+	next.Meta = cloneEnv(app.Meta)
+	next.Meta[pluginkit.MetaSwitch] = string(data)
+	return h.client.UpdateApp(&next)
+}
 
 // settleFollowers ends what a dead process left of a change of a follower of
 // leader: an undo makes it copy leader again. The caller has locked leader, so a
@@ -314,7 +369,9 @@ func (h *handler) refuseUndecided(apps ...string) error {
 		if err == nil {
 			var stays bool
 			if stays, err = h.opened(s); stays {
-				continue
+				if err = h.noteKept(app.ID); err == nil {
+					continue
+				}
 			}
 		}
 		return errors.Join(fmt.Errorf("an earlier switch of %s is not settled yet; nothing was changed", name), err)
@@ -580,6 +637,9 @@ func (h *handler) opened(s *pluginkit.Switch) (bool, error) {
 	if s.Next == "" {
 		return false, nil
 	}
+	if s.Note[noteKept] == "true" {
+		return true, nil
+	}
 	if s.Note[noteKind] == switchReplace {
 		return h.replacementRuns(s)
 	}
@@ -608,6 +668,9 @@ func (h *handler) replacementRuns(s *pluginkit.Switch) (bool, error) {
 
 // clientsUsed is Adoption.Served. When it answers no, the release is closed.
 func (h *handler) clientsUsed(s *pluginkit.Switch) (used bool, err error) {
+	if s.Note[noteKept] == "true" {
+		return true, nil
+	}
 	if s.Note[noteKind] == switchReplace {
 		// A follower has no writes of its own. The new one stays if it runs.
 		return h.replacementRuns(s)
@@ -784,6 +847,9 @@ func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error,
 			h.dropUndoneCopy(s)
 		}
 		return kind + settledUndone, nil
+	}
+	if err := h.noteKept(app.ID); err != nil {
+		return "", fmt.Errorf("store that %s stays: %w", s.New.App, err)
 	}
 	if err := h.finishSwitch(s); err != nil {
 		if !giveUp(err) {

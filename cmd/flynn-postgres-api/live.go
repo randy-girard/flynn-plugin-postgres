@@ -1236,6 +1236,9 @@ func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
 		return err
 	}
 	defer release()
+	if err := h.refuseStored(inst.App); err != nil {
+		return err
+	}
 	rel, err := h.client.GetAppRelease(inst.App)
 	if err != nil || !isolatedImageStale(rel, controllerArtifactID(h.rolloutImageID()), inst.EngineVersion) {
 		return err
@@ -1254,8 +1257,8 @@ func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 		return err
 	}
 	defer release()
-	if app, err := h.storedSwitch(inst.App); err != nil || app != nil {
-		return errors.Join(fmt.Errorf("a switch of %s is not settled yet", inst.App), err)
+	if err := h.refuseStored(inst.App); err != nil {
+		return err
 	}
 	if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst); err != nil {
 		return err

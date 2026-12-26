@@ -31,7 +31,7 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance) error {
 		fol.App, fol.ServiceHost, leader.App = leader.App, leader.ServiceHost, leader.App+"-retired1"
 		return nil
 	}
-	check, release, err := h.claim(leader.App, fol.App)
+	check, release, err := h.claimSettled(leader.App, fol.App)
 	if err != nil {
 		return err
 	}
@@ -195,8 +195,10 @@ func (h *handler) replaceLocked(old, nf *postgres.Instance) error {
 		return err
 	}
 	// The rest does not need the primary, and can take long. A failover of it does
-	// not wait for that.
-	primaryRelease()
+	// not wait for that. It restarts nf on another release.
+	if err := h.noteKept(old.App); err == nil {
+		primaryRelease()
+	}
 	if err := h.cutoverAttachedApps(old, nf); err != nil {
 		return err // The switch stays stored, and the watch tries this again.
 	}
