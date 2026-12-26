@@ -990,7 +990,7 @@ func (h *handler) startImageSwap(inst *postgres.Instance) error {
 		return err
 	}
 	if left != "" {
-		return fmt.Errorf("%s, which was made to take its place, is still there", left)
+		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it. Run maintenance again then", left, int(orphanFollowerGrace.Minutes()))
 	}
 	claimed := false
 	if err := h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }); err != nil {

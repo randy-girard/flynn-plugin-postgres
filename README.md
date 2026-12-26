@@ -672,7 +672,9 @@ because the runtimes could not be read. Run maintenance again then.
 
 A primary on an older image is replaced by a new follower, also when one of its
 other followers is on the current image already. When an earlier run left such a
-new follower behind, the answer names it, and no other one is made.
+new follower behind, the answer names it, and no other one is made. The plugin
+removes it 30 minutes after it was made, unless something uses it. Run maintenance
+again then.
 
 ### Engine version
 
