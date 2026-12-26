@@ -419,7 +419,7 @@ func (h *handler) dashCard(w http.ResponseWriter, _ *http.Request, sess *dashui.
 		Attached: len(insts) > 0,
 		Summary:  summary,
 		EnvCount: envCount(insts, sess.AppID, sess.AppName),
-		Details:  mergeDetails(map[string]string{"tls": "required", "nodes": "1"}, postgres.EngineCardDetails(insts)),
+		Details:  mergeDetails(map[string]string{"tls": "on", "nodes": "1"}, postgres.EngineCardDetails(insts)),
 	})
 }
 
@@ -1990,7 +1990,7 @@ func overviewHTML(insts []*postgres.Instance) string {
 			health = "unexpected node count"
 		}
 		fmt.Fprintf(&b, `<div class="card"><p class="ok">Health: %s</p>`, html.EscapeString(health))
-		fmt.Fprintf(&b, `<p>TLS: <code>required</code> (<code>sslmode=require</code>)</p>`)
+		b.WriteString(`<p>TLS: on. The attachment URLs use <code>sslmode=require</code>. The server also accepts a client that asks for a connection without TLS, so use TLS in every client, above all through <code>addons:expose</code>.</p>`)
 		fmt.Fprintf(&b, `<p>Nodes: <code>%d</code> · volume <code>%s</code> · app <code>%s</code></p>`, inst.Nodes, html.EscapeString(inst.Volume), html.EscapeString(inst.App))
 		b.WriteString(`<table><tr><th>Env</th><th>Value</th></tr>`)
 		for _, att := range inst.Attachments {
