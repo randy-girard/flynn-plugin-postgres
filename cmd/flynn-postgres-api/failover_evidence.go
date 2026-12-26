@@ -110,24 +110,24 @@ func (s *failoverSamples) get(app string) (primarySample, bool) {
 }
 
 // primaryOutage is primaryObservedDown plus when the primary's newest job
-// stopped, as the controller recorded it (zero when unknown).
-func primaryOutage(h *handler, app string) (down, known bool, stopped time.Time) {
+// stopped, as the controller recorded it (zero when unknown), and its release.
+func primaryOutage(h *handler, app string) (down, known bool, stopped time.Time, release string) {
 	jobs, err := h.listAppJobs(app)
 	if err != nil {
-		return false, false, time.Time{}
+		return false, false, time.Time{}, ""
 	}
 	for _, j := range jobs {
 		if j == nil {
 			continue
 		}
 		if jobOccupies(j.State) {
-			return false, true, time.Time{}
+			return false, true, time.Time{}, ""
 		}
 		if j.UpdatedAt != nil && j.UpdatedAt.After(stopped) {
-			stopped = *j.UpdatedAt
+			stopped, release = *j.UpdatedAt, j.ReleaseID
 		}
 	}
-	return true, true, stopped
+	return true, true, stopped, release
 }
 
 // failoverPrimaries are the primaries of this process's auto-failover
@@ -180,6 +180,7 @@ func (h *handler) failoverTick(down *failoverDowntime, isLeader bool) {
 	}
 	h.sampleFailoverPrimaries()
 	if isLeader {
+		h.settleSwitches(down)
 		h.reconcileAutoFailover(down)
 	}
 }
@@ -215,9 +216,18 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 		if err != nil || rel == nil || rel.Env == nil {
 			continue
 		}
-		h.adoptSeen[app.ID] = app.ReleaseID
 		inst := postgres.InstanceFromEnv(app.ID, app.Name, rel.Env)
-		if inst == nil || inst.Role != postgres.RoleFollower || (!inst.AutoFailover && !inst.PlatformReplica) {
+		if inst != nil && inst.App != app.Name {
+			// A switch is about to rename it.
+			continue
+		}
+		h.adoptSeen[app.ID] = app.ReleaseID
+		if inst == nil {
+			continue
+		}
+		if inst.Role != postgres.RoleFollower || (!inst.AutoFailover && !inst.PlatformReplica) {
+			// After an upgrade in the other process the server has a new CA.
+			h.store.Refresh(inst)
 			continue
 		}
 		inst.App = app.Name
@@ -244,7 +254,7 @@ func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instanc
 	if err != nil || leader == nil {
 		return
 	}
-	primaryDown, known, stopped := primaryOutage(h, leader.App)
+	primaryDown, known, stopped, release := primaryOutage(h, leader.App)
 	if !known || !primaryDown {
 		if known {
 			down.forget(fol.ID)
@@ -256,7 +266,8 @@ func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instanc
 	if downFor < autoFailoverGrace {
 		return
 	}
-	if h.switchRunning(leader.App) {
+	// Somebody stopped it on purpose. Not knowing that counts as yes.
+	if s, err := h.switchOn(leader.App); err != nil || s != nil {
 		down.forget(fol.ID)
 		return
 	}
@@ -264,20 +275,25 @@ func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instanc
 	if ref.IsZero() || ref.After(now) {
 		ref = now.Add(-downFor)
 	}
-	sample, ok := h.samples.get(leader.App)
-	if !ok || ref.Sub(sample.At) > failoverSampleMaxAge {
+	target, ok := h.stoppedTarget(leader.App, release)
+	if !ok {
+		var sample primarySample
+		sample, ok = h.samples.get(leader.App)
+		target, ok = sample.WAL, ok && ref.Sub(sample.At) <= failoverSampleMaxAge
+	}
+	if !ok {
 		if down.firstNote(fol.ID, "no sample") {
-			h.logFailover("failover target not promoted: no sighting of the running primary within "+failoverSampleMaxAge.String()+" of its stop; run pg:promote --force to promote anyway", "primary", leader.App, "target", fol.App)
+			h.logFailover("failover target not promoted: no clean stop is recorded, and no API process saw the running primary within "+failoverSampleMaxAge.String()+" of its stop; run pg:promote --force to promote anyway", "primary", leader.App, "target", fol.App)
 		}
 		return
 	}
-	if behind, why := h.failoverTargetBehind(fol, sample.WAL); behind {
+	if behind, why := h.failoverTargetBehind(fol, target); behind {
 		if down.firstNote(fol.ID, why) {
 			h.logFailover("failover target not promotable", "primary", leader.App, "target", fol.App, "reason", why)
 		}
 		return
 	}
-	res, err := h.promoteFollower(fol.ID, promoteOptions{PrimaryDown: true, Target: sample.WAL})
+	res, err := h.promoteFollower(fol.ID, promoteOptions{PrimaryDown: true, Target: target})
 	if err != nil {
 		if down.firstNote(fol.ID, "promote failed") {
 			h.logFailover("failover promote failed", "primary", leader.App, "target", fol.App, "err", err)
@@ -288,6 +304,20 @@ func (h *handler) considerFailover(down *failoverDowntime, fol *postgres.Instanc
 	if res != nil && res.Promoted != nil {
 		h.logFailover("failover promoted", "primary", leader.App, "target", res.Promoted.App, "primary_down_for", downFor.Truncate(time.Second))
 	}
+}
+
+// stoppedTarget is the position that a follower must have replayed to have
+// every write of a primary that shut down cleanly on release, for example
+// because its host was drained. It is known also when no API process saw it.
+func (h *handler) stoppedTarget(app, release string) (int64, bool) {
+	if h.records == nil || release == "" {
+		return 0, false
+	}
+	rec, _, err := h.records.Get(app)
+	if err != nil || !rec.Stopped || rec.Release != release {
+		return 0, false
+	}
+	return rec.WAL + 1, true
 }
 
 // failoverTargetBehind is checked before anything is stopped: with its

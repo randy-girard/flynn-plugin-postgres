@@ -167,17 +167,6 @@ func primaryObservedDown(h *handler, app string) (down, known bool) {
 	return true, true
 }
 
-func (h *handler) unfenceIsolatedApp(app string) error {
-	if h == nil || h.client == nil || strings.TrimSpace(app) == "" {
-		return nil
-	}
-	rel, err := h.client.GetAppRelease(app)
-	if err != nil || rel == nil {
-		return err
-	}
-	return h.client.ScaleAppRelease(app, rel.ID, instanceScaleOptions())
-}
-
 const failoverServiceName = "postgres-failover"
 
 var (

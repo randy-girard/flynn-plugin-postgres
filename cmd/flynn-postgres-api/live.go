@@ -542,13 +542,6 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	return env
 }
 
-func (h *handler) promoteIsolatedJob(inst *postgres.Instance) error {
-	if h == nil {
-		return nil
-	}
-	return promoteIsolatedJob(h.client, inst, waitInstanceReady)
-}
-
 func promoteIsolatedJob(c isolatedImageClient, inst *postgres.Instance, wait func(string, time.Duration) error) error {
 	if c == nil || inst == nil {
 		return nil
@@ -633,6 +626,7 @@ type orphanReaper interface {
 	GetAppRelease(string) (*ct.Release, error)
 	DeleteApp(string) (*ct.AppDeletion, error)
 	ResourceListAll() ([]*ct.Resource, error)
+	JobList(string) ([]*ct.Job, error)
 }
 
 func resourceKeepsInstance(res *ct.Resource, keep map[string]bool) {
@@ -729,6 +723,18 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, app := range apps {
+		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" || !postgresApp(app) {
+			continue
+		}
+		// Which of the two apps has the data is open until the switch is
+		// settled.
+		s, err := pluginkit.SwitchOf(app)
+		if err != nil {
+			return nil, err
+		}
+		keep[s.New.App], keep[s.Old.App] = true, true
+	}
 	releases := map[string]*ct.Release{}
 	for _, app := range apps {
 		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
@@ -772,8 +778,9 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 		if rel != nil && rel.Env != nil && (keep[rel.Env["FLYNN_POSTGRES"]] || keep[rel.Env[postgres.ResourceIDEnv]]) {
 			continue
 		}
-		// A primary holds the data. Only a finished follower may be reaped.
-		if !orphanFollowerRelease(rel) {
+		// A primary holds the data. Only a finished follower may be reaped, and
+		// only while its primary runs: else it can be the last copy.
+		if !orphanFollowerRelease(rel) || !primaryRuns(c, rel) {
 			continue
 		}
 		if who, refErr := datastoreguard.ReferencingApp(datastoreguard.NewControllerSource(c), app.Name); refErr != nil {
@@ -789,6 +796,15 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 	return deleted, nil
 }
 
+func primaryRuns(c orphanReaper, rel *ct.Release) bool {
+	jobs, err := c.JobList(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_LEADER"]))
+	if err != nil {
+		// A primary that a user destroyed does not come back.
+		return missingApp(err)
+	}
+	return upRelease(jobs) != ""
+}
+
 func orphanFollowerRelease(rel *ct.Release) bool {
 	if rel == nil || rel.Env == nil {
 		return false
@@ -801,7 +817,9 @@ func (h *handler) reapOrphanInstances() {
 		return
 	}
 	deleted, err := reapOrphanPostgresApps(h.client)
-	retired, rerr := retiredReaper.Reap(h.client)
+	reaper := retiredReaper
+	reaper.Serving = h.retiredReplaced
+	retired, rerr := reaper.Reap(h.client)
 	deleted = append(deleted, retired...)
 	err = errors.Join(err, rerr)
 	if h.log != nil {
@@ -938,7 +956,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 		if h.log != nil {
 			h.log.Error("image refresh follower-swap", "app", inst.App, "err", err)
 		}
-		if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst); err != nil && h.log != nil {
+		if err := h.refreshPrimaryInPlace(inst); err != nil && h.log != nil {
 			h.log.Error("refresh isolated image", "app", inst.App, "err", err)
 		}
 	}
@@ -1135,7 +1153,7 @@ func (h *handler) watchUpgradeTask(app, taskID string) {
 							inst = &postgres.Instance{App: app, EngineVersion: postgres.EngineVersion()}
 						}
 						if err := applyImageSwapResult(task.Status, func() error {
-							return refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst)
+							return h.refreshPrimaryInPlace(inst)
 						}); err != nil && h.log != nil {
 							h.log.Error("image refresh inplace after failed swap", "app", app, "err", err)
 						}
@@ -1188,6 +1206,21 @@ func (h *handler) imageRefreshCandidates() []*postgres.Instance {
 		add(loadLivePostgres(h.client, app.Name))
 	}
 	return out
+}
+
+// refreshPrimaryInPlace restarts a primary on the current image when a swap did
+// not work. It does nothing while a switch of the primary is not settled.
+func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
+	check, release, err := h.claim(inst.App)
+	if err != nil {
+		return err
+	}
+	defer release()
+	rel, err := h.client.GetAppRelease(inst.App)
+	if err != nil || !isolatedImageStale(rel, controllerArtifactID(h.rolloutImageID()), inst.EngineVersion) {
+		return err
+	}
+	return h.restartOnImage(inst, check)
 }
 
 // refreshIsolatedPluginImage moves an existing isolated postgres app onto the

@@ -66,7 +66,7 @@ func TestManualPromoteIsASwitchover(t *testing.T) {
 	// can land on it after the follower's catch-up point.
 	fence := rig.index("scale " + leader.App)
 	restart := rig.index("release " + fol.App + " role=primary")
-	probe := rig.index("sql " + fol.App + " probe")
+	probe := rig.index("open " + fol.App)
 	deploy := rig.index("deploy shop-a")
 	if fence < 0 || restart < 0 || fence > restart {
 		t.Fatalf("want the old primary stopped before the follower restarts; ops %v", rig.ops)

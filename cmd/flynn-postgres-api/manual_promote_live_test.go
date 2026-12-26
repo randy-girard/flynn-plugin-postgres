@@ -14,8 +14,11 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
+	"github.com/randy-girard/flynn/pkg/pluginkit/pluginkittest"
 )
 
 // DATA-03: manual promote and unfollow must restart (re-role) the job, in
@@ -31,7 +34,19 @@ type pgNode struct {
 	unreadable bool  // SQL fails (unreachable)
 	// stuck keeps the node in recovery whatever role the release says.
 	stuck bool
+	// killed: the next stop of this primary is not a clean shutdown.
+	killed bool
+	// severed: this standby receives nothing more.
+	severed bool
+	// full: the tenants use every connection.
+	full bool
 }
+
+// shutdownWAL is what a primary writes while it shuts down.
+const shutdownWAL = 100
+
+// oldImage is an image from before the instance records.
+const oldImage = "img-old"
 
 type promoteRig struct {
 	t     *testing.T
@@ -43,6 +58,77 @@ type promoteRig struct {
 	ops   []string
 	// onRestart runs when a job starts on a release (scale > 0).
 	onRestart func(app string, rel *ct.Release)
+	records   *fakerecords.Records
+	discoverd *pluginkittest.Discoverd
+}
+
+// connect gives h the locks and records of the cluster. addr is its API job.
+func (r *promoteRig) connect(h *handler, addr string) {
+	h.records = r.records
+	h.locks = pluginkit.NewLocksWith(switchLocks, r.discoverd, addr, 200*time.Millisecond, time.Millisecond)
+}
+
+// otherProcess is the second API process: its own store and locks, and the same
+// controller and discoverd.
+func (r *promoteRig) otherProcess() *handler {
+	h := newHandler(postgres.NewStore())
+	h.client, h.imageID, h.availability, h.hostFits = r.h.client, r.h.imageID, r.h.availability, r.h.hostFits
+	h.store.LoadMissing = func(ref string) *postgres.Instance { return loadLivePostgres(r.ctl, ref) }
+	r.connect(h, "10.0.0.2:3000")
+	return h
+}
+
+// start is what an instance does when its job starts, and stop when it ends
+// (cmd/flynn-postgres/instance.go).
+func (r *promoteRig) start(app string, rel *ct.Release) {
+	node := r.node(app)
+	service, role := rel.Processes[postgres.ProcessName].Service, rel.Env["FLYNN_POSTGRES_ROLE"]
+	records := len(rel.ArtifactIDs) == 0 || rel.ArtifactIDs[0] != oldImage
+	rec, _, _ := r.records.Get(service)
+	r.mu.Lock()
+	node.up = role != "deposed" && !(records && rec.IsClosed(rel.ID))
+	if node.up && !node.stuck {
+		node.recovery = role == "follower"
+		if !node.recovery && node.wal < node.replay {
+			// A promoted standby writes from where it replayed.
+			node.wal = node.replay
+		}
+	}
+	up, open := node.up, node.recovery == (role == "follower")
+	r.mu.Unlock()
+	if !up || !records {
+		return
+	}
+	r.change(service, func(rec *postgres.InstanceRecord) {
+		*rec = postgres.InstanceRecord{Release: rel.ID, Role: role, Open: open, Closed: rec.Closed}
+	})
+	if open {
+		r.op("open %s", app)
+	}
+}
+
+func (r *promoteRig) stop(app string, rel *ct.Release) {
+	node := r.node(app)
+	r.mu.Lock()
+	clean := node.up && !node.recovery && !node.killed && (len(rel.ArtifactIDs) == 0 || rel.ArtifactIDs[0] != oldImage)
+	node.up = false
+	end := node.wal
+	if clean {
+		node.wal += shutdownWAL
+		for _, n := range r.nodes {
+			if n.up && n.recovery && !n.severed && n.replay < node.wal {
+				n.replay = node.wal
+			}
+		}
+	}
+	r.mu.Unlock()
+	if clean {
+		r.change(rel.Processes[postgres.ProcessName].Service, func(rec *postgres.InstanceRecord) { rec.Stopped, rec.WAL = true, end })
+	}
+}
+
+func (r *promoteRig) change(service string, change func(*postgres.InstanceRecord)) {
+	_, _ = postgres.UpdateInstanceRecord(r.records, service, 0, func(rec *postgres.InstanceRecord) error { change(rec); return nil })
 }
 
 func (r *promoteRig) op(format string, args ...any) {
@@ -104,6 +190,10 @@ type promoteCtl struct {
 	resources []*ct.Resource
 	// failDeploy makes DeployAppRelease fail for these apps.
 	failDeploy map[string]error
+	// failScale is the answer of the next scale to 0, which did its work.
+	failScale map[string]error
+	// failUpdate is asked before each update of an app.
+	failUpdate func(app *ct.App) error
 }
 
 func (c *promoteCtl) addApp(name string, env map[string]string) {
@@ -116,6 +206,12 @@ func (c *promoteCtl) addApp(name string, env map[string]string) {
 	c.releases[rel.ID] = rel
 	c.current[name] = rel.ID
 	c.scale[name] = map[string]int{rel.ID: 1}
+	if postgres.IsolatedInstanceApp(name) {
+		c.rig.node(name)
+		c.rig.change(name, func(rec *postgres.InstanceRecord) {
+			*rec = postgres.InstanceRecord{Release: rel.ID, Role: env["FLYNN_POSTGRES_ROLE"], Open: true}
+		})
+	}
 }
 
 // key finds an app by its ID or its current name.
@@ -146,7 +242,7 @@ func (c *promoteCtl) serving(name string) string {
 	if len(found) == 1 {
 		return found[0]
 	}
-	return "nobody serves " + name
+	return ""
 }
 
 func copyApp(a *ct.App) *ct.App {
@@ -165,6 +261,11 @@ func (c *promoteCtl) GetApp(ref string) (*ct.App, error) {
 }
 
 func (c *promoteCtl) UpdateApp(app *ct.App) error {
+	if c.failUpdate != nil {
+		if err := c.failUpdate(app); err != nil {
+			return err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, a := range c.apps {
@@ -194,6 +295,15 @@ func (c *promoteCtl) GetFormation(app, rel string) (*ct.Formation, error) {
 		return &ct.Formation{Processes: map[string]int{postgres.ProcessName: n}}, nil
 	}
 	return nil, controller.ErrNotFound
+}
+
+func (c *promoteCtl) FormationList(app string) (out []*ct.Formation, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for rel, n := range c.scale[c.key(app)] {
+		out = append(out, &ct.Formation{ReleaseID: rel, Processes: map[string]int{postgres.ProcessName: n}})
+	}
+	return out, nil
 }
 
 func (c *promoteCtl) GetAppRelease(app string) (*ct.Release, error) {
@@ -243,25 +353,25 @@ func (c *promoteCtl) ScaleAppRelease(app, id string, opts ct.ScaleOptions) error
 	if c.scale[app] == nil {
 		c.scale[app] = map[string]int{}
 	}
+	was := c.scale[app][id]
 	c.scale[app][id] = n
 	rel := c.releases[id]
+	err := c.failScale[app]
+	if n == 0 {
+		delete(c.failScale, app)
+	} else {
+		err = nil
+	}
 	c.mu.Unlock()
 	c.rig.op("scale %s %s=%d", app, id, n)
-	node := c.rig.node(app)
-	c.rig.mu.Lock()
-	if n == 0 {
-		node.up = false
-	} else {
-		node.up = true
-		if !node.stuck && rel != nil {
-			node.recovery = rel.Env["FLYNN_POSTGRES_ROLE"] == "follower"
-			if !node.recovery && node.wal < node.replay {
-				// A promoted standby writes from where it replayed.
-				node.wal = node.replay
-			}
-		}
+	if n == 0 && was > 0 {
+		c.rig.stop(app, rel)
+	} else if n > 0 && was == 0 {
+		c.rig.start(app, rel)
 	}
-	c.rig.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if n > 0 && c.rig.onRestart != nil && rel != nil {
 		c.rig.onRestart(app, rel)
 	}
@@ -431,7 +541,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	if err != nil {
 		t.Fatal(err)
 	}
-	rig := &promoteRig{t: t, store: s, nodes: map[string]*pgNode{}}
+	rig := &promoteRig{t: t, store: s, nodes: map[string]*pgNode{}, records: &fakerecords.Records{}, discoverd: &pluginkittest.Discoverd{}}
 	ctl := &promoteCtl{rig: rig, apps: map[string]*ct.App{}, releases: map[string]*ct.Release{}, current: map[string]string{}, scale: map[string]map[string]int{}}
 	rig.ctl = ctl
 	ctl.addApp(leader.App, map[string]string{"FLYNN_POSTGRES": leader.App, "FLYNN_POSTGRES_ROLE": "primary"})
@@ -449,6 +559,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	h.availability = func() (string, error) { return postgres.AvailabilityManual, nil }
 	h.hostFits = func() ([]postgres.HostFit, error) { return nil, nil }
 	rig.h = h
+	rig.connect(h, "10.0.0.1:3000")
 
 	events := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }))
 	t.Cleanup(events.Close)
@@ -458,22 +569,31 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	writeResourceLog = func(*handler, string, string) {}
 	origSQL, origWait := runSQL, waitInstanceReady
 	origCatch, origVerify, origPoll := manualCatchupTimeout, manualVerifyTimeout, manualPoll
+	origStop, origRecord, origBack := stopRecordWait, recordTimeout, settleBackWait
 	t.Cleanup(func() {
 		readerDrops.Wait()
 		runSQL, waitInstanceReady = origSQL, origWait
 		manualCatchupTimeout, manualVerifyTimeout, manualPoll = origCatch, origVerify, origPoll
+		stopRecordWait, recordTimeout, settleBackWait = origStop, origRecord, origBack
 	})
 	manualCatchupTimeout = 150 * time.Millisecond
 	manualVerifyTimeout = 150 * time.Millisecond
 	manualPoll = 10 * time.Millisecond
+	stopRecordWait, recordTimeout, settleBackWait = 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond
 	waitInstanceReady = func(string, time.Duration) error { return nil }
 	runSQL = func(connURL, query string) (string, error) {
 		app := rig.ctl.serving(appFromURL(connURL))
+		if app == "" {
+			return "", errors.New("no such host")
+		}
 		n := rig.node(app)
 		rig.mu.Lock()
 		defer rig.mu.Unlock()
 		if !n.up || n.unreadable {
 			return "", errors.New("connection refused")
+		}
+		if n.full {
+			return "", errors.New("FATAL: too many connections for role")
 		}
 		switch query {
 		case sqlWalBytes:
@@ -539,7 +659,7 @@ func TestManualPromoteBouncesFollowerJob(t *testing.T) {
 	// Order: caught-up check, restart, write probe.
 	caught := rig.index("sql " + fol.App + " replay")
 	stop := rig.index("scale " + fol.App + " " + before + "=0")
-	probe := rig.index("sql " + fol.App + " probe")
+	probe := rig.index("open " + fol.App)
 	if caught < 0 || stop < 0 || probe < 0 || !(caught < stop && stop < probe) {
 		t.Fatalf("want replay check < stop old job < write probe; ops %v", rig.ops)
 	}
@@ -603,6 +723,16 @@ func TestManualPromoteRefusesUnreachablePrimaryUnlessForced(t *testing.T) {
 	}
 }
 
+// mustFollowAgain: fol started as a primary, so it has WAL of its own and must
+// copy its primary again.
+func (r *promoteRig) mustFollowAgain(fol *postgres.Instance) {
+	r.t.Helper()
+	cur := r.ctl.currentRelease(r.t, fol.App)
+	if cur.Env["FLYNN_POSTGRES_ROLE"] != "follower" || cur.Env["FLYNN_POSTGRES_PRIMARY_URL"] == "" || cur.Env[envReseed] == "" || r.ctl.runningRelease(fol.App) != cur.ID {
+		r.t.Fatalf("follower release %s %v, running %s", cur.ID, cur.Env, r.ctl.runningRelease(fol.App))
+	}
+}
+
 func (r *promoteRig) mustLeaderApp(fol *postgres.Instance) string {
 	l, err := r.store.Get(fol.LeaderID)
 	if err != nil {
@@ -645,7 +775,6 @@ func TestManualPromoteOfAutoFailoverKeepsServiceAlias(t *testing.T) {
 func TestManualPromoteRollsBackWhenPromotedJobStaysReadOnly(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, true)
 	rig.node(fol.App).stuck = true
-	prevFol := rig.ctl.currentRelease(t, fol.App).ID
 	prevLeader := rig.ctl.currentRelease(t, leader.App).ID
 	rec := rig.post("/databases/"+fol.ID+"/promote", "{}")
 	if rec.Code == 200 {
@@ -654,9 +783,7 @@ func TestManualPromoteRollsBackWhenPromotedJobStaysReadOnly(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "rolled back") {
 		t.Fatalf("error does not say it rolled back: %s", rec.Body.String())
 	}
-	if cur := rig.ctl.currentRelease(t, fol.App).ID; cur != prevFol || rig.ctl.runningRelease(fol.App) != prevFol {
-		t.Fatalf("follower release %s running %s, want back on %s", cur, rig.ctl.runningRelease(fol.App), prevFol)
-	}
+	rig.mustFollowAgain(fol)
 	if cur := rig.ctl.currentRelease(t, leader.App).ID; cur != prevLeader || rig.ctl.runningRelease(leader.App) != prevLeader || !rig.node(leader.App).up {
 		t.Fatalf("old primary not restored: release %s running %s up %v", cur, rig.ctl.runningRelease(leader.App), rig.node(leader.App).up)
 	}
@@ -703,8 +830,8 @@ func TestUnfollowBouncesJob(t *testing.T) {
 	if rel.Env["FLYNN_POSTGRES_ROLE"] != "primary" || rel.Env["FLYNN_POSTGRES_PRIMARY_URL"] != "" || rel.Env["FLYNN_POSTGRES_LEADER"] != "" {
 		t.Fatalf("unfollowed release still names the leader: %v", rel.Env)
 	}
-	if rig.index("sql "+fol.App+" probe") < 0 {
-		t.Fatalf("no write probe: %v", rig.ops)
+	if rig.index("open "+fol.App) < 0 {
+		t.Fatalf("it never accepted a write: %v", rig.ops)
 	}
 	if got := rig.opsWith("scale " + leader.App); len(got) != 0 {
 		t.Fatalf("unfollow touched the upstream: %v", got)
@@ -720,14 +847,11 @@ func TestUnfollowBouncesJob(t *testing.T) {
 func TestUnfollowRollsBackWhenJobStaysReadOnly(t *testing.T) {
 	rig, _, fol := newPromoteRig(t, false)
 	rig.node(fol.App).stuck = true
-	prev := rig.ctl.currentRelease(t, fol.App).ID
 	rec := rig.post("/databases/"+fol.ID+"/unfollow", "{}")
 	if rec.Code == 200 {
 		t.Fatalf("unfollow succeeded with a read-only job: %s", rec.Body.String())
 	}
-	if cur := rig.ctl.currentRelease(t, fol.App).ID; cur != prev || rig.ctl.runningRelease(fol.App) != prev {
-		t.Fatalf("follower not restored to %s: current %s running %s", prev, cur, rig.ctl.runningRelease(fol.App))
-	}
+	rig.mustFollowAgain(fol)
 	if got, _ := rig.store.Get(fol.ID); got.Role != postgres.RoleFollower {
 		t.Fatalf("role %s", got.Role)
 	}
@@ -826,13 +950,8 @@ func TestPromoteRefusesWhileAnotherRunsOnTheSameInstance(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	var once sync.Once
-	waitInstanceReady = func(string, time.Duration) error {
-		first := false
-		once.Do(func() { first = true; close(entered) })
-		if first {
-			<-release
-		}
-		return nil
+	rig.onRestart = func(string, *ct.Release) {
+		once.Do(func() { close(entered); <-release })
 	}
 	done := make(chan int)
 	go func() { done <- rig.post("/databases/"+fol.ID+"/promote", "{}").Code }()

@@ -49,8 +49,10 @@ type UpgradeOptions struct {
 	// Switch moves the running jobs: it stops leader, makes fol the primary
 	// under leader's name and verifies it. It then changes App, ServiceHost
 	// and TLSCA of both. After an error leader serves as before, and the
-	// upgrade drops fol (DATA-21).
+	// upgrade drops fol, except with ErrKeepCopy (DATA-21).
 	Switch func(fol, leader *Instance) error
+	// Finished runs when the upgrade is over.
+	Finished func()
 	// AfterPromote runs when the new primary is recorded. Its error fails the
 	// task, but the new primary stays and the followers are still recreated.
 	AfterPromote func(*PromoteResult) error
@@ -64,6 +66,10 @@ type UpgradeOptions struct {
 	// reaper (pluginkit.RetiredGrace).
 	DropPrevious bool
 }
+
+// ErrKeepCopy is part of an error of UpgradeOptions.Switch when leader does not
+// serve again: the copy may be all there is.
+var ErrKeepCopy = errors.New("the copy stays")
 
 // FollowerReplace is one old follower recreated against the new primary.
 type FollowerReplace struct {
@@ -264,6 +270,9 @@ func (s *Store) runUpgrade(leaderID, taskID string, opts UpgradeOptions, nFollow
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	if opts.Finished != nil {
+		defer opts.Finished()
+	}
 	_, err := s.Upgrade(ctx, leaderID, opts)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -365,6 +374,9 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 		previous, err := s.Get(leaderID)
 		if err == nil {
 			err = opts.Switch(fol, previous)
+		}
+		if errors.Is(err, ErrKeepCopy) {
+			return nil, err
 		}
 		if err != nil {
 			s.dropUpgradeFollower(fol, opts)
@@ -495,7 +507,8 @@ func (s *Store) recordSwitch(fol, leader *Instance) {
 }
 
 // succeed gives the new primary what belongs to the resource, not to the old
-// instance: the attachments, a pending replica and the upgrade task.
+// instance: the attachments, the name of an earlier primary that apps still
+// use, a pending replica and the upgrade task.
 func (s *Store) succeed(previous, next *Instance) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -505,6 +518,7 @@ func (s *Store) succeed(previous, next *Instance) {
 	}
 	cur.Attachments = append(cur.Attachments, old.Attachments...)
 	cur.ReplicaPending = cur.ReplicaPending || old.ReplicaPending
+	cur.ServiceAlias = old.ServiceAlias
 	s.ensureTaskMaps()
 	if tid := s.upgradeByLeader[old.ID]; tid != "" {
 		s.upgradeByLeader[cur.ID] = tid
@@ -513,7 +527,7 @@ func (s *Store) succeed(previous, next *Instance) {
 		}
 	}
 	next.Attachments = append([]Attachment(nil), cur.Attachments...)
-	next.ReplicaPending = cur.ReplicaPending
+	next.ReplicaPending, next.ServiceAlias = cur.ReplicaPending, cur.ServiceAlias
 }
 
 // dropUpgradeFollower removes a replica this upgrade created and did not

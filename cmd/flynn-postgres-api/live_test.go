@@ -920,6 +920,15 @@ type fakeOrphanReaper struct {
 	resources []*ct.Resource
 	deleted   []string
 	listErr   error
+	// down are the apps without a job.
+	down map[string]bool
+}
+
+func (f *fakeOrphanReaper) JobList(app string) ([]*ct.Job, error) {
+	if f.down[app] {
+		return []*ct.Job{{State: ct.JobStateDown}}, nil
+	}
+	return []*ct.Job{{State: ct.JobStateUp, ReleaseID: "rel"}}, nil
 }
 
 func (f *fakeOrphanReaper) AppList() ([]*ct.App, error) {

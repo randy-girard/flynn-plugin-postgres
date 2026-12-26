@@ -574,6 +574,28 @@ func (s *Store) Adopt(inst *Instance) *Instance {
 	return live.snapshot()
 }
 
+// Refresh updates what an upgrade in another API process changes on an instance
+// that this store knows: the CA, the host, the service alias and the engine.
+// inst is from the current release of its app.
+func (s *Store) Refresh(inst *Instance) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.findLocked(inst.App)
+	if cur == nil {
+		return
+	}
+	mergeLiveInstance(cur, inst)
+	if inst.Role == RolePrimary && cur.Role == RolePrimary {
+		cur.ServiceAlias = inst.ServiceAlias
+	}
+	if inst.ServiceHost != "" {
+		cur.ServiceHost = inst.ServiceHost
+	}
+	if inst.EngineVersion != "" {
+		cur.EngineVersion = inst.EngineVersion
+	}
+}
+
 func (s *Store) linkFollowerLocked(fol *Instance) {
 	if fol == nil || fol.Role != RoleFollower || strings.TrimSpace(fol.LeaderID) == "" {
 		return

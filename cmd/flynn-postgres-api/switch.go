@@ -1,0 +1,623 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/randy-girard/flynn-plugin-postgres"
+	controller "github.com/randy-girard/flynn/controller/client"
+	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
+)
+
+// A switch restarts an instance in another role (DATA-21): an upgrade, a
+// promote, an automatic failover, an unfollow, or a restart on the current
+// image. All of them are a pluginkit.Adoption with the same rules:
+//
+//   - One switch at a time per database, for all API jobs (claim). A job that
+//     lost its lock does nothing more.
+//   - The switch is stored on the app before the first step
+//     (pluginkit.MetaSwitch). The failover watch ends one whose job died
+//     (settleSwitches), and promotes nothing before that.
+//   - A primary is replaced only after it shut down cleanly and the replica has
+//     its last record (proveComplete). Else it starts again.
+//   - The new primary registers with discoverd only after it accepted a write
+//     and recorded that (postgres.InstanceRecord, Open). Before that an undo
+//     closes its release, so it never will. After that it stays the primary,
+//     because clients may have written to it.
+const (
+	switchUpgrade  = "upgrade"
+	switchPromote  = "promote"
+	switchFailover = "failover"
+	switchUnfollow = "unfollow"
+	switchRestart  = "restart"
+)
+
+const (
+	noteKind = "kind"
+	// noteRecords is "true" when the image of the new primary keeps an
+	// InstanceRecord. Older ones do not.
+	noteRecords = "records"
+	// noteRan is "false" when the new primary never started.
+	noteRan = "ran"
+
+	switchLocks = "postgres-plugin-locks"
+)
+
+// Tests shorten them.
+var (
+	// stopRecordWait is how long the record of a clean stop can take to show
+	// up. The instance writes it before its job ends.
+	stopRecordWait = 10 * time.Second
+	// recordTimeout is longer than a leader election of discoverd.
+	recordTimeout = 30 * time.Second
+	// settleBackWait is how long the watch waits for a primary that it started
+	// again.
+	settleBackWait = 30 * time.Second
+)
+
+// dbSwitch makes fol the primary. Without leader there is none to stop.
+type dbSwitch struct {
+	kind        string
+	check       func() error
+	fol, leader *postgres.Instance
+	// promoted is fol in its new role.
+	promoted *postgres.Instance
+	// leaderRelease is the release that the primary runs on.
+	leaderRelease string
+	// target is a WAL position that fol must have replayed.
+	target     int64
+	haveTarget bool
+	// force goes on without the proof that fol has every write.
+	force bool
+}
+
+// claim takes the lock of each app until release. check fails when one of them
+// is lost, or when discoverd does not answer.
+func (h *handler) claim(apps ...string) (check func() error, release func(), err error) {
+	if h.locks == nil || h.records == nil {
+		return nil, nil, errors.New("the plugin is not connected to discoverd; nothing was changed")
+	}
+	var held []*pluginkit.Lock
+	release = func() {
+		for _, lock := range held {
+			lock.Release()
+		}
+	}
+	for _, app := range apps {
+		lock, err := h.locks.Acquire(app)
+		if err != nil {
+			release()
+			if errors.Is(err, pluginkit.ErrLocked) {
+				return nil, nil, fmt.Errorf("a promote, unfollow or upgrade of %s is already running; retry when it finishes: %w", app, err)
+			}
+			return nil, nil, fmt.Errorf("nothing was changed: %w", err)
+		}
+		held = append(held, lock)
+	}
+	return func() error {
+		for _, lock := range held {
+			if err := lock.Check(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, release, nil
+}
+
+// checkRoles reads the roles under the lock. Until then the other API process
+// can have finished a switch that this one has not seen.
+func (h *handler) checkRoles(leader, fol string) error {
+	for app, want := range map[string]postgres.Role{leader: postgres.RolePrimary, fol: postgres.RoleFollower} {
+		inst, err := h.liveInstance(app)
+		if err != nil {
+			return fmt.Errorf("read the role of %s: %w; nothing was changed", app, err)
+		}
+		if inst.Role != want {
+			return fmt.Errorf("%s is not the %s any more, its role is %s; nothing was changed", app, want, inst.Role)
+		}
+	}
+	return nil
+}
+
+func upRelease(jobs []*ct.Job) string {
+	for _, j := range jobs {
+		if j != nil && j.State == ct.JobStateUp {
+			return j.ReleaseID
+		}
+	}
+	return ""
+}
+
+// recordOf returns the record of a running instance and its release. ok is
+// false when it has none: its image is older than the records.
+func (h *handler) recordOf(app string) (rec postgres.InstanceRecord, release string, ok bool, err error) {
+	jobs, err := h.listAppJobs(app)
+	if err != nil {
+		return rec, "", false, fmt.Errorf("list the jobs of %s: %w", app, err)
+	}
+	if rec, _, err = h.records.Get(app); err != nil {
+		return rec, "", false, fmt.Errorf("read the record of %s: %w", app, err)
+	}
+	release = upRelease(jobs)
+	return rec, release, release != "" && rec.Release == release && !rec.Stopped, nil
+}
+
+// waitOpen waits until postgres of app accepts writes on release, or on the
+// release of its job when that is empty. The instance itself has checked it: a
+// connection from here can fail because the tenants use all of them.
+func (h *handler) waitOpen(app, release string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		rec, running, ok, err := h.recordOf(app)
+		if release == "" {
+			ok = ok && rec.Open
+		} else {
+			ok = err == nil && rec.Release == release && rec.Open
+		}
+		if ok {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err == nil {
+				err = fmt.Errorf("release %q runs, the last start was that of %q", running, rec.Release)
+			}
+			return fmt.Errorf("%s did not accept a write within %s: %w", app, timeout, err)
+		}
+		time.Sleep(manualPoll)
+	}
+}
+
+// waitBack waits until a primary that was started again accepts writes. One on
+// an older image has no record.
+func (h *handler) waitBack(inst *postgres.Instance, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := h.waitOpen(inst.App, "", 0)
+		if err == nil {
+			return nil
+		}
+		if _, perr := runSQL(inst.MaintenanceURL(), sqlWriteProbe); perr == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(manualPoll)
+	}
+}
+
+// ensureRecords makes sure that the running primary will record its stop, and
+// returns its release. One on an older image restarts on the current image.
+func (h *handler) ensureRecords(leader *postgres.Instance, check func() error) (string, error) {
+	_, release, ok, err := h.recordOf(leader.App)
+	if err != nil {
+		return "", fmt.Errorf("%w; nothing was changed", err)
+	}
+	if ok {
+		return release, nil
+	}
+	if err := h.restartOnImage(leader, check); err != nil {
+		return "", fmt.Errorf("primary %s does not record a clean stop, and its restart on the current image failed: %w", leader.App, err)
+	}
+	if _, release, ok, err = h.recordOf(leader.App); err == nil && !ok {
+		err = fmt.Errorf("primary %s has no record of its start", leader.App)
+	}
+	return release, err
+}
+
+// restartOnImage restarts a primary on the current image, with the same data.
+func (h *handler) restartOnImage(inst *postgres.Instance, check func() error) error {
+	image := controllerArtifactID(h.rolloutImageID())
+	if image == "" {
+		return errors.New("the id of the plugin image is not known")
+	}
+	ad := h.settleAdoption(check)
+	ad.Note = map[string]string{noteKind: switchRestart, noteRecords: "true"}
+	var next *ct.Release
+	ad.Prepare = func(rel *ct.Release, _ pluginkit.Identity) error {
+		if clusterUpgradeEngine(rel, inst.EngineVersion) {
+			return fmt.Errorf("it runs another PostgreSQL version than %s", postgres.EngineVersion())
+		}
+		rel.ArtifactIDs = []string{image}
+		stampInstanceMetricsPort(rel.Env)
+		next = rel
+		return nil
+	}
+	ad.Verify = func(pluginkit.Identity) error { return h.waitOpen(inst.App, next.ID, manualVerifyTimeout) }
+	err := ad.Promote(h.client, pluginkit.Identity{}, pluginkit.Identity{App: inst.App})
+	if err != nil && !errors.Is(err, pluginkit.ErrKept) {
+		return err
+	}
+	return ad.Done(h.client, inst.App)
+}
+
+// clusterUpgradeEngine tells whether rel is for another engine than this
+// image. Its data directory does not fit then.
+func clusterUpgradeEngine(rel *ct.Release, stored string) bool {
+	return !clusterUpgradeSkip(rel, nil, stored)
+}
+
+// settleAdoption has what an undo needs. It is the same in every API job.
+func (h *handler) settleAdoption(check func() error) pluginkit.Adoption {
+	ad := instanceAdoption()
+	ad.Resumable = true
+	ad.Holding = check
+	ad.Served = h.clientsUsed
+	ad.Back = h.releaseBack
+	return ad
+}
+
+func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
+	ad := h.settleAdoption(sw.check)
+	_, _, records, err := h.recordOf(sw.fol.App)
+	if err != nil {
+		return ad, fmt.Errorf("%w; nothing was changed", err)
+	}
+	ad.Note = map[string]string{noteKind: sw.kind}
+	if records {
+		ad.Note[noteRecords] = "true"
+	}
+	if sw.leader != nil {
+		ad.Stopped = func() error {
+			if err := h.proveComplete(sw); err != nil {
+				return err
+			}
+			// Its data is old from now on. Deposed refuses to start.
+			deposed := *sw.leader
+			deposed.Role, deposed.ReadOnly = postgres.RoleDeposed, true
+			if sw.kind != switchUpgrade {
+				deposed.LeaderID = sw.fol.ID
+			}
+			if err := h.stampIsolatedRole(&deposed); err != nil {
+				return fmt.Errorf("stamp %s deposed: %w", sw.leader.App, err)
+			}
+			return nil
+		}
+	}
+	var next *ct.Release
+	ad.Prepare = func(rel *ct.Release, id pluginkit.Identity) error {
+		sw.promoted.App, sw.promoted.ServiceHost, sw.promoted.TLSCA = id.App, id.ServiceHost, id.TLSCA
+		rel.Env = isolatedRoleEnv(sw.promoted, rel.Env, nil)
+		delete(rel.Env, envReseed)
+		next = rel
+		return nil
+	}
+	ad.Verify = func(id pluginkit.Identity) error {
+		if records {
+			return h.waitOpen(id.App, next.ID, manualVerifyTimeout)
+		}
+		return h.verifyWritable(sw.promoted, sw.target, sw.haveTarget)
+	}
+	return ad, nil
+}
+
+// proveComplete runs when the primary is stopped and before anything is done to
+// fol: has fol every write that the primary acknowledged? The shutdown
+// checkpoint is the last thing that postgres writes, so fol has everything when
+// it replayed past it. Without that record the primary was killed, and what it
+// had not sent is only in its own volume.
+func (h *handler) proveComplete(sw *dbSwitch) error {
+	// The watch decided on a failover with what it knows of the dead primary.
+	if sw.kind != switchFailover {
+		end, err := h.stoppedAt(sw.leader.App, sw.leaderRelease)
+		if err == nil {
+			sw.target, sw.haveTarget = end+1, true
+		} else if !sw.force {
+			return err
+		}
+	}
+	err := h.waitApplied(sw.fol, sw.target, sw.haveTarget)
+	if err == nil || !sw.force {
+		return err
+	}
+	if err := h.waitApplied(sw.fol, 0, false); err != nil {
+		return err
+	}
+	h.logSwitch("FORCED PROMOTE: the follower lacks writes of the primary, they are lost", "primary", sw.leader.App, "follower", sw.fol.App, "err", err)
+	return nil
+}
+
+// stoppedAt returns the position of the shutdown checkpoint of app's last run.
+func (h *handler) stoppedAt(app, release string) (int64, error) {
+	deadline := time.Now().Add(stopRecordWait)
+	for {
+		rec, _, err := h.records.Get(app)
+		if err == nil && rec.Stopped && rec.Release == release {
+			return rec.WAL, nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return 0, fmt.Errorf("read how primary %s stopped: %w", app, err)
+			}
+			return 0, fmt.Errorf("primary %s did not shut down cleanly in time, so its last writes may be only in its own volume", app)
+		}
+		time.Sleep(manualPoll)
+	}
+}
+
+// switchService is the service that the new primary of s registers first. Its
+// record is there.
+func switchService(s *pluginkit.Switch) string {
+	if s.Retired != "" {
+		return s.Original
+	}
+	return s.Temp
+}
+
+var errOpened = errors.New("opened")
+
+// clientsUsed is Adoption.Served. When it answers no, the release is closed.
+func (h *handler) clientsUsed(s *pluginkit.Switch) (used bool, err error) {
+	if s.Note[noteRecords] != "true" {
+		// Such an instance registers as soon as it runs.
+		return h.everStarted(s.New.App, s.Next)
+	}
+	_, err = postgres.UpdateInstanceRecord(h.records, switchService(s), recordTimeout, func(rec *postgres.InstanceRecord) error {
+		// After a failover there is no primary to go back to, and the replica
+		// has left its place in the old WAL as soon as it started.
+		if used = rec.Release == s.Next && (rec.Open || s.Note[noteKind] == switchFailover); used {
+			return errOpened
+		}
+		// An earlier try to settle this may have started the old primary, whose
+		// record is in the same place after an upgrade.
+		s.Note[noteRan] = fmt.Sprint(rec.Release == s.Next || rec.IsClosed(s.Next))
+		rec.Close(s.Next)
+		return nil
+	})
+	if used {
+		return true, nil
+	}
+	return false, err
+}
+
+func (h *handler) everStarted(app, release string) (bool, error) {
+	f, err := h.client.GetFormation(app, release)
+	if err != nil && !errors.Is(err, controller.ErrNotFound) {
+		return false, err
+	}
+	if err == nil && f != nil && f.Processes[postgres.ProcessName] > 0 {
+		return true, nil
+	}
+	jobs, err := h.client.JobList(app)
+	for _, j := range jobs {
+		if j != nil && j.ReleaseID == release {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
+// envReseed makes a follower copy its primary again, once per value (start.sh).
+const envReseed = "FLYNN_POSTGRES_RESEED"
+
+// releaseBack is Adoption.Back. A replica that has started as a primary wrote
+// WAL of its own on the same timeline. Replication from the old primary would
+// go on over it, with wrong data.
+func (h *handler) releaseBack(s *pluginkit.Switch) (string, error) {
+	if s.Next == "" || s.Note[noteRecords] != "true" || s.Note[noteRan] == "false" || s.Note[noteKind] == switchRestart {
+		return s.New.Release, nil
+	}
+	rel, err := h.client.GetRelease(s.New.Release)
+	if err != nil {
+		return "", err
+	}
+	next := *rel
+	next.ID = ""
+	next.Env = cloneEnv(rel.Env)
+	next.Env[envReseed] = s.Next
+	if err := h.client.CreateRelease(s.New.App, &next); err != nil {
+		return "", err
+	}
+	return next.ID, nil
+}
+
+// switchOn returns the unfinished switch that is stored on app.
+func (h *handler) switchOn(app string) (*pluginkit.Switch, error) {
+	if h.client == nil {
+		return nil, nil
+	}
+	a, err := h.client.GetApp(app)
+	if err != nil {
+		return nil, err
+	}
+	return pluginkit.SwitchOf(a)
+}
+
+// settleSwitches ends the switches whose API job died, or lost the controller
+// or its lock in the middle. Only the holder of the failover lease calls it, on
+// every tick, before it looks for a dead primary.
+func (h *handler) settleSwitches(down *failoverDowntime) {
+	if !h.live() || h.locks == nil || h.records == nil {
+		return
+	}
+	apps, err := h.client.AppList()
+	if err != nil {
+		return
+	}
+	for _, app := range apps {
+		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" || !postgresApp(app) {
+			continue
+		}
+		what, err := h.settleSwitch(app)
+		switch {
+		case errors.Is(err, pluginkit.ErrLocked):
+			// It still runs.
+		case err != nil:
+			if down.firstNote("settle "+app.ID, err.Error()) {
+				h.logSwitch("an unfinished switch cannot be settled yet", "app", app.Name, "err", err)
+			}
+		case what != "":
+			delete(down.logged, "settle "+app.ID)
+			h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
+		}
+	}
+}
+
+func postgresApp(app *ct.App) bool {
+	if app.Meta["flynn-system-app"] != "true" {
+		return false
+	}
+	_, retired := pluginkit.RetiredFrom(app, postgres.IsolatedInstanceApp)
+	return retired || postgres.IsolatedInstanceApp(app.Name)
+}
+
+func (h *handler) settleSwitch(app *ct.App) (what string, err error) {
+	s, err := pluginkit.SwitchOf(app)
+	if err != nil {
+		return "", err
+	}
+	names := []string{s.Temp}
+	if s.Original != "" {
+		names = append(names, s.Original)
+	}
+	check, release, err := h.claim(names...)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	// The job that did the switch may have finished it by now.
+	if s, err = h.switchOn(app.ID); err != nil || s == nil {
+		return "", err
+	}
+	ad := h.settleAdoption(check)
+	kept, err := ad.Settle(h.client, s)
+	if err != nil {
+		return "", err
+	}
+	kind := s.Note[noteKind]
+	if !kept {
+		if kind == switchUpgrade {
+			h.dropUndoneCopy(s)
+		}
+		return kind + " undone", nil
+	}
+	if err := h.finishSwitch(s); err != nil {
+		h.logSwitch("a finished switch left work", "app", app.Name, "kind", kind, "err", err)
+	}
+	return kind + " finished", ad.Done(h.client, app.ID)
+}
+
+// dropUndoneCopy deletes the copy of an upgrade when the old primary serves
+// again. Else it stays, and reapOrphanPostgresApps keeps it as long as the
+// primary does not run.
+func (h *handler) dropUndoneCopy(s *pluginkit.Switch) {
+	old, err := h.liveInstance(s.Old.App)
+	if err == nil {
+		err = h.waitBack(old, settleBackWait)
+	}
+	if err != nil {
+		h.logSwitch("the copy of an undone upgrade stays", "app", s.Original, "copy", s.Temp, "err", err)
+		return
+	}
+	_ = h.afterDrop()(&postgres.Instance{App: s.Temp})
+	h.store.Forget(s.Temp)
+}
+
+// liveInstance reads an instance from the app with this id.
+func (h *handler) liveInstance(id string) (*postgres.Instance, error) {
+	app, err := h.client.GetApp(id)
+	if err != nil {
+		return nil, err
+	}
+	rel, err := h.client.GetAppRelease(app.ID)
+	if err != nil {
+		return nil, err
+	}
+	inst := postgres.InstanceFromEnv(app.ID, "", rel.Env)
+	if inst == nil {
+		return nil, fmt.Errorf("the release of %s is not one of an instance", app.Name)
+	}
+	inst.App = app.Name
+	return inst, nil
+}
+
+// finishSwitch does what follows a switch whose own job is gone.
+func (h *handler) finishSwitch(s *pluginkit.Switch) error {
+	kind := s.Note[noteKind]
+	if kind == switchRestart {
+		return nil
+	}
+	fol, err := h.liveInstance(s.New.App)
+	if err != nil {
+		return err
+	}
+	if kind == switchUnfollow {
+		_, err := h.finishUnfollow(fol)
+		return err
+	}
+	leader, err := h.liveInstance(s.Old.App)
+	if err != nil {
+		return err
+	}
+	if kind == switchUpgrade {
+		h.store.Refresh(fol)
+		return h.cutoverAttachedApps(leader, fol)
+	}
+	alias := fol.ServiceAlias
+	if cur, err := h.store.Get(fol.App); err != nil || cur.Role != postgres.RoleFollower || cur.LeaderID == "" {
+		// This process knows them only from their new releases. Put back what
+		// the store of the other one had.
+		h.store.Forget(fol.App)
+		h.store.Forget(leader.App)
+		leader.Role, leader.ReadOnly, leader.LeaderID = postgres.RolePrimary, false, ""
+		h.store.Adopt(leader)
+		fol.Role, fol.ReadOnly, fol.LeaderID = postgres.RoleFollower, true, leader.ID
+		fol.ServiceAlias, fol.AutoFailover = "", alias != ""
+		h.store.Adopt(fol)
+	}
+	h.adoptLiveFollowers(leader)
+	_, err = h.finishPromote(kind, fol.App, alias != "")
+	return err
+}
+
+// finishPromote records a promotion: the roles in the store and the releases,
+// the followers, and the apps of the old primary.
+func (h *handler) finishPromote(kind, id string, keepService bool) (*postgres.PromoteResult, error) {
+	record := h.store.Switchover
+	if keepService {
+		record = h.store.PromoteKeepingService
+	}
+	res, err := record(id)
+	if err != nil {
+		return nil, err
+	}
+	if kind == switchFailover {
+		return res, h.recordPromotion(res, postgres.CodeFailover, "reason=auto")
+	}
+	return res, h.afterManualPromote(res)
+}
+
+// retiredReplaced is RetiredReaper.Serving: does current do the work of
+// retired? A retired primary goes only when current is the primary and accepts
+// a write now.
+func (h *handler) retiredReplaced(current, retired *ct.App) (bool, error) {
+	old, err := h.client.GetAppRelease(retired.ID)
+	if err != nil {
+		return false, err
+	}
+	if strings.EqualFold(strings.TrimSpace(old.Env["FLYNN_POSTGRES_ROLE"]), "follower") {
+		return true, nil
+	}
+	rel, err := h.client.GetAppRelease(current.ID)
+	if err != nil {
+		return false, err
+	}
+	if !strings.EqualFold(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_ROLE"]), "primary") {
+		return false, nil
+	}
+	inst := postgres.InstanceFromEnv(current.ID, current.Name, rel.Env)
+	if inst == nil {
+		return false, nil
+	}
+	_, err = runSQL(inst.MaintenanceURL(), sqlWriteProbe)
+	return err == nil, nil
+}
+
+func (h *handler) logSwitch(msg string, ctx ...any) {
+	if h.log != nil {
+		h.log.Warn(msg, ctx...)
+	}
+}

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
-	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // Manual promote and unfollow bounds (DATA-03). Tests shorten them.
@@ -22,7 +22,7 @@ var (
 	upgradeCatchupTimeout = 2 * time.Minute
 	// manualVerifyTimeout is how long the restarted job has to come up
 	// out of recovery and accept a write.
-	manualVerifyTimeout = 3 * time.Minute
+	manualVerifyTimeout = 5 * time.Minute
 	manualPoll          = time.Second
 )
 
@@ -52,19 +52,18 @@ type promoteOptions struct {
 //  1. read the primary's WAL position and wait, bounded, until the follower
 //     has replayed it (refused, with nothing changed, if it has not; an
 //     unreadable primary needs Force);
-//  2. stop the old primary and stamp it deposed (it never starts writable
-//     again), then wait until the follower has applied every byte it
-//     received, so no write the primary acknowledged is lost;
+//  2. stop the old primary, prove that the follower has everything it wrote
+//     (proveComplete), and stamp it deposed (it never starts writable again);
 //  3. restart the follower's job as a primary (its release role decides
-//     standby.signal) and verify it left recovery and accepts a write;
+//     standby.signal) and wait until it accepted a write;
 //  4. only then record the new roles. An auto-failover follower claims the
 //     old primary's discoverd name; a plain follower's promote rewrites the
 //     old primary's attachments to the promoted host (the leader's login,
 //     which replication copied) and deploys each attached app (Rewritten).
 //
-// A failure in 2-3 puts the follower back on its previous release and
-// starts the old primary again on its own. A failed app deploy in 4 is
-// reported; pg:promote again finishes it.
+// A failure in 2-3 starts the old primary again and makes the follower follow
+// it (switch.go). A failed app deploy in 4 is reported; pg:promote again
+// finishes it.
 func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.PromoteResult, error) {
 	// The failover watch promotes platform replicas; users may not.
 	if !opts.PrimaryDown {
@@ -99,10 +98,15 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		}
 		return nil, postgres.ErrNotFollower
 	}
-	if !h.beginSwitch(fol.ID) {
-		return nil, fmt.Errorf("a promote or unfollow of %s is already running; retry when it finishes", fol.App)
+	leader, err := h.store.Get(fol.LeaderID)
+	if err != nil || leader == nil {
+		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
 	}
-	defer h.switching.Delete(fol.ID)
+	check, release, err := h.claim(leader.App, fol.App)
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: %w", err)
+	}
+	defer release()
 	if alias, done := h.finishedElsewhere(fol); done {
 		// Another API process already promoted it; record that here.
 		if alias != "" {
@@ -114,82 +118,72 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		}
 		return res, h.switchoverApps(res)
 	}
-	leader, err := h.store.Get(fol.LeaderID)
-	if err != nil || leader == nil {
-		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
+	if err := h.checkRoles(leader.App, fol.App); err != nil {
+		return nil, fmt.Errorf("promote refused: %w", err)
 	}
+	sw := &dbSwitch{kind: switchPromote, check: check, fol: fol, leader: leader, force: opts.Force}
 	failover := fol.AutoFailover || fol.PlatformReplica
-	var target int64
-	var haveTarget bool
 	if opts.PrimaryDown {
+		sw.kind = switchFailover
 		if !failover {
 			return nil, fmt.Errorf("promote refused: %s is not an auto-failover follower; nothing was changed", fol.App)
+		}
+		if down, known := primaryObservedDown(h, leader.App); !down || !known {
+			return nil, fmt.Errorf("promote refused: primary %s is not down any more; nothing was changed", leader.App)
 		}
 		if behind, why := h.failoverTargetBehind(fol, opts.Target); behind {
 			return nil, fmt.Errorf("promote refused: follower %s: %s (primary %s was last seen at WAL %d); nothing was changed", fol.App, why, leader.App, opts.Target)
 		}
-		target, haveTarget = opts.Target, true
+		sw.target, sw.haveTarget = opts.Target, true
 	} else {
-		target, haveTarget, err = h.followerCaughtUp(fol, leader, opts.Force, manualCatchupTimeout)
+		if opts.Force {
+			// The primary may hang, so it is not restarted first. Without its
+			// release there is no proof, and force goes on without one.
+			_, sw.leaderRelease, _, _ = h.recordOf(leader.App)
+		} else if sw.leaderRelease, err = h.ensureRecords(leader, check); err != nil {
+			return nil, fmt.Errorf("promote refused: %w. Pass --force to promote without the proof that %s has every write", err, fol.App)
+		}
+		sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, opts.Force, manualCatchupTimeout)
 		if err != nil {
 			return nil, err
 		}
 	}
-	// Every manual promote stops the old primary first (a switchover): a
-	// write it took after the catch-up check would otherwise be lost, and
-	// two writable primaries must never run.
-	var leaderPrev *ct.Release
-	fenced := false
-	{
-		defer h.markSwitch(leader.App)()
-		leaderPrev, _ = h.client.GetAppRelease(leader.App)
-		if err := h.fenceIsolatedApp(leader.App); err != nil {
-			return nil, fmt.Errorf("promote refused: could not stop the current primary %s: %w; nothing was changed", leader.App, err)
-		}
-		fenced = true
-		deposed := *leader
-		deposed.Role = postgres.RoleDeposed
-		deposed.ReadOnly = true
-		deposed.LeaderID = fol.ID
-		if err := h.stampIsolatedRole(&deposed); err != nil {
-			return nil, h.rollbackPromote(fol, leader, nil, leaderPrev, fenced, fmt.Errorf("stamp %s deposed: %w", leader.App, err))
-		}
-		if err := h.waitApplied(fol, target, haveTarget); err != nil {
-			return nil, h.rollbackPromote(fol, leader, nil, leaderPrev, fenced, err)
-		}
-	}
-	folPrev, err := h.client.GetAppRelease(fol.App)
-	if err != nil || folPrev == nil {
-		if err == nil {
-			err = fmt.Errorf("no release")
-		}
-		return nil, h.rollbackPromote(fol, leader, nil, leaderPrev, fenced, fmt.Errorf("read %s release: %w", fol.App, err))
-	}
-	next := promotedCopy(fol, leader, failover)
-	if err := h.promoteIsolatedJob(next); err != nil {
-		return nil, h.rollbackPromote(fol, leader, folPrev, leaderPrev, fenced, fmt.Errorf("restart %s as primary: %w", fol.App, err))
-	}
-	if err := h.verifyWritable(next, target, haveTarget); err != nil {
-		return nil, h.rollbackPromote(fol, leader, folPrev, leaderPrev, fenced, err)
-	}
-	var res *postgres.PromoteResult
-	if failover {
-		res, err = h.store.PromoteKeepingService(fol.ID)
-	} else {
-		res, err = h.store.Switchover(fol.ID)
-	}
+	sw.promoted = promotedCopy(fol, leader, failover)
+	kept, err := h.runSwitch(sw)
 	if err != nil {
-		return nil, h.rollbackPromote(fol, leader, folPrev, leaderPrev, fenced, err)
+		return nil, err
 	}
-	if opts.PrimaryDown {
-		err = h.recordPromotion(res, postgres.CodeFailover, "reason=auto")
-	} else {
-		err = h.afterManualPromote(res)
+	res, err := h.finishPromote(sw.kind, fol.ID, failover)
+	if err == nil {
+		err = kept
 	}
+	return res, errors.Join(err, instanceAdoption().Done(h.client, leader.App))
+}
+
+// runSwitch makes sw.fol a primary under its own name. kept is the error of a
+// check that failed too late to go back; the switch counts then.
+func (h *handler) runSwitch(sw *dbSwitch) (kept, err error) {
+	ad, err := h.switchAdoption(sw)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
-	return res, nil
+	var from pluginkit.Identity
+	was := "a follower"
+	if sw.leader != nil {
+		from.App = sw.leader.App
+		was += " of " + sw.leader.App
+	}
+	fol := sw.fol
+	err = ad.Promote(h.client, from, pluginkit.Identity{App: fol.App, ServiceHost: fol.ServiceHost, TLSCA: fol.TLSCA})
+	switch {
+	case err == nil:
+		return nil, nil
+	case errors.Is(err, pluginkit.ErrKept):
+		return fmt.Errorf("%s of %s: %w", sw.kind, fol.App, err), nil
+	case errors.Is(err, pluginkit.ErrUnsettled):
+		return nil, fmt.Errorf("%s of %s failed: %w; the plugin finishes or undoes it as soon as it can", sw.kind, fol.App, err)
+	}
+	return nil, fmt.Errorf("%s of %s failed: %w; rolled back: %s is %s again", sw.kind, fol.App, err, fol.App, was)
 }
 
 // afterManualPromote records a verified promotion: topology, releases of
@@ -273,19 +267,18 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 		return nil, postgres.ErrNotFollower
 	}
 	if h.live() && before != nil {
-		if !h.beginSwitch(before.ID) {
-			return nil, fmt.Errorf("a promote or unfollow of %s is already running; retry when it finishes", before.App)
+		// A promote of another follower restarts this one.
+		names := []string{before.App}
+		if leader, err := h.store.Get(before.LeaderID); err == nil {
+			names = append(names, leader.App)
 		}
-		defer h.switching.Delete(before.ID)
+		check, release, err := h.claim(names...)
+		if err != nil {
+			return nil, fmt.Errorf("unfollow refused: %w", err)
+		}
+		defer release()
 		if _, done := h.finishedElsewhere(before); done {
 			return h.store.Unfollow(id)
-		}
-		prev, err := h.client.GetAppRelease(before.App)
-		if err != nil || prev == nil {
-			if err == nil {
-				err = fmt.Errorf("no release")
-			}
-			return nil, fmt.Errorf("unfollow refused: read %s release: %w; nothing was changed", before.App, err)
 		}
 		next := *before
 		next.Role = postgres.RoleStandalone
@@ -295,14 +288,29 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 		next.LagBytes = 0
 		next.AutoFailover = false
 		next.ServiceAlias = ""
-		if err := h.promoteIsolatedJob(&next); err != nil {
-			return nil, h.rollbackUnfollow(before, prev, fmt.Errorf("restart %s standalone: %w", before.App, err))
+		kept, err := h.runSwitch(&dbSwitch{kind: switchUnfollow, check: check, fol: before, promoted: &next})
+		if err != nil {
+			return nil, err
 		}
-		if err := h.verifyWritable(&next, 0, false); err != nil {
-			return nil, h.rollbackUnfollow(before, prev, err)
+		inst, err := h.finishUnfollow(before)
+		if err == nil {
+			err = kept
 		}
+		return inst, errors.Join(err, instanceAdoption().Done(h.client, before.App))
 	}
-	inst, err := h.store.Unfollow(id)
+	return h.finishUnfollow(before)
+}
+
+// finishUnfollow records that before is standalone.
+func (h *handler) finishUnfollow(before *postgres.Instance) (*postgres.Instance, error) {
+	if before == nil {
+		return nil, postgres.ErrNotFound
+	}
+	inst, err := h.store.Unfollow(before.ID)
+	if errors.Is(err, postgres.ErrNotFollower) && before.Role == postgres.RolePrimary {
+		// This process knows it only from its new release.
+		return before, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -349,11 +357,6 @@ func (h *handler) alreadyWritable(inst *postgres.Instance) bool {
 	}
 	recovering, _, ok := readReplicaRecovery(inst.MaintenanceURL())
 	return ok && !recovering
-}
-
-func (h *handler) beginSwitch(id string) bool {
-	_, running := h.switching.LoadOrStore(id, struct{}{})
-	return !running
 }
 
 // finishedElsewhere is a store follower whose release already says primary
@@ -472,71 +475,6 @@ func (h *handler) verifyWritable(inst *postgres.Instance, target int64, haveTarg
 		}
 		time.Sleep(manualPoll)
 	}
-}
-
-func (h *handler) rollbackPromote(fol, leader *postgres.Instance, folPrev, leaderPrev *ct.Release, fenced bool, cause error) error {
-	var problems []string
-	if folPrev != nil {
-		if err := h.restoreRelease(fol.App, folPrev); err != nil {
-			problems = append(problems, fmt.Sprintf("restore follower %s: %v", fol.App, err))
-		}
-	}
-	if fenced {
-		if leaderPrev != nil {
-			if err := h.client.SetAppRelease(leader.App, leaderPrev.ID); err != nil {
-				problems = append(problems, fmt.Sprintf("restore primary %s release: %v", leader.App, err))
-			}
-		}
-		if err := h.unfenceIsolatedApp(leader.App); err != nil {
-			problems = append(problems, fmt.Sprintf("restart primary %s: %v", leader.App, err))
-		}
-	}
-	if len(problems) > 0 {
-		return fmt.Errorf("promote of %s failed: %v; rollback incomplete: %s", fol.App, cause, strings.Join(problems, "; "))
-	}
-	return fmt.Errorf("promote of %s failed: %v; rolled back: %s is a follower of %s again", fol.App, cause, fol.App, leader.App)
-}
-
-func (h *handler) rollbackUnfollow(fol *postgres.Instance, prev *ct.Release, cause error) error {
-	if err := h.restoreRelease(fol.App, prev); err != nil {
-		return fmt.Errorf("unfollow of %s failed: %v; rollback incomplete: %v", fol.App, cause, err)
-	}
-	return fmt.Errorf("unfollow of %s failed: %v; rolled back: %s is a follower again", fol.App, cause, fol.App)
-}
-
-// restoreRelease puts app back on prev and restarts its job there.
-func (h *handler) restoreRelease(app string, prev *ct.Release) error {
-	if h == nil || h.client == nil || prev == nil {
-		return nil
-	}
-	a, err := h.client.GetApp(app)
-	if err != nil || a == nil {
-		if err == nil {
-			err = errors.New("app not found")
-		}
-		return err
-	}
-	cur, err := h.client.GetAppRelease(a.ID)
-	if err != nil || cur == nil {
-		if err == nil {
-			err = errors.New("no release")
-		}
-		return err
-	}
-	if cur.ID == prev.ID {
-		// Nothing was restamped: make sure the job still runs.
-		if err := h.client.ScaleAppRelease(a.ID, prev.ID, instanceScaleOptions()); err != nil {
-			return err
-		}
-		return waitInstanceReady(app, instanceReadyTimeout)
-	}
-	if err := h.client.SetAppRelease(a.ID, prev.ID); err != nil {
-		return err
-	}
-	if err := bounceIsolatedRelease(h.client, a.ID, cur.ID, prev.ID, cur); err != nil {
-		return err
-	}
-	return waitInstanceReady(app, instanceReadyTimeout)
 }
 
 func parseTwoInts(out string) (int64, int64, bool) {

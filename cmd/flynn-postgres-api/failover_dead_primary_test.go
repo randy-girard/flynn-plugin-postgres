@@ -65,7 +65,7 @@ func TestAutoFailoverPromotesCaughtUpFollowerOfDeadPrimary(t *testing.T) {
 	}
 	deposed := rig.index("release " + leader.App + " role=deposed")
 	restart := rig.index("release " + fol.App + " role=primary")
-	probe := rig.index("sql " + fol.App + " probe")
+	probe := rig.index("open " + fol.App)
 	if deposed < 0 || restart < 0 || probe < 0 || !(deposed < restart && restart < probe) {
 		t.Fatalf("want old primary stamped deposed < follower restarted primary < write probe; ops %v", rig.ops)
 	}

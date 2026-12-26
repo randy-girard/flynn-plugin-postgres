@@ -74,6 +74,9 @@ func main() {
 			shutdown.Fatal(err)
 		}
 		h.client = client
+		dc := postgres.NewDiscoverdClient()
+		h.locks = pluginkit.NewLocks(switchLocks, dc)
+		h.records = postgres.NewInstanceRecords(dc)
 		store.NameTaken = func(name string) bool {
 			_, err := client.GetApp(name)
 			return err == nil
@@ -126,8 +129,10 @@ type handler struct {
 	backupHost       func(*ct.Resource) string
 	backupSched      *tenantbackup.Scheduler
 	backupSchedOnce  sync.Once
-	// switching holds instance IDs with a promote or unfollow running.
-	switching      sync.Map
+	// locks and records are shared by all API processes, through discoverd.
+	// Without them nothing changes a primary.
+	locks          *pluginkit.Locks
+	records        postgres.InstanceRecords
 	availability   func() (string, error)
 	failoverLeader func() bool
 	jobs           func(string) ([]*ct.Job, error)

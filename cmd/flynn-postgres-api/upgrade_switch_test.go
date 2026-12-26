@@ -51,15 +51,28 @@ func (r *promoteRig) clearOps() {
 	r.ops = nil
 }
 
+func (r *promoteRig) marked() (apps []string) {
+	r.ctl.mu.Lock()
+	defer r.ctl.mu.Unlock()
+	for _, app := range r.ctl.apps {
+		if app.Meta[pluginkit.MetaSwitch] != "" {
+			apps = append(apps, app.Name)
+		}
+	}
+	return apps
+}
+
 func TestUpgradeSwitchesToTheCopyInOneVerifiedRestart(t *testing.T) {
 	rig, leader := upgradeRig(t)
 	rig.onRestart = func(app string, rel *ct.Release) {
 		if app != leader.App && rel.Env["FLYNN_POSTGRES_ROLE"] == "primary" {
-			if !rig.h.switchRunning(leader.App) {
+			if len(rig.marked()) != 1 {
 				t.Error("the watch can take the stopped primary for a dead one")
 			}
 			// The switch renames the copy, so a watch tick drops it.
 			rig.h.pruneStoreGoneIsolated()
+			// The tenants reconnect faster than the plugin (B1).
+			rig.node(app).full = true
 		}
 	}
 	copyApp, res, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, ""))
@@ -88,8 +101,11 @@ func TestUpgradeSwitchesToTheCopyInOneVerifiedRestart(t *testing.T) {
 	if err != nil || old.ID != "id-"+leader.App || old.Meta[pluginkit.MetaRetiredAt] == "" || rig.ctl.runningRelease(old.ID) != "" {
 		t.Fatalf("old primary %+v %v", old, err)
 	}
-	if now.Meta[switchingMeta] != "" || old.Meta[switchingMeta] != "" {
-		t.Fatal("the switch mark stays")
+	if role := rig.ctl.currentRelease(t, old.ID).Env["FLYNN_POSTGRES_ROLE"]; role != "deposed" {
+		t.Fatalf("the old primary would start as %q", role)
+	}
+	if m := rig.marked(); len(m) != 0 {
+		t.Fatalf("the switch of %v stays unsettled", m)
 	}
 	cur, err := rig.store.Get(leader.App)
 	if err != nil || cur.ID != res.Promoted.ID || cur.Role != postgres.RolePrimary || cur.ServiceHost != leader.ServiceHost || len(rig.store.All()) != 1 {
@@ -98,6 +114,13 @@ func TestUpgradeSwitchesToTheCopyInOneVerifiedRestart(t *testing.T) {
 }
 
 func TestUpgradeSwitchFailureKeepsTheOldPrimary(t *testing.T) {
+	inSwitch := func(o *postgres.UpgradeOptions, do func(fol, leader *postgres.Instance)) {
+		sw := o.Switch
+		o.Switch = func(fol, leader *postgres.Instance) error {
+			do(fol, leader)
+			return sw(fol, leader)
+		}
+	}
 	for name, tc := range map[string]struct {
 		setup func(*promoteRig, *postgres.UpgradeOptions)
 		want  string
@@ -108,34 +131,27 @@ func TestUpgradeSwitchFailureKeepsTheOldPrimary(t *testing.T) {
 			r.t.Cleanup(func() { upgradeCatchupTimeout = old })
 			r.node(r.store.Primaries()[0].App).wal = 9000
 		}, "bytes behind"},
-		"a write arrives while the primary stops": {func(r *promoteRig, o *postgres.UpgradeOptions) {
-			sw := o.Switch
-			o.Switch = func(fol, leader *postgres.Instance) error {
-				orig := runSQL
-				defer func() { readerDrops.Wait(); runSQL = orig }()
-				runSQL = func(u, q string) (string, error) {
-					if q == sqlReceiveReplay {
-						return "6000|5000", nil
-					}
-					return orig(u, q)
-				}
-				return sw(fol, leader)
-			}
-		}, "replayed 5000 of 6000"},
+		// B4: only the primary knows what it had not sent yet.
+		"the primary is killed": {func(r *promoteRig, o *postgres.UpgradeOptions) {
+			inSwitch(o, func(_, leader *postgres.Instance) { r.node(leader.App).killed = true })
+		}, "did not shut down cleanly"},
+		"the copy misses the last writes": {func(r *promoteRig, o *postgres.UpgradeOptions) {
+			inSwitch(o, func(fol, _ *postgres.Instance) { r.node(fol.App).severed = true })
+		}, "replayed 5000 of the primary's 5001"},
 		"the copy stays in recovery": {func(r *promoteRig, o *postgres.UpgradeOptions) {
-			sw := o.Switch
-			o.Switch = func(fol, leader *postgres.Instance) error {
-				r.node(fol.App).stuck = true
-				return sw(fol, leader)
-			}
-		}, "still in recovery"},
+			inSwitch(o, func(fol, _ *postgres.Instance) { r.node(fol.App).stuck = true })
+		}, "did not accept a write"},
 		"no release": {func(r *promoteRig, o *postgres.UpgradeOptions) {
-			sw := o.Switch
-			o.Switch = func(fol, leader *postgres.Instance) error {
+			inSwitch(o, func(fol, _ *postgres.Instance) {
 				r.ctl.failRelease = map[string]error{fol.App: errors.New("controller down")}
-				return sw(fol, leader)
-			}
+			})
 		}, "controller down"},
+		// S5: without its record nobody could settle the switch after a crash.
+		"the switch cannot be stored": {func(r *promoteRig, o *postgres.UpgradeOptions) {
+			inSwitch(o, func(_, _ *postgres.Instance) {
+				r.ctl.failUpdate = func(*ct.App) error { return errors.New("controller read-only") }
+			})
+		}, "nothing was changed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rig, leader := upgradeRig(t)
@@ -146,11 +162,11 @@ func TestUpgradeSwitchFailureKeepsTheOldPrimary(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err %v", err)
 			}
-			if strings.Contains(err.Error(), "not back") {
+			if !strings.Contains(err.Error(), "the old primary serves again") {
 				t.Fatalf("err %v", err)
 			}
 			app, gerr := rig.ctl.GetApp(leader.App)
-			if gerr != nil || app.ID != "id-"+leader.App || app.Meta[pluginkit.MetaRetiredAt] != "" || app.Meta[switchingMeta] != "" || rig.ctl.runningRelease(leader.App) != before {
+			if gerr != nil || app.ID != "id-"+leader.App || app.Meta[pluginkit.MetaRetiredAt] != "" || len(rig.marked()) != 0 || rig.ctl.runningRelease(leader.App) != before {
 				t.Fatalf("old primary %+v runs %q, want %q; ops %v", app, rig.ctl.runningRelease(leader.App), before, rig.ops)
 			}
 			if _, gerr := rig.ctl.GetApp(copyApp); gerr == nil {
@@ -161,6 +177,93 @@ func TestUpgradeSwitchFailureKeepsTheOldPrimary(t *testing.T) {
 				t.Fatalf("store %+v %v", cur, gerr)
 			}
 		})
+	}
+}
+
+// B2: the controller stopped the primary, but its answer was lost.
+func TestUpgradeGoesOnWhenTheAnswerOfTheStopIsLost(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	rig.ctl.failScale = map[string]error{leader.App: errors.New("event stream closed unexpectedly")}
+	copyApp, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, ""))
+	if now, _ := rig.ctl.GetApp(leader.App); err != nil || now.ID != "id-"+copyApp || rig.ctl.runningRelease(now.ID) == "" {
+		t.Fatalf("%v; %s runs %q; ops %v", err, now.ID, rig.ctl.runningRelease(now.ID), rig.ops)
+	}
+}
+
+// B1: the copy serves, and the plugin does not know. It must not go back, and
+// it must not throw the copy away.
+func TestUpgradeKeepsACopyThatMayServe(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	rig.onRestart = func(app string, rel *ct.Release) {
+		if app != leader.App && rel.Env["FLYNN_POSTGRES_ROLE"] == "primary" {
+			rig.records.SetDown(true)
+		}
+	}
+	copyApp, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, ""))
+	if !errors.Is(err, pluginkit.ErrUnsettled) || !errors.Is(err, postgres.ErrKeepCopy) {
+		t.Fatalf("err %v", err)
+	}
+	if rig.ctl.runningRelease("id-"+leader.App) != "" || rig.ctl.runningRelease("id-"+copyApp) == "" {
+		t.Fatalf("the old primary runs again, or the copy does not; ops %v", rig.ops)
+	}
+	down := newFailoverDowntime()
+	rig.h.settleSwitches(down)
+	if len(rig.marked()) != 1 || rig.ctl.runningRelease("id-"+copyApp) == "" {
+		t.Fatal("settled without discoverd")
+	}
+	rig.h.reapOrphanInstances()
+	if gone := rig.opsWith("delete " + leader.App); len(gone) != 0 {
+		t.Fatalf("%v", gone)
+	}
+	rig.records.SetDown(false)
+	other := rig.otherProcess()
+	other.settleSwitches(down)
+	now, _ := rig.ctl.GetApp(leader.App)
+	if len(rig.marked()) != 0 || now.ID != "id-"+copyApp || rig.ctl.runningRelease(now.ID) == "" || rig.ctl.runningRelease("id-"+leader.App) != "" {
+		t.Fatalf("%+v; ops %v", now, rig.ops)
+	}
+}
+
+// The old primary does not come back, for example because its host died. Then
+// the copy can be all there is.
+func TestUpgradeKeepsTheCopyWhenTheOldPrimaryIsNotBack(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	opts := rig.h.upgradeOptions(postgres.ModeLogical, "")
+	sw := opts.Switch
+	opts.Switch = func(fol, leader *postgres.Instance) error {
+		rig.node(leader.App).killed = true
+		rig.onRestart = func(app string, _ *ct.Release) {
+			if app == leader.App {
+				rig.node(app).up = false
+				rig.records.Forget(app)
+			}
+		}
+		return sw(fol, leader)
+	}
+	copyApp, _, err := rig.runUpgrade(leader, opts)
+	if err == nil || !strings.Contains(err.Error(), "the old primary is not back") {
+		t.Fatalf("err %v", err)
+	}
+	if _, err := rig.ctl.GetApp(copyApp); err != nil || !rig.node(copyApp).up {
+		t.Fatalf("the copy is gone: %v", err)
+	}
+}
+
+// A primary on an older image does not record its stop. It gets the current
+// image first.
+func TestSwitchRestartsAPrimaryWithoutRecords(t *testing.T) {
+	rig, leader, fol := newPromoteRig(t, false)
+	rel := rig.ctl.releases[rig.ctl.current[leader.App]]
+	rel.ArtifactIDs = []string{oldImage}
+	rig.records.Forget(leader.App)
+	if _, err := rig.h.promoteFollower(fol.ID, promoteOptions{}); err != nil {
+		t.Fatalf("%v; ops %v", err, rig.ops)
+	}
+	if n := len(rig.opsWith("open " + leader.App)); n != 1 {
+		t.Fatalf("the old primary restarted %d times; ops %v", n, rig.ops)
+	}
+	if got := rig.ctl.currentRelease(t, leader.App); got.ArtifactIDs[0] != rig.h.imageID || got.Env["FLYNN_POSTGRES_ROLE"] != "deposed" {
+		t.Fatalf("%v %v", got.ArtifactIDs, got.Env)
 	}
 }
 
@@ -180,6 +283,58 @@ func TestUpgradeStopsThePrimaryOnItsRunningRelease(t *testing.T) {
 	}
 	if got := rig.ctl.runningRelease(leader.App + "-retired1"); got != "" {
 		t.Fatalf("the old primary still runs on %s (%s)", got, running)
+	}
+}
+
+// S6: apps and followers dial the name of the primary before a failover.
+func TestUpgradeKeepsTheServiceAlias(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	const alias = "postgresql-first-00001"
+	leader.ServiceAlias = alias
+	rig.store.Refresh(leader)
+	_ = rig.store.SetReplicaPending(leader.ID, true)
+	rig.ctl.releases[rig.ctl.current[leader.App]].Env[postgres.EnvServiceAlias] = alias
+	if _, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, "")); err != nil {
+		t.Fatal(err)
+	}
+	if got := rig.ctl.currentRelease(t, leader.App).Env[postgres.EnvServiceAlias]; got != alias {
+		t.Fatalf("release alias %q", got)
+	}
+	if got := mustGet(t, rig.store, leader.App); got.ServiceAlias != alias {
+		t.Fatalf("store alias %q", got.ServiceAlias)
+	}
+	// The other API process learns only from the release that a replica is due.
+	if env := rig.ctl.currentRelease(t, leader.App).Env; env["FLYNN_POSTGRES_REPLICA_PENDING"] != "true" {
+		t.Fatal("the new primary forgot that it waits for a replica")
+	}
+}
+
+// S7: the other API process still had the CA from before the upgrade, so it
+// could not connect to the new primary.
+func TestOtherProcessTakesTheCAOfAnUpgrade(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	other := rig.otherProcess()
+	before := *leader
+	before.TLSCA = "old CA"
+	other.store.Adopt(&before)
+	opts := rig.h.upgradeOptions(postgres.ModeLogical, "")
+	sw := opts.Switch
+	opts.Switch = func(fol, leader *postgres.Instance) error {
+		env := rig.ctl.releases[rig.ctl.current[fol.App]].Env
+		env[postgres.EnvTLSCACert], env[postgres.EnvTLSServerCert], env[postgres.EnvTLSServerKey] = "copy CA", "cert", "key"
+		return sw(fol, leader)
+	}
+	rig.onRestart = func(string, *ct.Release) { other.adoptFailoverTargets(rig.ctl) }
+	if _, _, err := rig.runUpgrade(leader, opts); err != nil {
+		t.Fatal(err)
+	}
+	other.adoptFailoverTargets(rig.ctl)
+	want := strings.TrimSpace(rig.ctl.currentRelease(t, leader.App).Env[postgres.EnvTLSCACert])
+	if got := mustGet(t, other.store, leader.App).TLSCA; got != want || got == "copy CA" {
+		t.Fatalf("CA %.40q, want %.40q", got, want)
+	}
+	if got := mustGet(t, rig.store, leader.App).TLSCA; strings.TrimSpace(got) != want {
+		t.Fatalf("own CA %.40q", got)
 	}
 }
 
@@ -208,42 +363,5 @@ func TestDeprovisionAfterUpgradeDeletesLiveInstance(t *testing.T) {
 	}
 	if _, err := rig.ctl.GetApp(leader.App + "-retired1"); err == nil {
 		t.Fatalf("the retired primary stays; ops %v", rig.opsWith("delete "))
-	}
-}
-
-// An upgrade or a promote in the other API process stops the primary.
-func TestFailoverWaitsForASwitch(t *testing.T) {
-	rig, leader, fol := newPromoteRig(t, true)
-	now := time.Now()
-	rig.h.clock = func() time.Time { return now }
-	down := newFailoverDowntime()
-	rig.h.sampleFailoverPrimaries()
-	unmark := rig.h.markSwitch(leader.App)
-	if err := rig.h.fenceIsolatedApp(leader.App); err != nil {
-		t.Fatal(err)
-	}
-	stopped := now
-	rig.h.jobs = func(string) ([]*ct.Job, error) {
-		return []*ct.Job{{State: ct.JobStateDown, UpdatedAt: &stopped}}, nil
-	}
-	outage := func() {
-		for range 12 {
-			now = now.Add(autoFailoverTick)
-			rig.h.considerFailover(down, fol)
-		}
-	}
-	outage()
-	if got, _ := rig.store.Get(fol.ID); got.Role != postgres.RoleFollower {
-		t.Fatalf("promoted %+v during a switch", got)
-	}
-	// The process that switched died: its mark gets old.
-	now = now.Add(switchingMax)
-	outage()
-	if got, _ := rig.store.Get(fol.ID); got.Role != postgres.RolePrimary {
-		t.Fatalf("not promoted when the mark is old; ops %v", rig.ops)
-	}
-	unmark()
-	if rig.h.switchRunning(leader.App) {
-		t.Fatal("mark stays")
 	}
 }

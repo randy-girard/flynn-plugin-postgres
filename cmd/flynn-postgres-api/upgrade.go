@@ -127,6 +127,10 @@ func (h *handler) afterPromote() func(*postgres.PromoteResult) error {
 		if err != nil && h.log != nil {
 			h.log.Error("upgrade after-promote cutover", "app", res.Promoted.App, "err", err)
 		}
+		if res.PreviousLeader != nil {
+			// The switch is finished, nobody has to settle it.
+			err = errors.Join(err, instanceAdoption().Done(h.client, res.PreviousLeader.App))
+		}
 		return err
 	}
 }

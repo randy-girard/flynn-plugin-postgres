@@ -12,6 +12,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 func (h *handler) adoptLiveFollowers(leader *postgres.Instance) {
@@ -63,7 +64,30 @@ func (h *handler) startUpgrade(id string, opts postgres.UpgradeOptions) (*postgr
 	if inst, err := h.store.Get(id); err == nil && inst != nil {
 		h.adoptLiveFollowers(inst)
 	}
-	return h.store.StartUpgrade(id, opts)
+	if h.live() {
+		inst, err := h.store.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		// The other API process has its own list of upgrades. The switch itself
+		// takes the lock of the app: until then a failover must be possible.
+		if h.locks == nil {
+			return nil, errors.New("the plugin is not connected to discoverd")
+		}
+		lock, err := h.locks.Acquire("upgrade/" + inst.App)
+		if errors.Is(err, pluginkit.ErrLocked) {
+			return nil, postgres.ErrUpgradeInProgress
+		}
+		if err != nil {
+			return nil, err
+		}
+		opts.Finished = lock.Release
+	}
+	task, err := h.store.StartUpgrade(id, opts)
+	if err != nil && opts.Finished != nil {
+		opts.Finished()
+	}
+	return task, err
 }
 
 func (h *handler) upgradeInProgress(id string) bool {
@@ -345,6 +369,10 @@ func (h *handler) skipFollowerReplace(fol *postgres.Instance) string {
 		down, known := primaryObservedDown(h, primary.App)
 		leaderDown = down && known
 		leaderSwap = imageSwapClaimHeld(h.client, primary.App) || imageSwapClaimHeld(h.client, fol.LeaderID)
+		if h.client != nil && !leaderSwap {
+			s, err := h.switchOn(primary.App)
+			leaderSwap = err == nil && s != nil
+		}
 		if h.client != nil {
 			if _, err := h.client.GetApp(primary.App); err != nil {
 				leaderGone = true
