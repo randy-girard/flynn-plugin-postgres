@@ -342,6 +342,64 @@ func TestDestroyAfterTwoFailovers(t *testing.T) {
 	}
 }
 
+// NEW-64: the primary died and the watch promoted its follower. Both resources
+// need the new primary, which serves both names, so either can go first. The old
+// primary stays stopped, because it can have writes that the follower never got.
+// It goes with its own resource, or with the new primary.
+func TestFailoverRetiresDeposedPrimary(t *testing.T) {
+	for _, order := range [][]string{{"res-1", "res-2"}, {"res-2", "res-1"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			r := removals(t, true)
+			primary := jobHistory{}
+			primary.start("job-1", "")
+			for _, h := range []*handler{r.h, r.two} {
+				h.jobs = func(app string) ([]*ct.Job, error) {
+					if app == r.leader.App {
+						return primary.jobs, nil
+					}
+					return r.ctl.JobList(app)
+				}
+			}
+			down := newFailoverDowntime()
+			r.h.failoverTick(down, true)
+			killPrimary(r.promoteRig, r.leader)
+			primary.end(r.now)
+			for end := r.now.Add(autoFailoverGrace + 2*autoFailoverTick); r.now.Before(end); r.now = r.now.Add(autoFailoverTick) {
+				r.h.failoverTick(down, true)
+			}
+			serves := func() {
+				t.Helper()
+				env := r.ctl.currentRelease(t, r.fol.App).Env
+				if names := postgres.LeaderServices(env["FLYNN_POSTGRES_ROLE"], r.fol.App, env[postgres.EnvServiceAlias]); !slices.Equal(names, []string{r.fol.App, r.leader.App}) {
+					t.Fatalf("the new primary serves %v", names)
+				}
+				r.isUp(t, r.fol.App)
+			}
+			serves()
+			if r.marked(t, r.leader.App) || r.jobs(r.leader.App) != 0 {
+				t.Fatalf("the old primary is deleted, or it runs: %d jobs", r.jobs(r.leader.App))
+			}
+			if order[0] == "res-1" {
+				r.detach()
+			}
+			r.destroy(t, r.two, order[0])
+			r.deletes.worker(t, 0)
+			serves()
+			if order[0] == "res-2" {
+				if on := r.shopOn(); on != r.leader.App {
+					t.Fatalf("the app is on %s", on)
+				}
+				if r.marked(t, r.leader.App) {
+					t.Fatal("the old primary goes before its resource")
+				}
+			}
+			r.detach()
+			r.destroy(t, r.h, order[1])
+			r.wantAllGone(t, 2)
+		})
+	}
+}
+
 // The controller keeps the resource when its DELETE fails. The next destroy of
 // another one must not take it for destroyed.
 func TestAFailedDestroyDoesNotCountAsOne(t *testing.T) {

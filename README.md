@@ -283,6 +283,12 @@ it refuses an instance that was promoted since the page was loaded. The controll
 has to show the user the resource, with the user's own token, before anything is
 deleted.
 
+A failover never deletes the old primary: its volume can have writes that the
+follower did not get. The new primary serves both names, so either resource can
+be destroyed first and the URLs of the other one keep working. The old primary
+goes with its own resource or with the new primary, whichever is first. Until
+then every failover leaves one stopped instance with its volume.
+
 Destroying an instance also deletes the primaries that it retired in promotes,
 the ones that those retired, and what upgrades of any of them put aside
 (`<name>-retired1`), the oldest first: the controller does not delete an instance
