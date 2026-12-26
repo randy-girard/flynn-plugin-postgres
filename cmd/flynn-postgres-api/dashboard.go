@@ -484,11 +484,12 @@ func (h *handler) dashDatabases(w http.ResponseWriter, r *http.Request, sess *da
 	primaries := dashWritablePrimaries(insts)
 	var b strings.Builder
 	b.WriteString(notice)
-	b.WriteString(`<div class="tab-toolbar is-spread"><p class="hint">Logical databases on this Postgres server (<code>CREATE DATABASE</code>), not a new Flynn resource. Followers copy every database on the primary.</p>`)
+	create := ""
 	if len(primaries) > 0 {
-		b.WriteString(`<div class="tab-toolbar-actions"><a class="btn btn-sm" href="databases/new">Create database</a></div>`)
+		create = pluginui.AddLink("Create database", "databases/new")
 	}
-	b.WriteString(`</div><div class="card table-card"><table><tr><th>Database</th><th>Instance</th><th>Role</th><th>Host</th></tr>`)
+	b.WriteString(pluginui.Toolbar(`<p class="hint">Logical databases on this Postgres server (<code>CREATE DATABASE</code>), not a new Flynn resource. Followers copy every database on the primary.</p>`, create))
+	b.WriteString(`<div class="card table-card"><table><tr><th>Database</th><th>Instance</th><th>Role</th><th>Host</th></tr>`)
 	rows := 0
 	for _, inst := range insts {
 		role := string(inst.Role)
@@ -549,7 +550,7 @@ func (h *handler) dashCreateDatabasePanel(primaries []*postgres.Instance) string
 		"databases",
 		"postgres-db-form",
 		"..",
-		"Create",
+		"Create database",
 		h.dashCreateDatabaseFields(primaries),
 	)
 }
@@ -592,7 +593,7 @@ func dashFormPanel(id, title, hint, closeHref, formID, action, submitLabel, fiel
 </div>
 <div class="side-panel-foot">
 <a class="btn btn-ghost btn-sm" href="%s">Cancel</a>
-<button type="submit" form="%s" class="btn btn-sm primary">%s</button>
+%s
 </div>
 </div>
 </div>`,
@@ -601,7 +602,7 @@ func dashFormPanel(id, title, hint, closeHref, formID, action, submitLabel, fiel
 		html.EscapeString(id), html.EscapeString(title), html.EscapeString(hint),
 		html.EscapeString(closeHref),
 		html.EscapeString(formID), html.EscapeString(action), fields,
-		html.EscapeString(closeHref), html.EscapeString(formID), html.EscapeString(submitLabel),
+		html.EscapeString(closeHref), pluginui.SubmitButton(submitLabel, formID),
 	)
 }
 
@@ -628,7 +629,6 @@ func (h *handler) dashUsers(w http.ResponseWriter, r *http.Request, sess *dashui
 	b.WriteString(notice)
 	b.WriteString(`<div class="card"><h2>Users</h2>`)
 	b.WriteString(`<p>Application logins on this Postgres cluster. Followers share the primary's roles, so each user is listed once. The primary PGUSER is listed; replica connection users and the platform superuser are not.</p>`)
-	b.WriteString(h.dashCreateUserForm(h.instancesFor(sess)))
 	b.WriteString(`<table><tr><th>User</th><th>Database</th><th>Instance</th></tr>`)
 	if len(users) == 0 {
 		b.WriteString(`<tr><td colspan="3" class="muted">No application users yet.</td></tr>`)
@@ -638,6 +638,7 @@ func (h *handler) dashUsers(w http.ResponseWriter, r *http.Request, sess *dashui
 			html.EscapeString(u.Name), html.EscapeString(u.Database), html.EscapeString(u.Instance))
 	}
 	b.WriteString(`</table></div>`)
+	b.WriteString(`<div class="card">` + h.dashCreateUserForm(h.instancesFor(sess)) + `</div>`)
 	writeDash(w, sess, "Users", b.String())
 }
 
@@ -664,7 +665,8 @@ func (h *handler) dashCreateUserForm(insts []*postgres.Instance) string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString(`<form method="post" action="api/users" class="stack" style="margin:0 0 1rem">`)
+	b.WriteString(pluginui.Toolbar(`<h2>Create user</h2>`, pluginui.SubmitButton("Create user", "user-form")))
+	b.WriteString(`<form id="user-form" method="post" action="api/users" class="stack">`)
 	if len(primaries) > 1 {
 		b.WriteString(`<label>Instance<select name="instance">`)
 		for _, inst := range primaries {
@@ -690,7 +692,6 @@ func (h *handler) dashCreateUserForm(insts []*postgres.Instance) string {
 	} else {
 		b.WriteString(`<label>Database<input name="database" required pattern="[A-Za-z_][A-Za-z0-9_]{0,62}" placeholder="appdb"></label>`)
 	}
-	b.WriteString(`<button class="primary" type="submit">Create user</button>`)
 	b.WriteString(`</form>`)
 	return b.String()
 }
@@ -1069,7 +1070,7 @@ func (h *handler) dashReplication(w http.ResponseWriter, r *http.Request, sess *
 	b.WriteString(`<div class="tab-toolbar is-spread"><p class="hint">A follower is a separate read-only resource on another node. Wait until lag is zero, then promote it or unfollow.</p>`)
 	b.WriteString(`<div class="tab-toolbar-actions">`)
 	if followable := h.dashFollowablePrimaries(insts); len(followable) > 0 {
-		b.WriteString(`<a class="btn btn-sm" href="replication/new">Add follower</a>`)
+		b.WriteString(pluginui.AddLink("Add follower", "replication/new"))
 	}
 	if primaries := dashWritablePrimaries(insts); len(primaries) > 0 {
 		b.WriteString(primaryActionForms(instanceRef(primaries[0]), h.store))
@@ -1203,7 +1204,7 @@ func (h *handler) dashSettings(w http.ResponseWriter, r *http.Request, sess *das
 		} else if len(blocked) == 0 {
 			b.WriteString(settingsDestroyForm(ref))
 		} else {
-			b.WriteString(`<button class="danger" type="button" disabled>Destroy resource</button>`)
+			b.WriteString(`<button class="btn btn-danger btn-sm" type="button" disabled>Destroy resource</button>`)
 		}
 		b.WriteString(`</td></tr>`)
 		if len(blocked) > 0 {
@@ -1218,7 +1219,7 @@ func settingsDetachForm(ref string) string {
 	esc := html.EscapeString(ref)
 	return `<form method="post" style="margin:0" data-confirm="Detach Postgres resource ` + esc + ` from this app? The instance keeps running for its owner.">` +
 		`<input type="hidden" name="action" value="detach"><input type="hidden" name="instance" value="` + esc + `">` +
-		`<span class="muted">Attached from another app; it keeps running for its owner.</span> <button type="submit">Detach</button></form>`
+		`<span class="muted">Attached from another app; it keeps running for its owner.</span> <button class="btn btn-sm" type="submit">Detach</button></form>`
 }
 
 func settingsDestroyForm(ref string) string {
@@ -1226,7 +1227,7 @@ func settingsDestroyForm(ref string) string {
 	return `<form method="post" style="margin:0" data-confirm="Destroy Postgres resource ` + esc + ` and all of its data for every attached app? This cannot be undone.">` +
 		`<input type="hidden" name="action" value="delete"><input type="hidden" name="instance" value="` + esc + `">` +
 		`<input name="confirm" required autocomplete="off" placeholder="` + esc + `" aria-label="Type ` + esc + ` to confirm">` +
-		`<button class="danger" type="submit">Destroy resource</button></form>`
+		`<button class="btn btn-danger btn-sm" type="submit">Destroy resource</button></form>`
 }
 
 // dashSettingsResult runs the Settings Destroy (action=delete) and Detach
@@ -1539,7 +1540,7 @@ func primaryActionForms(ref string, store *postgres.Store) string {
 		}
 	}
 	esc := html.EscapeString(ref)
-	return `<form method="post" style="margin:0" data-confirm="Upgrade ` + esc + `? A copy on the current image takes over, and apps lose their connections for a moment. The old instance stays, stopped, for 7 days."><input type="hidden" name="action" value="upgrade"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Upgrade</button></form>`
+	return `<form method="post" style="margin:0" data-confirm="Upgrade ` + esc + `? A copy on the current image takes over, and apps lose their connections for a moment. The old instance stays, stopped, for 7 days."><input type="hidden" name="action" value="upgrade"><input type="hidden" name="instance" value="` + esc + `"><button class="btn btn-primary btn-sm" type="submit">Upgrade</button></form>`
 }
 
 func followerActionForms(ref string, autoFailover bool) string {
@@ -1549,9 +1550,9 @@ func followerActionForms(ref string, autoFailover bool) string {
 		confirm = "Promote this auto-failover follower to primary? The previous leader is fenced and a replacement replica is created."
 	}
 	return `<div class="row" style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:center">` +
-		`<form method="post" style="margin:0" data-confirm="` + html.EscapeString(confirm) + `"><input type="hidden" name="action" value="promote"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Promote</button></form>` +
-		`<form method="post" style="margin:0" data-confirm="Stop replication and leave a standalone writable copy?"><input type="hidden" name="action" value="unfollow"><input type="hidden" name="instance" value="` + esc + `"><button class="danger" type="submit">Unfollow</button></form>` +
-		`<form method="post" style="margin:0" data-confirm="Remove this follower? Replication stops and the replica is deleted."><input type="hidden" name="action" value="remove"><input type="hidden" name="instance" value="` + esc + `"><input name="confirm" required autocomplete="off" placeholder="` + esc + `" aria-label="Type ` + esc + ` to confirm"><button class="danger" type="submit">Remove</button></form>` +
+		`<form method="post" style="margin:0" data-confirm="` + html.EscapeString(confirm) + `"><input type="hidden" name="action" value="promote"><input type="hidden" name="instance" value="` + esc + `"><button class="btn btn-primary btn-sm" type="submit">Promote</button></form>` +
+		`<form method="post" style="margin:0" data-confirm="Stop replication and leave a standalone writable copy?"><input type="hidden" name="action" value="unfollow"><input type="hidden" name="instance" value="` + esc + `"><button class="btn btn-danger btn-sm" type="submit">Unfollow</button></form>` +
+		`<form method="post" style="margin:0" data-confirm="Remove this follower? Replication stops and the replica is deleted."><input type="hidden" name="action" value="remove"><input type="hidden" name="instance" value="` + esc + `"><input name="confirm" required autocomplete="off" placeholder="` + esc + `" aria-label="Type ` + esc + ` to confirm"><button class="btn btn-danger btn-sm" type="submit">Remove</button></form>` +
 		`</div>`
 }
 

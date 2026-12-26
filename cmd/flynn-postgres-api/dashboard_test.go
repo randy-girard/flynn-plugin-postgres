@@ -13,6 +13,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginui/pluginuitest"
 )
 
 func TestPruneGoneIsolatedDropsFollowerOfDeletedPrimary(t *testing.T) {
@@ -1245,4 +1246,31 @@ func TestDashboardMutatingRoutesUseWrapWrite(t *testing.T) {
 			t.Errorf("mutating route is not wrapped by wrapWrite: %s", l)
 		}
 	}
+}
+
+// NEW-15: what adds or saves something looks the same in every plugin.
+func TestDashboardButtons(t *testing.T) {
+	t.Setenv("DASHBOARD_SSO_OPTIONAL", "1")
+	store := postgres.NewStore()
+	leader, _, err := store.Provision(postgres.ProvisionRequest{App: "shop-a", Tenant: "shop-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Provision(postgres.ProvisionRequest{App: "shop-a", Follow: leader.App}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(store)
+	useUserClient(t, &fakeUserCtl{})
+	for path, labels := range map[string][]string{
+		"databases": {"Create database"}, "databases/new": {"Create database"}, "users": {"Create user"},
+		"replication": {"Add follower"}, "replication/new": {"Add follower"}, "backup": nil, "settings": nil,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/dashboard/"+path, nil)
+		req.Header.Set("X-Flynn-Dashboard-App", "shop-a")
+		req.Header.Set("X-Flynn-Dashboard-Permissions", "app:resources:write")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		pluginuitest.CheckButtons(t, rec.Body.String(), labels...)
+	}
+	pluginuitest.CheckButtons(t, settingsDetachForm(leader.App))
 }

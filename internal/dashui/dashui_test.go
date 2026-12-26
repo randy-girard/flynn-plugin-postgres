@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/randy-girard/flynn/pkg/pluginui"
 )
 
 func TestFromRequestOptionalHeaders(t *testing.T) {
@@ -252,5 +254,14 @@ func TestFromRequestCarriesControllerToken(t *testing.T) {
 	sess, err := FromRequest(req)
 	if err != nil || sess.ControllerToken != "user-token" {
 		t.Fatalf("session %+v err %v", sess, err)
+	}
+}
+
+// NEW-15: the pages of all plugins share one stylesheet.
+func TestWriteHTMLUsesTheSharedStyle(t *testing.T) {
+	rec := httptest.NewRecorder()
+	WriteHTML(rec, &Session{AppID: "demo"}, "Overview", `<div class="card">hello</div>`)
+	if page := rec.Body.String(); !strings.Contains(page, pluginui.Style()) || strings.Count(page, "<style") != 1 {
+		t.Error("the page has a stylesheet of its own")
 	}
 }
