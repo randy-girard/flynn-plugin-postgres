@@ -235,7 +235,9 @@ must have replayed one of these positions:
 The watch compares its clock with the one of the controller's database. When that one is
 more than 5 seconds behind and the API process that watches has just restarted, the stored
 position can look newer than the end of the primary and does not count. Nothing is promoted
-then, and the log says so. The same goes for a clock that is more than a minute behind.
+then, and the log says so. The same goes for a clock that is more than a minute behind,
+and for one that jumped ahead since the last answer of the primary: it was set, or the
+machine was paused, and nobody knows for how long.
 Keep the clocks of the hosts in step (NTP). When discoverd was away, the watch waits for
 15 seconds before a failover: the other API process can still have to say that the primary
 runs.
