@@ -528,7 +528,7 @@ func (h *handler) startMissingPlatformReplicas(term *failoverTerm) {
 				return
 			}
 			host, _ := runningAppHost(h.client, primary.App)
-			if host == "" || !h.otherHostFits(host, primary.Runtime) {
+			if host == "" || !h.otherHostFits(host, primary, primary.App) {
 				_ = h.store.SetReplicaPending(primary.ID, true)
 				return
 			}
@@ -567,12 +567,14 @@ func (h *handler) createPlatformReplica(t *workTask, primary *postgres.Instance)
 	return nil
 }
 
-func (h *handler) otherHostFits(avoid, runtime string) bool {
+// otherHostFits is whether a host other than avoid has room for a replica of
+// leaderApp that inst describes.
+func (h *handler) otherHostFits(avoid string, inst *postgres.Instance, leaderApp string) bool {
 	hosts, err := h.currentHostFits()
 	if err != nil {
 		return false
 	}
-	mem, disk := h.runtimeNeed(runtime)
+	mem, disk := h.replicaNeed(inst, leaderApp)
 	_, ok := postgres.OtherHostCanTake(hosts, avoid, mem, disk)
 	return ok
 }

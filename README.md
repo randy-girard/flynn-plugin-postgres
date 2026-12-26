@@ -644,7 +644,8 @@ default `small`), or from raw `--cpu`/`--memory` after
 `small`). The provider checks them again with `dbruntime.ProcessResourcesFor`:
 a custom size without allow-custom and memory below 128 MB are refused (400),
 never started with the controller default. A follower, upgrade copy or
-replacement of a custom leader keeps the leader's limits.
+replacement of a custom leader keeps the leader's limits. A replica is kept off
+its primary's host when another host has room for these limits and the volume.
 
 The release also carries `FLYNN_DB_SHARED_BUFFERS` (25% of the memory limit)
 and `FLYNN_DB_EFFECTIVE_CACHE_SIZE` (75%). `start.sh` writes them into

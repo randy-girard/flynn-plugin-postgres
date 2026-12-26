@@ -13,6 +13,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/host/volume"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/httphelper"
 )
@@ -73,19 +74,25 @@ func controllerGET(path string, out any) error {
 	return json.Unmarshal(raw, out)
 }
 
-func (h *handler) runtimeNeed(name string) (uint64, uint64) {
-	if h == nil || h.client == nil || strings.TrimSpace(name) == "" {
+// replicaNeed is the memory and the disk of a replica of leaderApp that inst
+// describes: what startIsolatedInstance gives it. That comes from the release of
+// the leader when the catalog does not have the runtime. Zero is not known.
+func (h *handler) replicaNeed(inst *postgres.Instance, leaderApp string) (memory, disk uint64) {
+	if h == nil || h.client == nil || inst == nil {
 		return 0, 0
 	}
-	cat, err := h.client.ListDBRuntimes()
-	if err != nil || cat == nil {
+	limits, err := instanceResources(h.client, dbruntime.EnginePostgres, inst.Runtime, inst.CPU, inst.Memory, leaderApp)
+	if err != nil {
 		return 0, 0
 	}
-	rt, ok := cat.Find(dbruntime.EnginePostgres, name)
-	if !ok || rt.Memory <= 0 || rt.Disk <= 0 {
+	size, err := instanceVolumeSize(h.client, dbruntime.EnginePostgres, inst.Runtime, inst.Disk, leaderApp)
+	if err != nil {
 		return 0, 0
 	}
-	return uint64(rt.Memory), uint64(rt.Disk)
+	if size == 0 {
+		size = volume.DefaultSize
+	}
+	return uint64(max(dbruntime.MemoryLimitOf(limits), 0)), uint64(size)
 }
 
 func (h *handler) loadHostFits() ([]postgres.HostFit, error) {

@@ -829,7 +829,7 @@ func (h *handler) autoFailoverPlacementTags(inst, leader *postgres.Instance) (ma
 	if err != nil {
 		return nil, err
 	}
-	if host == "" || !h.otherHostFits(host, firstNonEmptyLocal(inst.Runtime, leader.Runtime)) {
+	if host == "" || !h.otherHostFits(host, inst, leader.App) {
 		if inst.PlatformReplica {
 			return nil, postgres.ErrAutoFailoverNoHost
 		}
