@@ -35,12 +35,32 @@ install -d -o postgres -g postgres -m 0700 /data
 # name. Gating on only the old name initdb's a follower, then standby.signal
 # has no primary_conninfo and the replica polls pg_wal forever.
 primary_url="${FLYNN_POSTGRES_PRIMARY_URL:-${POSTGRES_PRIMARY_URL:-}}"
+# A follower that had started as a primary, before its promotion was undone, has
+# WAL that its primary does not have, on the same timeline. Replication would go
+# on over it with wrong data. The API then asks for a new copy, once per value.
+# The old files stay until the primary answers.
+reseed="${FLYNN_POSTGRES_RESEED:-}"
+if [[ "${FLYNN_POSTGRES_ROLE:-}" != "follower" || -z "${primary_url}" ]]; then
+  reseed=""
+fi
+if [[ -n "${reseed}" && -s /data/PG_VERSION && "$(cat /data/.flynn-reseed 2>/dev/null || true)" != "${reseed}" ]]; then
+  echo "this data left the history of the primary: copy it again"
+  # pg_isready needs no password, and argv is not secret.
+  until "${PG_BIN}/pg_isready" -q -d "$(sed -E 's#://[^@/]*@#://#' <<<"${primary_url}")"; do
+    echo "waiting for the primary"
+    sleep 2
+  done
+  find /data -mindepth 1 -delete
+fi
 if [[ ! -s /data/PG_VERSION ]]; then
   if [[ -n "${primary_url}" ]]; then
     # --checkpoint=fast: spread (the default) waits for the next scheduled
     # checkpoint, which on an idle/empty primary can be checkpoint_timeout
     # (5 minutes) because nothing fills WAL.
     follower_basebackup "${primary_url}" /data
+    if [[ -n "${reseed}" ]]; then
+      echo "${reseed}" > /data/.flynn-reseed
+    fi
     chown -R postgres:postgres /data
   else
     as_postgres "${PG_BIN}/initdb" -D /data --auth-local=trust --auth-host=md5

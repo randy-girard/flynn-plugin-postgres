@@ -318,12 +318,12 @@ func TestStartScriptDoesNotExecAShellFunction(t *testing.T) {
 	if backup < 0 {
 		t.Fatal("followers must seed with follower_basebackup")
 	}
-	window := src[:backup]
-	if len(window) > 600 {
-		window = window[len(window)-600:]
-	}
-	if !strings.Contains(window, "FLYNN_POSTGRES_PRIMARY_URL") {
+	if gate := strings.Index(src, `primary_url="${FLYNN_POSTGRES_PRIMARY_URL:-`); gate < 0 || gate > backup {
 		t.Fatal("pg_basebackup must run when FLYNN_POSTGRES_PRIMARY_URL is set; gating on POSTGRES_PRIMARY_URL initdb's the follower, which enters standby with no primary_conninfo and the image swap waits forever")
+	}
+	wipe, ask := strings.Index(src, "find /data -mindepth 1 -delete"), strings.Index(src, `pg_isready" -q`)
+	if ask < 0 || wipe < ask || backup < wipe {
+		t.Fatal("a follower may drop its data only when the primary answers, and must copy it again after that (DATA-21)")
 	}
 	if !strings.Contains(src, "--checkpoint=fast") {
 		t.Fatal("pg_basebackup must force a fast checkpoint; spread waits up to checkpoint_timeout on idle primaries")
