@@ -76,6 +76,14 @@ func (d *failoverDowntime) failed(id string, start, end time.Time) {
 	d.tried[id] = f
 }
 
+// waited records that a try of id, which ended at now, only had to wait. The next one
+// has the same pause as after a failure, and the time of the failures counts anew.
+func (d *failoverDowntime) waited(id string, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.tried[id] = failures{first: now, last: now}
+}
+
 func (d *failoverDowntime) failedSince(id string, t time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -76,6 +76,11 @@ var (
 // what follows is not done. The switch stays stored, for another try.
 var errUnfinished = errors.New("a step after the switch failed")
 
+// errLater says that what is left of a switch waits for a later change of its new
+// primary. That is no failed try: to give up would leave the apps on the stopped
+// old primary.
+var errLater = errors.New("a later change of its new primary is not finished")
+
 // dbSwitch makes fol the primary. Without leader there is none to stop.
 type dbSwitch struct {
 	kind        string
@@ -799,13 +804,18 @@ func (h *handler) startSettling(term *failoverTerm) {
 		}
 		h.work.start(term.ctx, h.promotes, names, func(*workTask) {
 			start := h.now()
-			what, err := h.settleSwitch(app, "", nil, func(error) bool { return term.down.failedFor(key, start) >= finishWait })
-			if errors.Is(err, errUnfinished) {
+			what, err := h.settleSwitch(app, "", nil, func(err error) bool {
+				return !errors.Is(err, errLater) && term.down.failedFor(key, start) >= finishWait
+			})
+			switch {
+			case errors.Is(err, errLater):
+				term.down.waited(key, h.now())
+			case errors.Is(err, errUnfinished):
 				term.down.failed(key, start, h.now())
 			}
 			switch {
 			case errors.Is(err, pluginkit.ErrLocked):
-				// It still runs.
+				// It still runs, or a later change does.
 			case err != nil:
 				if term.down.firstNote(key, err.Error()) {
 					h.logSwitch("an unfinished switch cannot be settled yet", "app", app.Name, "err", err)
@@ -1006,15 +1016,8 @@ func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance
 	}
 	cur := was
 	for range 10 {
-		// The switch to the next primary can still be undone.
-		stored, err := h.storedSwitches(cur.App)
-		if err != nil {
+		if err := h.refuseLater(cur, s); err != nil {
 			return err
-		}
-		for _, app := range stored {
-			if app.ID != s.Old.App {
-				return fmt.Errorf("a later switch of %s is not settled yet", cur.App)
-			}
 		}
 		if !isReplica(cur) {
 			break
@@ -1027,6 +1030,19 @@ func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance
 	}
 	if cur.Role != postgres.RolePrimary {
 		return fmt.Errorf("no primary is known after %s", was.App)
+	}
+	// Nobody may promote a follower of cur while the apps move to it.
+	_, release, err := h.claim(cur.App)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errLater, err)
+	}
+	defer release()
+	now, err := h.liveInstance(cur.App)
+	if err != nil {
+		return err
+	}
+	if now.Role != postgres.RolePrimary {
+		return fmt.Errorf("%w: %s was the primary a moment ago", errLater, cur.App)
 	}
 	all, old, err := h.retiredFor(was)
 	if err != nil || old == nil {
@@ -1045,6 +1061,21 @@ func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// refuseLater returns an error while inst has another stored switch than s: what
+// it changed can still be undone.
+func (h *handler) refuseLater(inst *postgres.Instance, s *pluginkit.Switch) error {
+	stored, err := h.storedSwitches(inst.App)
+	if err != nil {
+		return err
+	}
+	for _, app := range stored {
+		if app.ID != s.Old.App {
+			return fmt.Errorf("%w: a switch of %s is stored", errLater, inst.App)
+		}
+	}
+	return nil
 }
 
 // retiredReplaced is RetiredReaper.Serving: does current do the work of

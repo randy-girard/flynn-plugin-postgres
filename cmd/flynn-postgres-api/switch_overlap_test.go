@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1301,6 +1303,220 @@ func TestCommandSettlesEveryStoredSwitch(t *testing.T) {
 	release()
 	if _, err := two.promoteFollower(next.App, promoteOptions{}); err != nil || !slices.Equal(rig.primaries(), []string{next.App}) || rig.shopOn() != next.App {
 		t.Errorf("the promote: %v, primaries %v, the app is on %s", err, rig.primaries(), rig.shopOn())
+	}
+}
+
+// twicePromoted has an unfinished promote of a first follower, which its own
+// follower now replaced: the app is on the first primary still. third follows the
+// primary now, and other is an API process with other locks than two.
+func twicePromoted(t *testing.T) (rig *promoteRig, two, other *handler, now, third *postgres.Instance) {
+	t.Helper()
+	rig, two, _, fol := overlapRig(t, false)
+	promoteThenCrash(t, rig, fol)
+	more := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 2)
+	now, third = more[0], more[1]
+	rig.node(now.App).replay = 6000
+	rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+	if _, err := two.promoteFollower(now.App, promoteOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	rig.ctl.failDeploy = nil
+	rig.node(third.App).replay = 1 << 20
+	other = rig.h
+	other.adoptFailoverTargets(rig.ctl)
+	return rig, two, other, now, third
+}
+
+// The apps of a promote move to the primary that came later. That one must stay the
+// primary meanwhile: a promote of its follower is refused, or it is seen.
+func TestAppsDoNotMoveToAPrimaryThatIsReplaced(t *testing.T) {
+	rig, two, other, now, third := twicePromoted(t)
+	tried := false
+	two.client = &duringDeployCtl{promoteCtl: rig.ctl, do: func() {
+		tried = true
+		if _, err := other.promoteFollower(third.App, promoteOptions{}); !errors.Is(err, pluginkit.ErrLocked) {
+			t.Errorf("a promote while the app moves: %v", err)
+		}
+	}}
+	two.settleSwitches(newFailoverDowntime())
+	if !tried || rig.shopOn() != now.App || !slices.Equal(rig.primaries(), []string{now.App}) || len(rig.marked()) != 0 {
+		t.Errorf("tried %v; the app is on %s, want %s; primaries %v, stored on %v", tried, rig.shopOn(), now.App, rig.primaries(), rig.marked())
+	}
+
+	// The promote comes before that, at each look at the apps. It works, or its
+	// process dies at one of its writes.
+	crashed := true
+	for write := 0; crashed; write++ {
+		crashed = write == 0
+		for at, did := 1, true; did; at++ {
+			rig, two, other, _, third := twicePromoted(t)
+			did = false
+			two.client = &onListCtl{promoteCtl: rig.ctl, at: at, do: func() {
+				did = true
+				other.client = &crashCtl{promoteCtl: rig.ctl, at: write, after: true}
+				if crashes(func() { _, _ = other.promoteFollower(third.App, promoteOptions{}) }) {
+					crashed = true
+				}
+				other.client = rig.ctl
+			}}
+			for range 5 {
+				two.settleSwitches(newFailoverDowntime())
+			}
+			if got := rig.primaries(); len(got) != 1 || rig.shopOn() != got[0] || len(rig.marked()) != 0 {
+				t.Errorf("dies at write %d, at look %d: primaries %v, the app is on %s, stored on %v", write, at, got, rig.shopOn(), rig.marked())
+			}
+		}
+	}
+}
+
+// onListCtl calls do before the at-th list of the apps.
+type onListCtl struct {
+	*promoteCtl
+	at int
+	n  atomic.Int64
+	do func()
+}
+
+func (c *onListCtl) AppList() ([]*ct.App, error) {
+	if c.n.Add(1) == int64(c.at) {
+		c.do()
+	}
+	return c.promoteCtl.AppList()
+}
+
+// The app of a promote waits for the end of a later switch, which has an app that
+// does not deploy. That is no failed try: to give up leaves the app on the stopped
+// first primary.
+func TestPromoteThatWaitsForALaterSwitchIsNotGivenUp(t *testing.T) {
+	for _, skew := range []bool{false, true} {
+		rig, two, leader, fol := overlapRig(t, false)
+		settleAgain = 20 * time.Second
+		now := time.Now()
+		two.clock = func() time.Time { return now }
+		down := newFailoverDowntime()
+		rig.ctl.addApp("blog", map[string]string{"FLYNN_POSTGRES": fol.App})
+		rig.ctl.resources[1].Apps = []string{"blog"}
+		promoteThenCrash(t, rig, fol)
+		next := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 1)[0]
+		rig.node(next.App).replay = 6000
+		rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host"), "blog": errors.New("no host")}
+		two.settleSwitches(down)
+		if len(rig.marked()) != 1 {
+			t.Fatalf("stored on %v", rig.marked())
+		}
+		now = now.Add(finishWait)
+		three := rig.otherProcess()
+		three.adoptFailoverTargets(rig.ctl)
+		ctl := &crashCtl{promoteCtl: rig.ctl, at: -1}
+		three.client = ctl
+		rig.onRestart = func(app string, rel *ct.Release) {
+			if app == next.App && rel.Env["FLYNN_POSTGRES_ROLE"] == "primary" && ctl.at < 0 {
+				ctl.at = ctl.n + 1
+			}
+		}
+		if !crashes(func() { _, _ = three.promoteFollower(next.App, promoteOptions{Force: true}) }) || len(rig.marked()) != 2 {
+			t.Fatalf("no crash, or stored on %v", rig.marked())
+		}
+		rig.onRestart = nil
+		if skew { // The clock of the first process was fast.
+			setSwitchTime(t, rig, leader.App, now.Add(time.Hour))
+		}
+		delete(rig.ctl.failDeploy, "shop")
+		for end := now.Add(finishWait * 3 / 4); now.Before(end); now = now.Add(5 * time.Second) {
+			two.settleSwitches(down)
+		}
+		if !slices.Contains(rig.marked(), leader.App) {
+			t.Fatalf("skew %v: given up; the app is on %s", skew, rig.shopOn())
+		}
+		rig.ctl.failDeploy = nil
+		for range 12 {
+			now = now.Add(5 * time.Second)
+			two.settleSwitches(down)
+		}
+		if rig.shopOn() != next.App || len(rig.marked()) != 0 {
+			t.Errorf("skew %v: the app is on %s, want %s; stored on %v", skew, rig.shopOn(), next.App, rig.marked())
+		}
+	}
+}
+
+// The app of a promote fails for a long time. Then the promote only waits: a change
+// of its new primary runs. Neither that nor the first failure after it ends the tries.
+func TestWaitingForAChangeThatRunsStartsTheTimeAnew(t *testing.T) {
+	rig, two, other, now, _ := twicePromoted(t)
+	settleAgain = 20 * time.Second
+	clock := time.Now()
+	two.clock = func() time.Time { return clock }
+	down := newFailoverDowntime()
+	tick := func(what string, after time.Duration, deploys, ends bool) {
+		t.Helper()
+		clock = clock.Add(after)
+		rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+		if deploys {
+			rig.ctl.failDeploy = nil
+		}
+		two.settleSwitches(down)
+		if (len(rig.marked()) == 0) != ends {
+			t.Errorf("%s: stored on %v", what, rig.marked())
+		}
+	}
+	tick("the first failure", 0, false, false)
+	_, release, err := other.claim(now.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tick("a change runs", finishWait, true, false)
+	release()
+	tick("a failure after it", settleAgain+time.Second, false, false)
+	tick("a failure for too long", finishWait, false, true)
+}
+
+func setSwitchTime(t *testing.T, rig *promoteRig, name string, at time.Time) {
+	t.Helper()
+	app, err := rig.ctl.GetApp(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := pluginkit.SwitchOf(app)
+	if err != nil || s == nil {
+		t.Fatalf("no switch on %s: %v", name, err)
+	}
+	s.At = at
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Meta[pluginkit.MetaSwitch] = string(data)
+	if err := rig.ctl.UpdateApp(app); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every stored switch counts for a failover, not only the one that seems to be the
+// newest: the clocks of two API processes can differ.
+func TestFailoverLooksAtEveryStoredSwitch(t *testing.T) {
+	seen := false
+	for at, crashed := 1, true; crashed; at++ {
+		rig, two, leader, fol := overlapRig(t, false)
+		promoteThenCrash(t, rig, fol)
+		auto := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), true, 1)[0]
+		next := moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 1)[0]
+		rig.node(next.App).replay, rig.node(auto.App).replay = 6000, 6000
+		rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
+		three := rig.otherProcess()
+		three.adoptFailoverTargets(rig.ctl)
+		three.client = &crashCtl{promoteCtl: rig.ctl, at: at, after: true}
+		if crashed = crashes(func() { _, _ = three.promoteFollower(next.App, promoteOptions{Force: true}) }); !crashed || len(rig.marked()) < 2 || len(rig.primaries()) != 0 {
+			continue
+		}
+		seen = true
+		setSwitchTime(t, rig, leader.App, time.Now().Add(time.Hour))
+		killPrimary(rig, fol)
+		if _, err := two.promoteFollower(auto.App, promoteOptions{PrimaryDown: true, Target: 5000}); err == nil {
+			t.Errorf("crash at write %d: a failover next to a switch that can be undone", at)
+		}
+	}
+	if !seen {
+		t.Error("two switches are never stored while no primary runs")
 	}
 }
 
