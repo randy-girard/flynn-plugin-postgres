@@ -233,9 +233,12 @@ must have replayed one of these positions:
   processes cannot.
 
 The watch compares its clock with the one of the controller's database. When that one is
-10 seconds or more behind and all API processes have just restarted, the stored position
-looks newer than the end of the primary and does not count. Nothing is promoted then, and
-the log says so. Keep the clocks of the hosts in step (NTP).
+more than 5 seconds behind and the API process that watches has just restarted, the stored
+position can look newer than the end of the primary and does not count. Nothing is promoted
+then, and the log says so. The same goes for a clock that is more than a minute behind.
+Keep the clocks of the hosts in step (NTP). When discoverd was away, the watch waits for
+15 seconds before a failover: the other API process can still have to say that the primary
+runs.
 
 When the controller saw the job of the primary end, it knows when the primary
 stopped. It does not when it gave up the host, because the power is off or
@@ -245,7 +248,8 @@ primary itself, by its name and at its last address:
 
 - While it answers one of the API processes, nothing is promoted, and the log says
   `the primary still runs, and the controller lists its job as down`. Look at
-  `flynn-host` on that host. Do not force a promote.
+  `flynn-host` on that host. Do not force a promote. When that process ends, its
+  last answer counts for 2 more minutes.
 - When it answers none of them, it counts as stopped at the first question without
   an answer. When both processes ended with the host, the next one must ask within
   4 minutes after the stored position. The follower must have lost its connection to

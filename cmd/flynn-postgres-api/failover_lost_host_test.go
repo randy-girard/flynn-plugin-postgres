@@ -476,6 +476,83 @@ func TestNoFailoverWhileTheOtherProcessReadsThePrimary(t *testing.T) {
 	}
 }
 
+// Three processes. The primary runs again as another job while one of them gets no list of
+// the jobs, and that one loses the primary later than the lease holder. The answers that
+// the last one gets count all the time.
+func TestNoFailoverWhileOneOfThreeReadsThePrimary(t *testing.T) {
+	for name, unlisted := range map[string]bool{"all get the jobs": false, "one gets no jobs": true} {
+		t.Run(name, func(t *testing.T) {
+			o := newOutage(t)
+			two, three, down := o.restart(), o.restart(), newFailoverDowntime()
+			p := o.node(o.leader.App)
+			run := func(d time.Duration, cut, threeCut bool) {
+				for end := o.now.Add(d); o.now.Before(end) && !o.promoted(); o.now = o.now.Add(autoFailoverTick) {
+					if p.wal += 1000; !cut {
+						o.node(o.fol.App).replay = p.wal
+					}
+					p.unreadable = threeCut
+					three.failoverTick(newFailoverDowntime(), false)
+					p.unreadable = false
+					two.failoverTick(newFailoverDowntime(), false)
+					p.unreadable = cut
+					o.h.failoverTick(down, true)
+					p.unreadable = false
+				}
+			}
+			run(30*time.Second, false, false)
+			if unlisted {
+				three.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("too late") }
+			}
+			o.primary.end(o.now)
+			o.now = o.now.Add(time.Second)
+			o.primary.start("job-2", o.ctl.currentRelease(t, o.leader.App).ID)
+			run(30*time.Second, false, false)
+			o.node(o.fol.App).severed = true
+			run(20*time.Second, true, false)
+			o.giveUp()
+			run(80*time.Second, true, false)
+			run(5*time.Minute, true, true)
+			if o.promoted() {
+				t.Errorf("promoted; ops %v", o.ops)
+			}
+		})
+	}
+}
+
+// Nobody but its apps reaches the primary, and minutes later the controller sees it end.
+// The last position is too old then, also when the controller was slow at that answer.
+func TestNoFailoverOnAPositionLongBeforeAnEndThatWasSeen(t *testing.T) {
+	for name, unlisted := range map[string]bool{"the controller listed its job": false, "the controller was slow": true} {
+		t.Run(name, func(t *testing.T) {
+			o := newOutage(t)
+			down, p := newFailoverDowntime(), o.node(o.leader.App)
+			run := func(d time.Duration, cut bool) {
+				for end := o.now.Add(d); o.now.Before(end) && !o.promoted(); o.now = o.now.Add(autoFailoverTick) {
+					p.unreadable = cut
+					o.h.failoverTick(down, true)
+					p.unreadable = !p.up
+				}
+			}
+			run(30*time.Second, false)
+			jobs := o.h.jobs
+			if unlisted {
+				o.h.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("too late") }
+			}
+			run(autoFailoverTick, false)
+			o.h.jobs = jobs
+			o.node(o.fol.App).severed = true
+			o.node(o.fol.App).replay = p.wal
+			run(200*time.Second, true)
+			p.wal += 100000
+			o.kill()
+			run(2*time.Minute, true)
+			if o.promoted() {
+				t.Errorf("promoted without the last 100000 bytes; ops %v", o.ops)
+			}
+		})
+	}
+}
+
 // The host dies in the part of a tick after the samples, and the controller hangs with
 // it for as long as a position may be old. The samples go on, so the failover comes.
 func TestAFailoverAfterATickThatHung(t *testing.T) {
