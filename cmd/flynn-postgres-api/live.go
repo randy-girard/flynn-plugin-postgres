@@ -939,6 +939,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 		if h.log != nil {
 			h.log.Error("image refresh follower-swap", "app", inst.App, "err", err)
 		}
+		h.endImageSwap(inst.App)
 		if err := h.refreshPrimaryInPlace(inst); err != nil && h.log != nil {
 			h.log.Error("refresh isolated image", "app", inst.App, "err", err)
 		}
@@ -1094,19 +1095,40 @@ func claimImageSwap(c appMetaClient, appName, token string) bool {
 	return strings.TrimSpace(app.Meta[imageSwapMetaKey]) == token
 }
 
-func clearImageSwapClaim(c appMetaClient, appName string) {
+func clearImageSwapClaim(c appMetaClient, appName string) error {
 	if c == nil {
-		return
+		return nil
 	}
 	app, err := c.GetApp(appName)
-	if err != nil || app == nil {
-		return
+	if isNotFound(err) {
+		return nil
 	}
-	if app.Meta == nil || strings.TrimSpace(app.Meta[imageSwapMetaKey]) == "" {
-		return
+	if err != nil || app == nil || strings.TrimSpace(app.Meta[imageSwapMetaKey]) == "" {
+		return err
 	}
 	delete(app.Meta, imageSwapMetaKey)
-	_ = c.UpdateAppMeta(app)
+	return c.UpdateAppMeta(app)
+}
+
+// endImageSwap gives up the claim of app. As long as it stays, the watch repairs
+// no follower of app, so this waits for another change that has the lock.
+func (h *handler) endImageSwap(app string) {
+	for deadline := time.Now().Add(followerLockWait); ; time.Sleep(manualPoll) {
+		_, release, err := h.lock(app)
+		if err == nil {
+			err = clearImageSwapClaim(h.client, app)
+			release()
+		}
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			if h.log != nil {
+				h.log.Error("image refresh follower-swap: the claim stays until the next maintenance", "app", app, "err", err)
+			}
+			return
+		}
+	}
 }
 
 func (h *handler) watchUpgradeTask(app, taskID string) {
@@ -1121,11 +1143,10 @@ func (h *handler) watchUpgradeTask(app, taskID string) {
 		src, _ = h.store.Get(app)
 	}
 	go func() {
+		defer h.endImageSwap(app)
 		for {
 			task, err := h.store.GetTask(taskID)
 			if err != nil || task == nil || task.Status == postgres.TaskDone || task.Status == postgres.TaskFailed {
-				// A claim that stays is overwritten by the next one.
-				h.locked(app, func() { clearImageSwapClaim(h.client, app) })
 				if h.log != nil {
 					if task != nil && task.Status == postgres.TaskFailed {
 						h.log.Error("image refresh follower-swap failed", "app", app, "task", taskID, "err", task.Error)
