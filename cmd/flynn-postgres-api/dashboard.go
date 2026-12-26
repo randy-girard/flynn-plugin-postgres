@@ -16,6 +16,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit/dashres"
 	"github.com/randy-girard/flynn/pkg/pluginui"
 )
 
@@ -1038,6 +1039,10 @@ func (h *handler) dashReplication(w http.ResponseWriter, r *http.Request, sess *
 		msg, err := h.dashReplicationResult(r, sess)
 		if wantsJSON(r) {
 			if err != nil {
+				if code := dashLifecycleStatus(err); code != 0 {
+					dashui.WriteJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+					return
+				}
 				writeAPIError(w, err)
 				return
 			}
@@ -1162,7 +1167,7 @@ func (h *handler) dashSettings(w http.ResponseWriter, r *http.Request, sess *das
 	}
 	insts := h.instancesFor(sess)
 	resources := h.sessionResources(sess)
-	app := dashApp(sess.AppID, sess.AppName)
+	app := dashres.App(sess.AppID, sess.AppName)
 	var b strings.Builder
 	b.WriteString(notice)
 	b.WriteString(`<div class="card"><h2>Settings</h2>`)
@@ -1220,7 +1225,7 @@ func settingsDestroyForm(ref string) string {
 }
 
 // dashSettingsResult runs the Settings Destroy (action=delete) and Detach
-// (action=detach) with the shared dashres.go rules (dashboard_lifecycle.go).
+// (action=detach) with the rules of pkg/pluginkit/dashres (dashboard_lifecycle.go).
 func (h *handler) dashSettingsResult(sess *dashui.Session, r *http.Request) (string, error) {
 	switch strings.TrimSpace(r.FormValue("action")) {
 	case "delete":
@@ -1377,7 +1382,7 @@ func (h *handler) dashReplicationResult(r *http.Request, sess *dashui.Session) (
 		}
 		return "Replication stopped. This instance was restarted as a standalone writable copy. Attach it again for a writable URL.", nil
 	case "remove":
-		if err := h.removeFollower(id); err != nil {
+		if err := h.dashRemoveFollower(sess, id, r.FormValue("confirm")); err != nil {
 			return "", err
 		}
 		return "Follower removed. Replication stopped and the replica was deleted.", nil
@@ -1541,7 +1546,7 @@ func followerActionForms(ref string, autoFailover bool) string {
 	return `<div class="row" style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:center">` +
 		`<form method="post" style="margin:0" data-confirm="` + html.EscapeString(confirm) + `"><input type="hidden" name="action" value="promote"><input type="hidden" name="instance" value="` + esc + `"><button class="primary" type="submit">Promote</button></form>` +
 		`<form method="post" style="margin:0" data-confirm="Stop replication and leave a standalone writable copy?"><input type="hidden" name="action" value="unfollow"><input type="hidden" name="instance" value="` + esc + `"><button class="danger" type="submit">Unfollow</button></form>` +
-		`<form method="post" style="margin:0" data-confirm="Remove this follower? Replication stops and the replica is deleted."><input type="hidden" name="action" value="remove"><input type="hidden" name="instance" value="` + esc + `"><button class="danger" type="submit">Remove</button></form>` +
+		`<form method="post" style="margin:0" data-confirm="Remove this follower? Replication stops and the replica is deleted."><input type="hidden" name="action" value="remove"><input type="hidden" name="instance" value="` + esc + `"><input name="confirm" required autocomplete="off" placeholder="` + esc + `" aria-label="Type ` + esc + ` to confirm"><button class="danger" type="submit">Remove</button></form>` +
 		`</div>`
 }
 

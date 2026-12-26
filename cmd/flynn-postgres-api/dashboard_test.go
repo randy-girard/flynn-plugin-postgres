@@ -632,11 +632,12 @@ func TestDashReplicationRemoveFollowerWithoutUnfollow(t *testing.T) {
 		t.Fatalf("follower removed with the primary: %v", err)
 	}
 
-	form = strings.NewReader("action=remove&instance=" + fol.App)
+	form = strings.NewReader("action=remove&instance=" + fol.App + "&confirm=" + fol.App)
 	req = httptest.NewRequest(http.MethodPost, "/dashboard/replication", form)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("X-Flynn-Dashboard-App", "shop-a")
-	req.Header.Set("X-Flynn-Dashboard-Permissions", "app:resources:write")
+	req.Header.Set("X-Flynn-Dashboard-Permissions", "app:admin")
+	req.Header.Set("X-Flynn-Access-Token", "user-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Follower removed") {

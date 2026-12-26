@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -11,10 +13,11 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit/dashres"
 )
 
 // The Settings Destroy and Detach act as the dashboard user
-// (dashUserController with the session's controller token), never with the
+// (dashres.UserController with the session's controller token), never with the
 // plugin's CONTROLLER_KEY client, and unset the attachment env on the app.
 // The handler's own client (pluginCtl) is only for lookups; every write on it
 // is recorded and any method it does not define panics.
@@ -28,7 +31,10 @@ type fakeUserCtl struct {
 	unbound     []string
 	created     []*ct.Release
 	deployed    []string
+	resources   []*ct.Resource // of every app
 }
+
+func (f *fakeUserCtl) AppResourceList(string) ([]*ct.Resource, error) { return f.resources, nil }
 
 func (f *fakeUserCtl) ProvisionResource(req *ct.ResourceReq) (*ct.Resource, error) {
 	f.mu.Lock()
@@ -113,14 +119,14 @@ func (f *fakeUserCtl) env(app string) map[string]string {
 // useUserClient makes user the controller client for the token "user-token".
 func useUserClient(t *testing.T, user *fakeUserCtl) {
 	t.Helper()
-	prev := dashUserController
-	dashUserController = func(token string) (dashResourceClient, error) {
+	prev := dashres.UserController
+	dashres.UserController = func(token string) (dashres.Client, error) {
 		if token != "user-token" {
-			return nil, errDashNoToken
+			return nil, dashres.ErrNoToken
 		}
 		return user, nil
 	}
-	t.Cleanup(func() { dashUserController = prev })
+	t.Cleanup(func() { dashres.UserController = prev })
 }
 
 // pluginCtl is the plugin's own (CONTROLLER_KEY) client: lookups answer,
@@ -137,6 +143,7 @@ type pluginCtl struct {
 func (p *pluginCtl) AppResourceList(app string) ([]*ct.Resource, error) {
 	return p.resources[app], nil
 }
+func (p *pluginCtl) ResourceList(string) ([]*ct.Resource, error) { return p.ResourceListAll() }
 func (p *pluginCtl) ResourceListAll() ([]*ct.Resource, error) {
 	seen := map[string]bool{}
 	var out []*ct.Resource
@@ -158,6 +165,8 @@ func (p *pluginCtl) GetAppRelease(app string) (*ct.Release, error) {
 	}
 	return nil, controller.ErrNotFound
 }
+func (p *pluginCtl) UpdateAppMeta(*ct.App) error       { return nil }
+func (p *pluginCtl) JobList(string) ([]*ct.Job, error) { return nil, nil }
 func (p *pluginCtl) record(s string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -378,5 +387,74 @@ func TestDashSettingsLifecycleNeedsUserToken(t *testing.T) {
 	}
 	if user.writes()+plugin.count() != 0 {
 		t.Fatalf("tokenless requests changed state: user %d plugin %v", user.writes(), plugin.writes)
+	}
+}
+
+// Remove on the Followers tab is the Destroy of a follower. One that is no
+// resource goes with the resource of its leader (NEW-69).
+func TestDashboardFollowerRemoveNeedsOwner(t *testing.T) {
+	const blueURL = "postgres://u:pw@leader.pg-blue.discoverd:5432/db"
+	for _, standby := range []bool{false, true} {
+		h, user, plugin, a := lifecycleFixture(t, "shop-a")
+		fol, _, err := h.store.Provision(postgres.ProvisionRequest{App: "shop-a", Tenant: "shop-a", Follow: a.App})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !standby {
+			res := &ct.Resource{ID: "res-f", ProviderID: "postgres", OwnerApp: "shop-a", Apps: []string{"shop-a", "shop-b"}, Env: map[string]string{
+				"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_BLUE_URL": blueURL,
+			}}
+			for app := range plugin.resources {
+				plugin.resources[app] = append(plugin.resources[app], res)
+				user.releases[app].Env["FLYNN_POSTGRES_BLUE_URL"] = blueURL
+			}
+		}
+		plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App}}
+		plugin.releases = map[string]*ct.Release{
+			a.App:   {Env: map[string]string{"FLYNN_POSTGRES": a.App, "FLYNN_POSTGRES_ROLE": "primary"}},
+			fol.App: {Env: map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_LEADER": a.App, "FLYNN_POSTGRES_ROLE": "follower"}},
+		}
+		remove := func(app, perms, confirm string) *httptest.ResponseRecorder {
+			req := settingsReq(app, perms, url.Values{"action": {"remove"}, "instance": {fol.App}, "confirm": {confirm}}, true)
+			req.URL.Path = "/dashboard/replication"
+			return serve(h, req)
+		}
+		for _, tc := range []struct {
+			app, perms, confirm string
+			code                int
+		}{
+			{"shop-b", "*", fol.App, http.StatusForbidden},
+			{"shop-a", "app:write", fol.App, http.StatusForbidden},
+			{"shop-a", "app:admin", "", http.StatusBadRequest},
+			{"shop-a", "app:admin", a.App, http.StatusBadRequest},
+		} {
+			if standby && tc.app == "shop-b" {
+				tc.code = http.StatusNotFound // it does not see the replica
+			}
+			if rec := remove(tc.app, tc.perms, tc.confirm); rec.Code != tc.code {
+				t.Errorf("standby %v: %s %s confirm %q: want %d, got %d %s", standby, tc.app, tc.perms, tc.confirm, tc.code, rec.Code, rec.Body.String())
+			}
+		}
+		if n := user.writes() + plugin.count(); n != 0 {
+			t.Fatalf("standby %v: a refused remove changed state: user %v plugin %v", standby, user.deleted, plugin.writes)
+		}
+		if rec := remove("shop-a", "app:admin", fol.App); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Follower removed") {
+			t.Fatalf("standby %v: %d %s", standby, rec.Code, rec.Body.String())
+		}
+		if standby {
+			// This handler has no image, so it only forgets the instance.
+			if _, err := h.store.Get(fol.ID); !errors.Is(err, postgres.ErrNotFound) || user.writes() != 0 {
+				t.Fatalf("standby: %v, user %v", err, user.deleted)
+			}
+			continue
+		}
+		if !slices.Equal(user.deleted, []string{"postgres|res-f"}) || plugin.count() != 0 {
+			t.Fatalf("deleted %v, plugin %v", user.deleted, plugin.writes)
+		}
+		for _, app := range []string{"shop-a", "shop-b"} {
+			if env := user.env(app); env["FLYNN_POSTGRES_BLUE_URL"] != "" || env["FLYNN_POSTGRES_AMBER_URL"] == "" {
+				t.Errorf("%s: env %v", app, env)
+			}
+		}
 	}
 }
