@@ -476,10 +476,16 @@ func (s *Store) replaceUpgradeFollower(ctx context.Context, old *Instance, prima
 		return err
 	}
 	if opts.AfterReplace != nil {
-		if err := opts.AfterReplace(old, nf); err != nil {
-			return err
-		}
+		name := old.App
+		replaceErr := opts.AfterReplace(old, nf)
 		s.syncAdoptedName(nf)
+		if replaceErr != nil {
+			if nf.App == name {
+				// nf has taken over. What failed came after that.
+				s.Forget(old.ID)
+			}
+			return replaceErr
+		}
 	} else if opts.AfterDrop != nil {
 		if err := opts.AfterDrop(old); err != nil {
 			return err

@@ -373,6 +373,38 @@ func TestUpgradeSyncsAdoptedNamesIntoStore(t *testing.T) {
 	}
 }
 
+// DATA-21 (M1): the new follower has the old one's name as soon as the hook
+// renamed them. An error after that, such as a failed delete of the old app,
+// must not leave the store with the temporary name or with two failover targets.
+func TestUpgradeSyncsAdoptedNameWhenTheOldFollowerStays(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID, AutoFailover: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+		AfterReplace: func(prev, nf *Instance) error {
+			nf.App, nf.ServiceHost = prev.App, "leader."+prev.App+".discoverd"
+			prev.App += "-retired1"
+			return errors.New("delete failed")
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "delete failed") {
+		t.Fatalf("upgrade: %v", err)
+	}
+	fols := s.AutoFailoverFollowers()
+	if len(fols) != 1 || fols[0].App != old.App || fols[0].ID == old.ID || fols[0].ServiceHost != "leader."+old.App+".discoverd" {
+		t.Fatalf("failover targets %+v, want the new follower as %s", fols, old.App)
+	}
+	if _, err := s.Get(old.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("the retired follower is still an instance: %v", err)
+	}
+}
+
 // DATA-21: the store kept the old primary, renamed <name>-retired1, as a
 // second instance of the resource, so addons:destroy could delete it in place
 // of the live one.
