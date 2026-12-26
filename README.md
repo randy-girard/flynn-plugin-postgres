@@ -322,6 +322,11 @@ and says to run `pg:upgrade` for that instance, which can still be on the image
 from before. Until a new follower has its place the old one stays what a failover
 promotes.
 
+The command follows the task in the API process that runs it (the leader of
+`postgres-plugin`), also after the switch. If that process restarts, the command
+fails, because the task was only in its memory; see below what happens to the
+switch.
+
 ### When a switch stops in the middle
 
 An upgrade, promote, failover or unfollow stores what it is about to do on the

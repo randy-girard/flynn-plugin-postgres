@@ -26,6 +26,16 @@ func pluginAPIBase() string {
 	return pluginjob.APIBase(def)
 }
 
+// pluginLeaderBase is the API process that the start and the polls of an
+// upgrade go to: only the one that started it knows the task.
+func pluginLeaderBase() string {
+	def := "http://leader.postgres-plugin.discoverd"
+	if u := strings.TrimSpace(os.Getenv("POSTGRES_PLUGIN_URL")); u != "" {
+		def = u
+	}
+	return pluginjob.LeaderAPIBase(def)
+}
+
 func runPluginTask(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: flynn-postgres-api task upgrade <resource> | create-db <resource> <database> | info <resource>")
@@ -308,7 +318,7 @@ func runUpgradeTask(target string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+target+"/upgrade", "application/json", strings.NewReader(string(body)))
+	resp, err := pluginapi.Do(nil, http.MethodPost, pluginLeaderBase()+"/databases/"+target+"/upgrade", "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
@@ -329,7 +339,7 @@ func waitForTask(id string) error {
 	deadline := time.Now().Add(postgres.DefaultUpgradeTimeout)
 	var last string
 	for time.Now().Before(deadline) {
-		resp, err := pluginapi.Do(nil, http.MethodGet, pluginAPIBase()+"/tasks/"+id, "", nil)
+		resp, err := pluginapi.Do(nil, http.MethodGet, pluginLeaderBase()+"/tasks/"+id, "", nil)
 		if err != nil {
 			return err
 		}
