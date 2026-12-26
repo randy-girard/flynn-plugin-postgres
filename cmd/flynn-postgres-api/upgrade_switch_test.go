@@ -5,7 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -341,6 +344,52 @@ func TestOtherProcessTakesTheCAOfAnUpgrade(t *testing.T) {
 	}
 	if got := mustGet(t, rig.store, leader.App).TLSCA; strings.TrimSpace(got) != want {
 		t.Fatalf("own CA %.40q", got)
+	}
+}
+
+// NEW-91: an image refresh gave the copy a CA, and another one with its new name.
+// Follows on the new primary then failed with "certificate verify failed" in both
+// processes: one had the first CA of the copy, the other one that of the old
+// primary. Neither may depend on a tick of the watch.
+func TestFollowAfterAnUpgradeVerifiesTheNewCertificate(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	other := rig.otherProcess()
+	before := *leader
+	before.TLSCA = "CA of the old primary"
+	other.store.Adopt(&before)
+	opts := rig.h.upgradeOptions(postgres.ModeLogical, "")
+	sw := opts.Switch
+	opts.Switch = func(fol, leader *postgres.Instance) error {
+		env := rig.ctl.releases[rig.ctl.current[fol.App]].Env
+		env[postgres.EnvTLSCACert], env[postgres.EnvTLSServerCert], env[postgres.EnvTLSServerKey] = "CA of the copy", "cert", "key"
+		return sw(fol, leader)
+	}
+	if _, _, err := rig.runUpgrade(leader, opts); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(rig.ctl.currentRelease(t, leader.App).Env[postgres.EnvTLSCACert])
+	if !strings.HasPrefix(want, "-----BEGIN CERTIFICATE") {
+		t.Fatalf("setup: the new primary has the CA %q", want)
+	}
+	sql := runSQL
+	t.Cleanup(func() { readerDrops.Wait(); runSQL = sql })
+	for name, h := range map[string]*handler{"the process of the upgrade": rig.h, "the other process": other} {
+		var mu sync.Mutex
+		var used []string
+		runSQL = func(connURL, query string) (string, error) {
+			if u, err := url.Parse(connURL); err == nil && u.Hostname() == "leader."+leader.App+".discoverd" {
+				ca, _ := os.ReadFile(u.Query().Get("sslrootcert"))
+				mu.Lock()
+				defer mu.Unlock()
+				used = append(used, strings.TrimSpace(string(ca)))
+			}
+			return "", errors.New("stop here")
+		}
+		call(h, http.MethodPost, "/databases", `{"app":"shop-a","follow":"`+leader.App+`"}`)
+		readerDrops.Wait() // the failed follow removes its login in the background
+		if len(used) == 0 || used[0] != want {
+			t.Errorf("%s verifies the new primary with %.60q", name, used)
+		}
 	}
 }
 
