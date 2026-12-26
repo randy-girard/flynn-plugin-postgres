@@ -52,11 +52,22 @@ func (h *handler) createBackup(w http.ResponseWriter, _ *http.Request, p httprou
 }
 
 func (h *handler) restoreBackup(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+	if stamp, ok := restoreStamp(w, r); ok {
+		h.writeBackupRestore(w, p.ByName("id"), stamp)
+	}
+}
+
+// restoreStamp is the backup a restore names, "" for the newest. A body that
+// cannot be read names none, so it is refused.
+func restoreStamp(w http.ResponseWriter, r *http.Request) (string, bool) {
 	var body struct {
 		Timestamp string `json:"timestamp"`
 	}
-	_ = decode(r, &body)
-	h.writeBackupRestore(w, p.ByName("id"), body.Timestamp)
+	if err := decode(r, &body); err != nil {
+		dashui.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return "", false
+	}
+	return strings.TrimSpace(body.Timestamp), true
 }
 
 func (h *handler) dashBackupList(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
@@ -83,11 +94,15 @@ func (h *handler) dashBackupRestore(w http.ResponseWriter, r *http.Request, sess
 		writeBackupError(w, err)
 		return
 	}
-	var body struct {
-		Timestamp string `json:"timestamp"`
+	stamp, ok := restoreStamp(w, r)
+	if !ok {
+		return
 	}
-	_ = decode(r, &body)
-	h.writeBackupRestore(w, ref, body.Timestamp)
+	if stamp == "" {
+		dashui.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "choose a backup to restore"})
+		return
+	}
+	h.writeBackupRestore(w, ref, stamp)
 }
 
 func (h *handler) backupRef(sess *dashui.Session) (string, error) {
@@ -145,7 +160,7 @@ func (h *handler) writeBackupRestore(w http.ResponseWriter, ref, timestamp strin
 		writeBackupError(w, fmt.Errorf("backup is not configured"))
 		return
 	}
-	if err := api.Restore(ref, strings.TrimSpace(timestamp)); err != nil {
+	if err := api.Restore(ref, timestamp); err != nil {
 		writeBackupError(w, err)
 		return
 	}
