@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -128,6 +129,24 @@ func CAFile(caPEM string) (string, error) {
 // unavailableCAFile is used when the CA file cannot be written, so libpq
 // fails instead of connecting unverified.
 const unavailableCAFile = "/nonexistent/flynn-postgres-ca-unavailable.pem"
+
+// ProbeURL is raw for a question to a server whose host can be gone: libpq gives up a
+// connection after 5 s. With addr (ip:port) it asks there, and still checks the
+// certificate for the host name in raw.
+func ProbeURL(raw, addr string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	q.Set("connect_timeout", "5")
+	if ip, port, err := net.SplitHostPort(addr); err == nil {
+		q.Set("hostaddr", ip)
+		u.Host = net.JoinHostPort(u.Hostname(), port)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
 
 // VerifyFullURL turns a libpq URL into sslmode=verify-full with caPEM as
 // sslrootcert: the server certificate must chain to that instance's CA and

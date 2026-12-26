@@ -21,6 +21,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
 	"github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	discoverd "github.com/randy-girard/flynn/discoverd/client"
 	"github.com/randy-girard/flynn/pkg/httphelper"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 	"github.com/randy-girard/flynn/pkg/shutdown"
@@ -75,10 +76,7 @@ func main() {
 			shutdown.Fatal(err)
 		}
 		h.client = client
-		dc := postgres.NewDiscoverdClient()
-		h.locks = pluginkit.NewLocks(switchLocks, dc)
-		h.records = postgres.NewInstanceRecords(dc)
-		h.sightings.Store = dc.Service(failoverServiceName)
+		h.useDiscoverd(postgres.NewDiscoverdClient())
 		store.NameTaken = func(name string) bool {
 			_, err := client.GetApp(name)
 			return err == nil
@@ -142,9 +140,11 @@ type handler struct {
 	replacing    sync.Map
 	releases     pluginkit.Releases
 	availability func() (string, error)
-	// work runs what the failover watch does. checks is for work that takes
-	// seconds, promotes for failovers, copies for new replicas.
+	// work runs what the failover watch does. samples is for the reads of the
+	// primaries, of which many can wait for a lost host, checks for other work that
+	// takes seconds, promotes for failovers, copies for new replicas.
 	work         instanceWork
+	samples      workSlots
 	checks       workSlots
 	promotes     workSlots
 	copies       workSlots
@@ -172,10 +172,19 @@ type handler struct {
 	adoptMu   sync.Mutex
 }
 
+// useDiscoverd gives h what the API processes share: the locks, the records of the
+// instances, and the last sightings of the primaries.
+func (h *handler) useDiscoverd(dc *discoverd.Client) {
+	h.locks = pluginkit.NewLocks(switchLocks, dc)
+	h.records = postgres.NewInstanceRecords(dc)
+	h.sightings.Store = dc.Service(failoverServiceName)
+	h.sightings.Resolve = net.DefaultResolver.LookupHost
+}
+
 func newHandler(store *postgres.Store) *handler {
 	h := &handler{
 		store: store, router: httprouter.New(),
-		checks: make(workSlots, 8), promotes: make(workSlots, 8), copies: make(workSlots, 4),
+		samples: make(workSlots, 16), checks: make(workSlots, 8), promotes: make(workSlots, 8), copies: make(workSlots, 4),
 	}
 	if store != nil {
 		store.SetLiveProgress(h.liveReplicaProgress)

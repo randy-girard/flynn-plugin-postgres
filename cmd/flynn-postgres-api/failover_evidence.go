@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -133,14 +136,39 @@ func (h *handler) now() time.Time {
 	return time.Now()
 }
 
-// lastPosition is the position of the last sighting of the primary app before it
-// stopped at stopped (pluginkit.Sightings).
-func (h *handler) lastPosition(app string, stopped time.Time, jobs []*ct.Job) (int64, error) {
-	seen, err := h.sightings.Last(app, stopped, failoverSampleMaxAge, jobs)
+// lastPosition is the position of the last sighting of the primary app, whose last
+// job ended at stopped (pluginkit.Sightings).
+func (h *handler) lastPosition(app string, jobs []*ct.Job, stopped time.Time) (int64, error) {
+	seen, err := h.sightings.Last(app, jobs, stopped, h.now(), failoverSampleMaxAge)
 	if err != nil {
 		return 0, err
 	}
 	return strconv.ParseInt(seen.Position, 10, 64)
+}
+
+// refuseRunning asks the primary leader, whose job the controller lists as down, once
+// more right before the failover stops it. It can answer again after the last look of
+// the watch.
+func (h *handler) refuseRunning(leader *postgres.Instance) error {
+	at := h.now()
+	jobs, err := h.listAppJobs(leader.App)
+	if err != nil {
+		return err
+	}
+	if occupied(jobs) {
+		return errors.New("its job runs again")
+	}
+	h.look(leader, jobs, at)
+	if _, err := h.sightings.Last(leader.App, jobs, at, h.now(), failoverSampleMaxAge); !errors.Is(err, pluginkit.ErrNoSighting) {
+		return err
+	}
+	return nil
+}
+
+func (h *handler) look(leader *postgres.Instance, jobs []*ct.Job, at time.Time) {
+	h.sightings.Look(leader.App, leader.ServiceHost+":5432", jobs, at, func(addr string) (string, error) {
+		return readPosition(postgres.ProbeURL(leader.MaintenanceURL(), addr))
+	})
 }
 
 // failoverPrimaries are the primaries of this process's auto-failover
@@ -166,29 +194,51 @@ func (h *handler) failoverPrimaries() []*postgres.Instance {
 	return out
 }
 
-// startPrimarySamples records the WAL position of every running primary that
-// has an auto-failover target, and stores the last one of a primary that does not
-// answer any more. It runs on every tick on every API process.
+// startPrimarySamples reads the WAL position of every primary that has an
+// auto-failover target, also when the controller lists it as down. The last read of a
+// tick stores what is new. It runs on every tick on every API process.
 func (h *handler) startPrimarySamples() {
+	var left atomic.Int64
+	left.Store(1)
+	done := func() {
+		if left.Add(-1) > 0 {
+			return
+		}
+		if err := h.sightings.Save(h.now()); err != nil {
+			h.logFailover("last sightings of the primaries not stored; the next check tries again", "err", err)
+		}
+	}
+	defer done()
 	for _, leader := range h.failoverPrimaries() {
-		h.work.start(context.Background(), h.checks, []string{"sample of " + leader.App}, func(*workTask) {
+		left.Add(1)
+		if !h.work.start(context.Background(), h.samples, []string{"sample of " + leader.App}, func(*workTask) {
+			defer done()
 			at := h.now()
-			jobs, err := h.listAppJobs(leader.App)
-			if err != nil {
-				return
+			if jobs, err := h.listAppJobs(leader.App); err == nil {
+				h.look(leader, jobs, at)
 			}
-			if occupied(jobs) {
-				if wal, ok := readPrimaryWAL(leader.MaintenanceURL()); ok {
-					h.sightings.Record(leader.App, pluginkit.NewSighting(strconv.FormatInt(wal, 10), at, jobs))
-					return
-				}
-			}
-			if err := h.sightings.Save(leader.App, at); err != nil {
-				h.logFailover("last sighting of a primary not stored; the next check tries again", "primary", leader.App, "err", err)
-			}
-		})
+		}) {
+			done() // the read of the last tick still runs
+		}
 	}
 }
+
+// readPosition is the WAL position of the primary at connURL. A primary that has
+// no connection for the plugin, or that starts again after a crash, runs too.
+func readPosition(connURL string) (string, error) {
+	out, err := runSQL(connURL, sqlWalBytes)
+	if err != nil {
+		if runsWithoutAnswer.MatchString(err.Error()) {
+			return "", fmt.Errorf("%w: %w", pluginkit.ErrNoPosition, err)
+		}
+		return "", err
+	}
+	wal := firstSQLLine(out)
+	_, err = strconv.ParseInt(wal, 10, 64)
+	return wal, err
+}
+
+var runsWithoutAnswer = regexp.MustCompile(`FATAL: +(too many connections|sorry, too many clients|remaining connection slots|the database system is)`)
 
 // startFailoverTick starts one watch tick and returns. Every process adopts the
 // failover targets it did not create and samples their primaries; only the
@@ -290,8 +340,11 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 // autoFailoverGrace, but only through the verified promote (DATA-03) and
 // only when fol has replayed the WAL position the primary had when it was
 // last seen running (NEW-33). With no such sighting it waits and logs once:
-// pg:promote --force is the operator's way out. An upgrade or a manual promote
-// stops the primary itself, in this or the other API process.
+// pg:promote --force is the operator's way out. A primary that still answers, or
+// from which fol still receives, runs whatever the controller says: the scheduler
+// lists the jobs of a host that it cannot reach as down. When it does not answer any
+// more, its host counts as lost (NEW-139). An upgrade or a manual promote stops the
+// primary itself, in this or the other API process.
 func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *postgres.Instance) {
 	if h == nil || h.store == nil || down == nil || fol == nil {
 		return
@@ -320,15 +373,28 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 	}
 	stopped, release := now.Add(-downFor), ""
 	if last := pluginkit.LastJob(jobs); last != nil {
-		if release = last.ReleaseID; !last.UpdatedAt.After(now) {
+		// The clock of the controller's database can be ahead.
+		if release = last.ReleaseID; last.UpdatedAt.Before(stopped) {
 			stopped = *last.UpdatedAt
 		}
 	}
 	target, ok := h.stoppedTarget(leader.App, release)
 	if !ok {
-		if target, err = h.lastPosition(leader.App, stopped, jobs); err != nil {
-			if down.firstNote(fol.ID, "no sighting: "+err.Error()) {
+		target, err = h.lastPosition(leader.App, jobs, stopped)
+		switch {
+		case errors.Is(err, pluginkit.ErrRunsOn):
+			if down.firstNote(fol.ID, "runs on") {
+				h.logFailover("failover target not promoted: "+primaryRunsOn, "primary", leader.App, "target", fol.App)
+			}
+			return
+		case errors.Is(err, pluginkit.ErrNoSighting):
+			if down.firstNote(fol.ID, "no sighting") {
 				h.logFailover("failover target not promoted: no clean stop is recorded, and no sighting of the running primary within "+failoverSampleMaxAge.String()+" of its stop; run pg:promote --force to promote anyway", "primary", leader.App, "target", fol.App, "err", err)
+			}
+			return
+		case err != nil:
+			if down.firstNote(fol.ID, "unknown") {
+				h.logFailover("failover target not promoted yet: the last sighting of the primary cannot be read; the next check tries again", "primary", leader.App, "target", fol.App, "err", err)
 			}
 			return
 		}
@@ -361,6 +427,10 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 	}
 }
 
+// primaryRunsOn is said of a primary whose job the controller lists as down. A forced
+// promote would make a second one.
+const primaryRunsOn = "the primary still runs, and the controller lists its job as down; look at flynn-host on its host"
+
 // stoppedTarget is the position that a follower must have replayed to have
 // every write of a primary that shut down cleanly on release, for example
 // because its host was drained. It is known also when no API process saw it.
@@ -385,6 +455,13 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 	}
 	if !recovering {
 		return true, "follower not in recovery"
+	}
+	if out, err := runSQL(fol.MaintenanceURL(), sqlReceivers); err != nil {
+		return true, "follower not answering"
+	} else if strings.TrimSpace(out) != "0" {
+		// A connection to a host without power ends after 60 s at most
+		// (wal_receiver_timeout).
+		return true, "still connected to the primary, so that can run"
 	}
 	out, err := runSQL(fol.MaintenanceURL(), sqlReceiveReplay)
 	if err != nil {

@@ -18,7 +18,15 @@ func (l *jobHistory) start(id, release string) {
 	l.jobs = append(l.jobs, &ct.Job{UUID: id, ReleaseID: release, State: ct.JobStateUp})
 }
 
+// end is an end of the last job that the controller saw, and lose one that it did not
+// see: it gave up the host.
 func (l *jobHistory) end(at time.Time) {
+	status := int32(1)
+	l.lose(at)
+	l.jobs[len(l.jobs)-1].ExitStatus = &status
+}
+
+func (l *jobHistory) lose(at time.Time) {
 	last := l.jobs[len(l.jobs)-1]
 	last.State, last.UpdatedAt = ct.JobStateDown, &at
 }
@@ -165,11 +173,12 @@ func TestFailoverRefusesOldPersistedSighting(t *testing.T) {
 	}
 }
 
-// Nothing is written while the primary runs, and once in each outage.
-func TestSightingIsStoredOncePerOutage(t *testing.T) {
+// The processes share the writes while the primary runs, and each writes at most once
+// in an outage.
+func TestSightingsAreStoredRarely(t *testing.T) {
 	o := newOutage(t)
 	two := o.restart()
-	both := func(d time.Duration, want int) {
+	both := func(d time.Duration, least, most int) {
 		t.Helper()
 		before := o.discoverd.MetaWrites()
 		for end := o.now.Add(d); o.now.Before(end); {
@@ -177,11 +186,37 @@ func TestSightingIsStoredOncePerOutage(t *testing.T) {
 			o.now = o.now.Add(-autoFailoverTick)
 			o.ticks(o.h, false, autoFailoverTick)
 		}
-		if n := o.discoverd.MetaWrites() - before; n != want {
-			t.Errorf("%d writes, want %d", n, want)
+		if n := o.discoverd.MetaWrites() - before; n < least || n > most {
+			t.Errorf("%d writes, want %d to %d", n, least, most)
 		}
 	}
-	both(4*autoFailoverTick, 0)
+	both(2*time.Minute, 4, 6)
 	o.kill()
-	both(4*autoFailoverTick, 1)
+	both(20*time.Second, 1, 2)
+	both(10*time.Minute, 0, 0)
+}
+
+// Without the store the sightings of a process end with it, and without the addresses a
+// primary that discoverd lost counts as gone.
+func TestProcessesShareTheSightings(t *testing.T) {
+	h := newHandler(postgres.NewStore())
+	h.useDiscoverd(postgres.NewDiscoverdClient())
+	if h.sightings.Store == nil || h.sightings.Resolve == nil || h.locks == nil || h.records == nil {
+		t.Errorf("sightings %+v, locks %v, records %v", &h.sightings, h.locks, h.records)
+	}
+}
+
+// The clock of the controller's database is ahead. The primary cannot have stopped
+// later than the watch saw it down.
+func TestFailoverWhenTheDatabaseClockIsAhead(t *testing.T) {
+	for _, ahead := range []time.Duration{28 * time.Second, time.Minute} {
+		o := newOutage(t)
+		o.ticks(o.h, true, 3*autoFailoverTick)
+		killPrimary(o.promoteRig, o.leader)
+		o.primary.end(o.now.Add(ahead))
+		o.ticks(o.h, true, autoFailoverGrace+2*autoFailoverTick)
+		if !o.promoted() {
+			t.Errorf("%s ahead: not promoted; ops %v", ahead, o.ops)
+		}
+	}
 }

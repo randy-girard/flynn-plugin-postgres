@@ -219,19 +219,38 @@ must have replayed one of these positions:
 
 - the shutdown checkpoint, when the primary recorded a clean stop (for example
   a drained host). Nothing acknowledged is lost;
-- else the WAL position the watch read when it last saw the primary running.
-  Both API processes read it every 5 seconds (each keeps its own, so the
-  process that takes the failover lease after the holder died has one). When the
-  primary does not answer any more, they store the last one in discoverd (the
-  metadata of the service `postgres-failover`, one write in an outage), so a
-  process that starts later, for example after `plugin:update`, has it too. A
-  sighting older than 30 seconds before the primary job stopped does not count,
-  and a stored one does not count either when another job of the primary ran
-  after it. Replication is asynchronous, so writes after that sighting can be
+- else the WAL position that an API process read last, at most 30 seconds before
+  the primary stopped. Both processes read it every 5 seconds. They store it in
+  discoverd (the metadata of the service `postgres-failover`, one write for all
+  primaries) about every 20 seconds while the primary runs, and each process once
+  more when it gets no answer. So a process that starts later has it too, for
+  example after `plugin:update`, or when the host of the primary took both
+  processes with it. A stored one does not count when another job of the primary
+  ran after it. Replication is asynchronous, so writes after that position can be
   lost: normally those of the last seconds, at most of the last 30.
 
-A follower that is behind, or neither position (no API process saw the primary
-run shortly before it stopped, or all of them ended with it), leaves everything
+When the controller saw the job of the primary end, it knows when the primary
+stopped. It does not when it gave up the host, because the power is off or
+`flynn-host` does not answer. It lists the jobs of such a host as down after 15 to
+131 seconds, and the primary can still run there. So the plugin goes on to ask the
+primary itself, by its name and at its last address:
+
+- While it answers one of the API processes, nothing is promoted, and the log says
+  `the primary still runs, and the controller lists its job as down`. Look at
+  `flynn-host` on that host. Do not force a promote.
+- When it answers none of them, it counts as stopped at the first question without
+  an answer. When both processes ended with the host, the next one must ask within
+  4 minutes after the stored position. The follower must have lost its connection to
+  the primary too. After a power failure it can take 60 seconds until it notices
+  (`wal_receiver_timeout`). Right before the failover stops the primary, the plugin
+  asks it once more.
+
+A host that is cut off from the plugin, from discoverd and from the follower looks
+the same as one without power. If apps still reach the primary there, what they write
+from then on is not on the promoted follower. The old primary is stopped when its
+host is back, and keeps its data.
+
+A follower that is behind, or neither position, leaves everything
 as it is and is logged once; promote by hand with `pg:promote --force`. Each check also loads the auto-failover
 followers and platform replicas from the controller, so the lease holder
 promotes a follower the other process created. A follower of a primary with
@@ -366,7 +385,8 @@ first switch goes to its successor.
 | `did not shut down cleanly in time` | The primary was killed before its shutdown checkpoint (it has 17 seconds for that), so its last writes may be only on its volume. It was started again. Retry when it writes less. `pg:promote --force` accepts the loss |
 | The event **Switch not finished**, or `event#switch-unfinished` in the log | The new primary serves, but apps can still be on the old one. Fix the reason and run the command that it names |
 | `the old primary is not back` | The copy is kept. Start the old primary (`flynn -a <name> ps`, `flynn -a <name> log`). Do not delete the copy before that: it can be the only one that starts |
-| `failover target not promoted` in the plugin log | Bring the primary's host back. If it is lost: `pg:promote --force <follower>` |
+| `failover target not promoted: the primary still runs` in the plugin log | Repair `flynn-host` on the primary's host. Do not force a promote: the apps still write to the old primary |
+| `failover target not promoted` with another reason | Bring the primary's host back. If it is lost: `pg:promote --force <follower>` |
 
 A replica that already ran as a primary when its promotion was undone has WAL of
 its own. It gets `FLYNN_POSTGRES_RESEED` in its release and copies the primary

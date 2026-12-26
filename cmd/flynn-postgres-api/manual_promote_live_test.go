@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -42,6 +44,8 @@ type pgNode struct {
 	severed bool
 	// full: the tenants use every connection.
 	full bool
+	// unnamed: discoverd does not have the node. It still runs at its address.
+	unnamed bool
 }
 
 // shutdownWAL is what a primary writes while it shuts down.
@@ -68,6 +72,16 @@ type promoteRig struct {
 func (r *promoteRig) connect(h *handler, addr string) {
 	h.records = r.records
 	h.sightings.Store = r.discoverd.Meta(failoverServiceName)
+	h.sightings.Resolve = func(_ context.Context, host string) ([]string, error) {
+		return []string{"ip-of-" + host}, nil
+	}
+	h.sightings.Dial = func(_ context.Context, _, addr string) (net.Conn, error) {
+		if app, _ := r.at(postgres.ProbeURL("postgres://name/", addr)); app == "" || !r.node(app).up || r.node(app).unreadable {
+			return nil, errors.New("no route to host")
+		}
+		c, _ := net.Pipe()
+		return c, nil
+	}
 	h.locks = pluginkit.NewLocksWith(switchLocks, r.discoverd, addr, 200*time.Millisecond, time.Millisecond)
 }
 
@@ -149,6 +163,30 @@ func (r *promoteRig) node(app string) *pgNode {
 		r.nodes[app] = n
 	}
 	return n
+}
+
+// at is the app that a connection to connURL reaches, or "". The address of a
+// server is "ip-of-" and its host name.
+func (r *promoteRig) at(connURL string) (app string, byName bool) {
+	u, err := url.Parse(connURL)
+	if err != nil {
+		return "", false
+	}
+	host, byAddr := strings.CutPrefix(u.Query().Get("hostaddr"), "ip-of-")
+	if !byAddr {
+		host = u.Hostname()
+	}
+	return r.ctl.serving(strings.TrimSuffix(strings.TrimPrefix(host, "leader."), ".discoverd")), !byAddr
+}
+
+// receives is whether the standby app has a connection to its primary.
+func (r *promoteRig) receives(app string) bool {
+	rel, err := r.ctl.GetAppRelease(app)
+	if err != nil || r.node(app).severed {
+		return false
+	}
+	primary := r.ctl.serving(rel.Env["FLYNN_POSTGRES_LEADER"])
+	return primary != "" && r.node(primary).up
 }
 
 func (r *promoteRig) opsWith(prefix string) []string {
@@ -631,11 +669,11 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	stopRecordWait, recordTimeout, settleBackWait = 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond
 	waitInstanceReady = func(string, time.Duration) error { return nil }
 	runSQL = func(connURL, query string) (string, error) {
-		app := rig.ctl.serving(appFromURL(connURL))
-		if app == "" {
+		app, byName := rig.at(connURL)
+		if app == "" || byName && rig.node(app).unnamed {
 			return "", errors.New("no such host")
 		}
-		n := rig.node(app)
+		n, receives := rig.node(app), query == sqlReceivers && rig.receives(app)
 		rig.mu.Lock()
 		defer rig.mu.Unlock()
 		if !n.up || n.unreadable {
@@ -657,6 +695,11 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 				return "1|" + strconv.FormatInt(n.replay, 10), nil
 			}
 			return "0|" + strconv.FormatInt(n.replay, 10), nil
+		case sqlReceivers:
+			if receives {
+				return "1", nil
+			}
+			return "0", nil
 		case sqlReceiveReplay:
 			rig.ops = append(rig.ops, "sql "+app+" receive")
 			return strconv.FormatInt(n.replay, 10) + "|" + strconv.FormatInt(n.replay, 10), nil

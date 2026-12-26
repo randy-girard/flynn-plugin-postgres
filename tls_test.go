@@ -65,6 +65,19 @@ func TestMaintenanceURLVerifiesInstanceCA(t *testing.T) {
 	}
 }
 
+func TestProbeURLKeepsTheNameForTheCertificate(t *testing.T) {
+	raw := "postgres://app:pw@leader.postgresql-a-00001.discoverd:5432/db?sslmode=verify-full"
+	for addr, hostaddr := range map[string]string{"10.1.0.7:5432": "10.1.0.7", "": ""} {
+		u, err := url.Parse(ProbeURL(raw, addr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q := u.Query(); u.Host != "leader.postgresql-a-00001.discoverd:5432" || q.Get("hostaddr") != hostaddr || q.Has("hostaddr") != (addr != "") || q.Get("connect_timeout") != "5" || q.Get("sslmode") != "verify-full" || u.User.String() != "app:pw" || u.Path != "/db" {
+			t.Errorf("at %q: %s", addr, u)
+		}
+	}
+}
+
 func TestInstanceFromEnvCarriesTLSCA(t *testing.T) {
 	inst := InstanceFromEnv("id", "postgresql-oak-10000", map[string]string{
 		"FLYNN_POSTGRES":    "postgresql-oak-10000",

@@ -72,8 +72,11 @@ func stubPromotable(t *testing.T) {
 	readBasebackupActive = func(string) (bool, bool) { return false, true }
 	prevSQL := runSQL
 	runSQL = func(_, query string) (string, error) {
-		if query == sqlReceiveReplay {
+		switch query {
+		case sqlReceiveReplay:
 			return "10|10", nil
+		case sqlReceivers:
+			return "0", nil
 		}
 		return "", nil
 	}

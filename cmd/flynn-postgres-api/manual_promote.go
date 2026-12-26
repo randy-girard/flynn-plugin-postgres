@@ -28,6 +28,9 @@ var (
 
 const (
 	sqlReceiveReplay = `SELECT COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '0/0'),0), COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'),0)`
+	// sqlReceivers counts the connections of a standby to its primary: 1 or 0. One
+	// that it cannot make does not count.
+	sqlReceivers = `SELECT count(*) FROM pg_stat_wal_receiver`
 	// sqlWriteProbe fails on a standby and in a read-only transaction. A
 	// temp table touches no tenant table and is dropped at commit.
 	sqlWriteProbe = `CREATE TEMP TABLE flynn_write_probe (id int) ON COMMIT DROP; INSERT INTO flynn_write_probe VALUES (1)`
@@ -197,6 +200,11 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		return nil, fmt.Errorf("promote of %s: %w; nothing was changed", fol.App, err)
 	}
 	sw.promoted = promotedCopy(fol, leader, failover)
+	if opts.PrimaryDown {
+		if err := h.refuseRunning(leader); err != nil {
+			return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
+		}
+	}
 	kept, err := h.runSwitch(sw)
 	if err != nil {
 		return nil, err

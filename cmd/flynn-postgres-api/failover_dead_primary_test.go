@@ -138,12 +138,15 @@ func TestAutoFailoverDoesNotPromoteWhenDeposedStampFails(t *testing.T) {
 
 func TestFailoverTickSamplesPrimaryOnEveryProcess(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, true)
-	now := time.Now()
+	start := time.Now()
+	now := start
 	rig.h.clock = func() time.Time { return now }
+	// The primary can write on while it is read, so a sighting is from before that.
+	rig.h.jobs = func(app string) ([]*ct.Job, error) { now = now.Add(time.Second); return rig.ctl.JobList(app) }
 	rig.h.failoverTick(newFailoverDowntime(), false)
 	sample, ok := rig.h.sightings.Own(leader.App)
-	if !ok || sample.Position != "5000" || !sample.At.Equal(now) {
-		t.Fatalf("sample %+v ok %v, want WAL 5000 at %v", sample, ok, now)
+	if !ok || sample.Position != "5000" || !sample.At.Equal(start) || now.Equal(start) {
+		t.Fatalf("sample %+v ok %v, want WAL 5000 at %v", sample, ok, start)
 	}
 	if got, _ := rig.store.Get(fol.ID); got.Role != postgres.RoleFollower {
 		t.Fatalf("a process that is not the lease holder acted: %s", got.Role)
