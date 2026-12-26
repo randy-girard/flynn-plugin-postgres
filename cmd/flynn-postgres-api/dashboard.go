@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/julienschmidt/httprouter"
@@ -1741,7 +1740,8 @@ func dashAddFollowerFields(primaries []*postgres.Instance, auto bool) string {
 }
 
 func dashProgressScript(appID string) string {
-	topic := "app:" + strings.TrimSpace(appID) + "/progress"
+	// Unlike strconv.Quote, this leaves no "</script>" in the page.
+	topic, _ := json.Marshal("app:" + strings.TrimSpace(appID) + "/progress")
 	return `<script>
 (function(){
   async function tick(){
@@ -1767,7 +1767,7 @@ func dashProgressScript(appID string) string {
     } catch(e) {}
   }
   tick();
-  var topic = ` + strconv.Quote(topic) + `;
+  var topic = ` + string(topic) + `;
   var s = document.createElement('script');
   s.src = '/api/live.js';
   s.onload = function(){

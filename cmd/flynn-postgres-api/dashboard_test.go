@@ -322,6 +322,24 @@ func TestOverviewDoesNotSayTLSIsRequired(t *testing.T) {
 	}
 }
 
+func TestCardDoesNotSayTLSIsRequired(t *testing.T) {
+	t.Setenv("DASHBOARD_SSO_OPTIONAL", "1")
+	req := httptest.NewRequest(http.MethodGet, "/dashboard/card", nil)
+	req.Header.Set("X-Flynn-Dashboard-App", "shop-a")
+	rec := httptest.NewRecorder()
+	newHandler(postgres.NewStore()).ServeHTTP(rec, req)
+	var card struct{ Details map[string]string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil || card.Details["tls"] != "on" {
+		t.Fatalf("%d %s (%v)", rec.Code, rec.Body, err)
+	}
+}
+
+func TestProgressScriptKeepsTheAppIDInItsString(t *testing.T) {
+	if s := dashProgressScript(`x"</script><script>pwned()</script>`); strings.Count(s, "</script>") != 1 || strings.Contains(s, `x"`) {
+		t.Fatal(s)
+	}
+}
+
 // DATA-35: a name in a handler attribute is script once the browser has decoded
 // the attribute.
 func TestDashFormsAskWithoutInlineScript(t *testing.T) {
@@ -857,6 +875,14 @@ func TestDashBackupDumpEndpoint(t *testing.T) {
 		t.Fatalf("backup %d %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
+	for _, want := range []string{
+		"if(!selected){ out.textContent='Choose a listed backup.'; return; }",
+		"if(!confirm('Restore '+selected+'? This replaces those databases.')) return;",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("the restore button misses %q", want)
+		}
+	}
 	if !strings.Contains(body, "Back up now") || !strings.Contains(body, "Restore selected") || strings.Contains(body, "Download dump") || strings.Contains(body, "<textarea") || strings.Contains(body, `type="file"`) {
 		t.Fatalf("backup page: %s", body)
 	}

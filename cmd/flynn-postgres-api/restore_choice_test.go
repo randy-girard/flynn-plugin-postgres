@@ -43,6 +43,7 @@ func TestRestoreNeedsAChosenBackup(t *testing.T) {
 		{page, `{"timestamp":"20261111T120000Z"}`, []string{"20261111T120000Z"}},
 		{cli, `{"timestamp":"20261111T1`, nil},
 		{cli, `timestamp=20261111T120000Z`, nil},
+		{cli, ``, []string{""}},
 		{cli, `{}`, []string{""}},
 		{cli, `{"timestamp":"20261111T120000Z"}`, []string{"20261111T120000Z"}},
 	} {

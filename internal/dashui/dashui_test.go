@@ -206,12 +206,19 @@ func TestResolveMetricsEnvCopiesDashboardSecret(t *testing.T) {
 	}
 }
 
-// The app asks the question of a form itself; this is for a page without it.
+// The app asks the question of a form itself, and a dashboard of today lets a
+// page that is opened itself send no form. This is for older dashboards. No Go
+// test can run it, so a change here needs a look in a browser.
 func TestWriteHTMLAsksBeforeAForm(t *testing.T) {
 	rec := httptest.NewRecorder()
 	WriteHTML(rec, nil, "Overview", `<form data-confirm="Sure?"></form>`)
-	if page := rec.Body.String(); !strings.Contains(page, `getAttribute("data-confirm")`) {
-		t.Fatal("no handler for data-confirm")
+	if page := rec.Body.String(); !strings.Contains(page, `
+  document.addEventListener("submit", function(e){
+    var q=(e.submitter&&e.submitter.getAttribute("data-confirm"))||e.target.getAttribute("data-confirm");
+    if(q&&!window.confirm(q)) e.preventDefault();
+  });
+`) {
+		t.Fatal("the handler for data-confirm changed")
 	}
 }
 
