@@ -7,6 +7,7 @@ import (
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"html"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -370,11 +371,7 @@ func writeDash(w http.ResponseWriter, sess *dashui.Session, title, body string) 
 
 func (h *handler) dashOverview(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
 	insts := h.instancesFor(sess)
-	apps := make([]string, 0, len(insts))
-	for _, inst := range insts {
-		apps = append(apps, inst.App)
-	}
-	writeDash(w, sess, "Postgres", h.images().HTML("pg", apps...)+overviewHTML(insts))
+	writeDash(w, sess, "Postgres", h.images().HTML("pg", instanceApps(insts)...)+overviewHTML(insts))
 }
 
 func (h *handler) dashMetrics(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
@@ -404,6 +401,13 @@ func (h *handler) dashDiagnostics(w http.ResponseWriter, _ *http.Request, sess *
 	dashui.WriteJSON(w, http.StatusOK, h.diagnosticsFor(sess))
 }
 
+func instanceApps(insts []*postgres.Instance) (apps []string) {
+	for _, inst := range insts {
+		apps = append(apps, inst.App)
+	}
+	return apps
+}
+
 func (h *handler) dashCard(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
 	insts := h.instancesFor(sess)
 	status := "empty"
@@ -419,12 +423,14 @@ func (h *handler) dashCard(w http.ResponseWriter, _ *http.Request, sess *dashui.
 			}
 		}
 	}
+	details := mergeDetails(map[string]string{"tls": "on", "nodes": "1"}, postgres.EngineCardDetails(insts))
+	maps.Copy(details, h.images().Card("pg", instanceApps(insts)...))
 	dashui.WriteJSON(w, 200, dashui.Card{
 		Status:   status,
 		Attached: len(insts) > 0,
 		Summary:  summary,
 		EnvCount: envCount(insts, sess.AppID, sess.AppName),
-		Details:  mergeDetails(map[string]string{"tls": "on", "nodes": "1"}, postgres.EngineCardDetails(insts)),
+		Details:  details,
 	})
 }
 

@@ -49,5 +49,9 @@ func TestTheImageOfAResourceIsShown(t *testing.T) {
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("add-on page of %s: %d, want %q in %s", app, rec.Code, want, rec.Body)
 		}
+		req.URL.Path = "/dashboard/card"
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		c.CheckCard(t, app, "pg", rec.Body.String())
 	}
 }
