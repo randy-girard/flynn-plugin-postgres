@@ -22,6 +22,8 @@ run_native() {
   fi
   echo "==> release notes"
   "${ROOT}/script/test-release-notes.sh"
+  echo "==> CI token permissions"
+  "${ROOT}/script/test-ci-permissions.sh"
   COVER_DIR="${COVERAGE_DIR:-${ROOT}/coverage}"
   mkdir -p "${COVER_DIR}"
   echo "==> go test ./..."
