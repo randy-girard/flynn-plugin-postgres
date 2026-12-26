@@ -71,8 +71,8 @@ awk '
   job == "coverage-badge" { next }
   /^      - / || /^  [^[:space:]#]/ { flush() }
   /^[[:space:]]*#/ { next }
-  # toJSON(github) has the token too. Expressions ignore case.
-  tolower($0) ~ /secrets|github[[:space:]]*(\.[[:space:]]*token|\[)|tojson\([[:space:]]*github[[:space:]]*\)/ { token = 1 }
+  # toJSON(github) and github.* have the token too. Expressions ignore case.
+  tolower($0) ~ /secrets|github[[:space:]]*(\.[[:space:]]*(token|\*)|\[)|tojson\([[:space:]]*github[[:space:]]*\)/ { token = 1 }
   /^[[:space:]]+(- )?run:/ {
     runs++
     if ($0 ~ /run:[[:space:]]*go mod download[[:space:]]*$/) download = 1
@@ -108,6 +108,8 @@ if [[ $# -eq 0 ]]; then
         env: { T: "${{ toJson( github ) }}" }
         env: { T: "${{ GitHub.Token }}" }
         env: { T: "${{ github['token'] }}" }
+        env: { T: "${{ join(github.*, ' ') }}" }
+        env: { T: "${{ toJSON(github . *) }}" }
 LINES
 fi
 
