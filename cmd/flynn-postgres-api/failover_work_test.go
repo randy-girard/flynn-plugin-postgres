@@ -82,7 +82,7 @@ func noReaper(h *handler) { h.lastReap.Store(1 << 62) }
 
 func holdLease(h *handler) (tick func(), lose func()) {
 	term := newFailoverTerm()
-	return func() { h.startFailoverTick(term) }, term.end
+	return func() { h.sampleFailoverPrimaries(); h.startFailoverTick(term) }, term.end
 }
 
 func termWith(down *failoverDowntime) *failoverTerm {
@@ -97,13 +97,16 @@ func (h *handler) failoverTick(down *failoverDowntime, isLeader bool) {
 		term = termWith(down)
 	}
 	noReaper(h)
+	h.sampleFailoverPrimaries()
 	h.startFailoverTick(term)
 	waitForWork(h)
 }
 
+// sampleFailoverPrimaries is what samplePrimaries does in each tick.
 func (h *handler) sampleFailoverPrimaries() {
-	h.startPrimarySamples()
-	waitForWork(h)
+	if err := h.sightings.Sample(h.sampled, h.now); err != nil {
+		h.samplesNotStored(err)
+	}
 }
 
 func (h *handler) reconcileAutoFailover(down *failoverDowntime) {
@@ -355,8 +358,8 @@ func TestRunSQLHasDeadline(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("no error")
+		if !errors.Is(err, context.DeadlineExceeded) { // Look counts it as a server that hangs
+			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("psql runs without a deadline")

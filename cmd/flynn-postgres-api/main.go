@@ -140,11 +140,9 @@ type handler struct {
 	replacing    sync.Map
 	releases     pluginkit.Releases
 	availability func() (string, error)
-	// work runs what the failover watch does. samples is for the reads of the
-	// primaries, of which many can wait for a lost host, checks for other work that
-	// takes seconds, promotes for failovers, copies for new replicas.
+	// work runs what the failover watch does. checks is for work that takes
+	// seconds, promotes for failovers, copies for new replicas.
 	work         instanceWork
-	samples      workSlots
 	checks       workSlots
 	promotes     workSlots
 	copies       workSlots
@@ -185,7 +183,7 @@ func (h *handler) useDiscoverd(dc *discoverd.Client) {
 func newHandler(store *postgres.Store) *handler {
 	h := &handler{
 		store: store, router: httprouter.New(),
-		samples: make(workSlots, 16), checks: make(workSlots, 8), promotes: make(workSlots, 8), copies: make(workSlots, 4),
+		checks: make(workSlots, 8), promotes: make(workSlots, 8), copies: make(workSlots, 4),
 	}
 	if store != nil {
 		store.SetLiveProgress(h.liveReplicaProgress)

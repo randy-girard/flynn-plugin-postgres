@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -218,31 +217,28 @@ func (h *handler) failoverPrimaries() []*postgres.Instance {
 	return out
 }
 
-// startPrimarySamples reads the WAL position of every primary that has an
-// auto-failover target, also when the controller lists it as down. The last read of a
-// tick stores what is new. It runs on every tick on every API process.
-func (h *handler) startPrimarySamples() {
-	var left atomic.Int64
-	left.Store(1)
-	done := func() {
-		if left.Add(-1) > 0 {
-			return
-		}
-		if err := h.sightings.Save(h.now()); err != nil {
-			h.logFailover("last sightings of the primaries not stored; the next check tries again", "err", err)
-		}
-	}
-	defer done()
+// samplePrimaries reads the WAL position of every primary that has an auto-failover
+// target, also when the controller lists it as down, and stores what is new, until ctx
+// ends. Every API process does, because any of them can get the lease next. It waits for
+// no tick of the watch: those ask the controller, which can hang after the loss of the
+// host that ran its database, for longer than a position may be old.
+func (h *handler) samplePrimaries(ctx context.Context, every time.Duration) {
+	h.sightings.SampleEvery(ctx, every, h.sampled, h.now, h.samplesNotStored)
+}
+
+func (h *handler) samplesNotStored(err error) {
+	h.logFailover("last sightings of the primaries not stored; the next check tries again", "err", err)
+}
+
+func (h *handler) sampled() (out []pluginkit.Primary) {
 	for _, leader := range h.failoverPrimaries() {
-		left.Add(1)
-		if !h.work.start(context.Background(), h.samples, []string{"sample of " + leader.App}, func(*workTask) {
-			defer done()
-			list := func() ([]*ct.Job, error) { return h.listAppJobs(leader.App) }
-			h.sightings.Watch(leader.App, leader.ServiceHost+":5432", list, h.now, readsPosition(leader))
-		}) {
-			done() // the read of the last tick still runs
-		}
+		out = append(out, pluginkit.Primary{
+			App: leader.App, Endpoint: leader.ServiceHost + ":5432",
+			Jobs: func() ([]*ct.Job, error) { return h.listAppJobs(leader.App) },
+			Read: readsPosition(leader),
+		})
 	}
+	return out
 }
 
 // readPosition is the WAL position of the primary at connURL. A primary that has
@@ -267,25 +263,15 @@ func readPosition(connURL string) (string, error) {
 var runsWithoutAnswer = regexp.MustCompile(`FATAL: +(too many connections|sorry, too many clients|remaining connection slots|the database system is)`)
 
 // startFailoverTick starts one watch tick and returns. Every process adopts the
-// failover targets it did not create and samples their primaries; only the
-// lease holder acts (term is nil in the others). The next tick starts nothing
-// for an instance whose work still runs.
+// failover targets it did not create; only the lease holder acts (term is nil in the
+// others). The next tick starts nothing for an instance whose work still runs.
 func (h *handler) startFailoverTick(term *failoverTerm) {
 	if h == nil || h.store == nil {
 		return
 	}
 	h.work.start(context.Background(), h.checks, []string{"tick"}, func(*workTask) {
-		// The primaries come first: the controller can hang, for example after the
-		// loss of the host that ran its database.
-		known := len(h.failoverPrimaries()) > 0
-		if known {
-			h.startPrimarySamples()
-		}
 		if h.client != nil {
 			h.adoptFailoverTargets(h.client)
-		}
-		if !known {
-			h.startPrimarySamples()
 		}
 		if term != nil && term.ctx.Err() == nil {
 			h.startFailoverWork(term)

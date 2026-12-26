@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/inconshreveable/log15"
 	"github.com/randy-girard/flynn-plugin-postgres"
+	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
 	ct "github.com/randy-girard/flynn/controller/types"
 	discoverd "github.com/randy-girard/flynn/discoverd/client"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
@@ -424,5 +426,122 @@ func TestAFailoverChecksTheFollowerUnderTheLock(t *testing.T) {
 	_, err := o.h.promoteFollower(o.fol.ID, promoteOptions{PrimaryDown: true, Target: 1 << 60})
 	if err == nil || !strings.Contains(err.Error(), "behind") || o.promoted() || len(o.opsWith("scale ")) != 0 {
 		t.Errorf("%v; ops %v", err, o.ops)
+	}
+}
+
+// both runs the watch of the lease holder and the one of two for d. When cut is set only
+// two reaches the primary, not the lease holder nor the follower.
+func (o *outage) both(two *handler, down *failoverDowntime, d time.Duration, cut bool) {
+	p := o.node(o.leader.App)
+	for end := o.now.Add(d); o.now.Before(end); o.now = o.now.Add(autoFailoverTick) {
+		two.failoverTick(newFailoverDowntime(), false)
+		p.unreadable = cut
+		o.h.failoverTick(down, true)
+		p.unreadable = false
+	}
+}
+
+// The other API process still gets answers from the primary, and nobody else does. No
+// second primary starts, also when the controller does not list the jobs for that
+// process, and whatever its clock says.
+func TestNoFailoverWhileTheOtherProcessReadsThePrimary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		unlisted bool
+		ahead    time.Duration
+	}{
+		"nothing else is wrong":                  {},
+		"the controller does not list for it":    {unlisted: true},
+		"its clock is ahead":                     {ahead: 30 * time.Second},
+		"its clock is behind":                    {ahead: -time.Minute},
+		"its clock is ahead, and it is unlisted": {unlisted: true, ahead: time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := newOutage(t)
+			two, down := o.restart(), newFailoverDowntime()
+			two.clock = func() time.Time { return o.now.Add(tc.ahead) }
+			o.both(two, down, time.Minute, false)
+			o.node(o.fol.App).severed = true
+			o.node(o.fol.App).replay = o.node(o.leader.App).wal
+			if tc.unlisted {
+				two.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("too late") }
+			}
+			o.both(two, down, 20*time.Second, true)
+			o.giveUp()
+			o.node(o.leader.App).wal += 5000
+			o.both(two, down, 5*time.Minute, true)
+			if o.promoted() {
+				t.Errorf("promoted; ops %v", o.ops)
+			}
+		})
+	}
+}
+
+// The host dies in the part of a tick after the samples, and the controller hangs with
+// it for as long as a position may be old. The samples go on, so the failover comes.
+func TestAFailoverAfterATickThatHung(t *testing.T) {
+	o := newOutage(t)
+	two, down := o.restart(), newFailoverDowntime()
+	o.both(two, down, time.Minute, false)
+	jobs, other, availability := o.h.jobs, two.jobs, o.h.availability
+	hung := false
+	o.h.availability = func() (string, error) {
+		if hung {
+			return availability()
+		}
+		hung = true
+		killPrimary(o.promoteRig, o.leader)
+		o.h.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("timeout") }
+		two.jobs = o.h.jobs
+		for range int(autoFailoverGrace / autoFailoverTick) {
+			o.now = o.now.Add(autoFailoverTick)
+			o.h.sampleFailoverPrimaries() // it does not wait for this tick
+			two.failoverTick(newFailoverDowntime(), false)
+		}
+		return "", errors.New("timeout")
+	}
+	o.both(two, down, autoFailoverTick, false)
+	o.h.jobs, two.jobs = jobs, other
+	o.giveUp()
+	o.both(two, down, 3*time.Minute, false)
+	if !hung || !o.promoted() {
+		seen, _ := o.h.sightings.Own(o.leader.App)
+		t.Errorf("hung %v, not promoted; %+v", hung, seen)
+	}
+}
+
+// The samples need no tick of the watch and no controller.
+func TestSamplesDoNotWaitForTheWatch(t *testing.T) {
+	o := newOutage(t)
+	o.h.sightings = pluginkit.Sightings{}
+	ctx, stop := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() { defer close(ended); o.h.samplePrimaries(ctx, time.Millisecond) }()
+	defer func() { stop(); <-ended }()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if seen, _ := o.h.sightings.Own(o.leader.App); seen.Position != "" {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("nobody read the primary")
+		}
+	}
+}
+
+// pg:promote says that the primary runs, and not to pass --force, also when it has no
+// record of its start.
+func TestPromoteSaysThatThePrimaryRunsOn(t *testing.T) {
+	for _, records := range []bool{true, false} {
+		o := newOutage(t)
+		o.ticks(o.h, true, time.Minute)
+		if !records {
+			o.h.records = &fakerecords.Records{}
+		}
+		o.node(o.leader.App).unnamed, o.node(o.fol.App).severed = true, true
+		o.giveUp()
+		o.ticks(o.h, true, autoFailoverGrace)
+		_, err := o.h.promoteFollower(o.fol.ID, promoteOptions{})
+		if err == nil || !strings.Contains(err.Error(), "still runs") || strings.Contains(err.Error(), "Pass --force") {
+			t.Errorf("records %v: %v", records, err)
+		}
 	}
 }

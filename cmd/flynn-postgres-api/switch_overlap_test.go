@@ -858,13 +858,13 @@ func TestFailoverOfAPrimaryWhosePromoteIsUnfinished(t *testing.T) {
 		}
 		term := newFailoverTerm()
 		tick := func() {
+			two.sampleFailoverPrimaries()
 			two.startFailoverTick(term)
 			waitForWork(two)
 			now = now.Add(autoFailoverTick)
 		}
 		two.adoptFailoverTargets(rig.ctl)
-		two.startPrimarySamples() // it sees the primary while it runs
-		waitForWork(two)
+		two.sampleFailoverPrimaries() // it sees the primary while it runs
 		manualVerifyTimeout = 5 * time.Second
 		killPrimary(rig, fol)
 		died := now

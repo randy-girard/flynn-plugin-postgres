@@ -212,6 +212,7 @@ func (h *handler) startFailoverWatch() {
 	if h == nil || h.client == nil || h.store == nil {
 		return
 	}
+	go h.samplePrimaries(context.Background(), autoFailoverTick)
 	go h.failoverLeaseLoop()
 }
 

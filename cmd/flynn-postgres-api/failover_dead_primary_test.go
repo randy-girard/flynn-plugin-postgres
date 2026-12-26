@@ -179,6 +179,7 @@ func TestLeaseHolderAdoptsFailoverTargetFromController(t *testing.T) {
 	if found.LeaderID != leader.App && found.LeaderID != leader.ID {
 		t.Fatalf("adopted follower leader %q", found.LeaderID)
 	}
+	rig.h.sampleFailoverPrimaries() // in the next tick
 	if _, ok := rig.h.sightings.Own(leader.App); !ok {
 		t.Fatal("primary of the adopted follower was not sampled")
 	}
