@@ -1104,6 +1104,11 @@ func TestSwapCopiesAreOnTheCurrentImage(t *testing.T) {
 			t.Errorf("%s: %q %v", env, got, err)
 		}
 	}
+	// pg:promote leaves the old primary stopped.
+	c.releases["meadow-id"].Env = map[string]string{"FLYNN_POSTGRES_LEADER": "postgresql-basin-73690", "FLYNN_POSTGRES_ROLE": "deposed"}
+	if got, err := h.swapCopies().Of(c, "postgresql-basin-73690"); err != nil || got != "" {
+		t.Errorf("a retired primary: %q %v", got, err)
+	}
 }
 
 func TestReapOrphanPostgresAppsFailsClosed(t *testing.T) {

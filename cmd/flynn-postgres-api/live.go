@@ -1016,7 +1016,7 @@ func (h *handler) startImageSwap(inst *postgres.Instance) error {
 // counts, so that one that a failed swap left behind does not stop a later image.
 func (h *handler) swapCopies() pluginkit.SwapCopy {
 	return pluginkit.SwapCopy{
-		AddOns: addOns, LeaderEnv: "FLYNN_POSTGRES_LEADER", Image: controllerArtifactID(h.rolloutImageID()), Instance: postgres.IsolatedInstanceApp,
+		AddOns: addOns, LeaderEnv: "FLYNN_POSTGRES_LEADER", RoleEnv: "FLYNN_POSTGRES_ROLE", Image: controllerArtifactID(h.rolloutImageID()), Instance: postgres.IsolatedInstanceApp,
 		Failover: func(env map[string]string) bool {
 			return env[postgres.EnvAutoFailover] == "true" || env[postgres.EnvPlatformReplica] == "true"
 		},
