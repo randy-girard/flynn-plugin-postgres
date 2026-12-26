@@ -307,7 +307,7 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 		}
 	}
 	if h.live() && h.client != nil && strings.TrimSpace(inst.App) != "" {
-		h.purgeTenantBackups(inst)
+		h.deleteResourceBackups(id, inst.App)
 		if inst.Role == postgres.RoleFollower && inst.LeaderID != "" {
 			if leader, err := h.store.Get(inst.LeaderID); err == nil {
 				h.dropFollowerReader(inst, leader)
