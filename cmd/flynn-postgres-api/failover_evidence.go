@@ -33,6 +33,8 @@ type failoverDowntime struct {
 	since  map[string]time.Time
 	seen   map[string]time.Time
 	logged map[string]string
+	// tried is when something failed for the first time.
+	tried map[string]time.Time
 }
 
 func newFailoverDowntime() *failoverDowntime {
@@ -47,6 +49,7 @@ func (d *failoverDowntime) reset() {
 	d.since = map[string]time.Time{}
 	d.seen = map[string]time.Time{}
 	d.logged = map[string]string{}
+	d.tried = map[string]time.Time{}
 }
 
 func (d *failoverDowntime) forget(id string) {
@@ -55,6 +58,26 @@ func (d *failoverDowntime) forget(id string) {
 	delete(d.since, id)
 	delete(d.seen, id)
 	delete(d.logged, id)
+	delete(d.tried, id)
+}
+
+// failed records a failure of id at now, and failedFor returns how long ago the
+// first one was.
+func (d *failoverDowntime) failed(id string, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.tried[id]; !ok {
+		d.tried[id] = now
+	}
+}
+
+func (d *failoverDowntime) failedFor(id string, now time.Time) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if first, ok := d.tried[id]; ok {
+		return now.Sub(first)
+	}
+	return 0
 }
 
 // firstNote is true the first time msg is noted for id in this outage, so a

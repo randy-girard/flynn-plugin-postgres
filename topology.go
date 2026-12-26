@@ -18,6 +18,8 @@ const (
 	CodeSwapDone        = "P16"
 	CodeSwapFailed      = "P17"
 	CodeFollowerRemoved = "P18"
+	// P19 to P22 are events of the clustered datastores.
+	CodeSwitchUnfinished = "P23"
 )
 
 // FormatTopologyLine is a Flynn-level resource log line (same flynn-postgres
@@ -56,6 +58,8 @@ func TopologyEventName(code string) string {
 		return "swap-failed"
 	case CodeFollowerRemoved:
 		return "follower-removed"
+	case CodeSwitchUnfinished:
+		return "switch-unfinished"
 	default:
 		return "topology"
 	}
@@ -63,7 +67,7 @@ func TopologyEventName(code string) string {
 
 func TopologySeverity(code string) string {
 	switch strings.ToUpper(strings.TrimSpace(code)) {
-	case CodeSwapFailed:
+	case CodeSwapFailed, CodeSwitchUnfinished:
 		return "error"
 	case CodeFailover, CodeDeposed:
 		return "warning"
@@ -106,6 +110,8 @@ func TopologyDescription(code, from, to, extra string) string {
 		s = fmt.Sprintf("Image refresh follower-swap failed for %s", firstNonEmpty(from, "primary"))
 	case CodeFollowerRemoved:
 		s = fmt.Sprintf("Follower %s stopped replicating from %s", firstNonEmpty(to, "replica"), firstNonEmpty(from, "primary"))
+	case CodeSwitchUnfinished:
+		s = fmt.Sprintf("%s has its new role, but something that follows is not done", firstNonEmpty(to, "The instance"))
 	default:
 		s = "Datastore topology change"
 	}

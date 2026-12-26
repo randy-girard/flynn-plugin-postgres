@@ -911,7 +911,8 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 			}
 			continue
 		}
-		if !claimImageSwap(h.client, inst.App, imageSwapClaimToken()) {
+		claimed := false
+		if !h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }) || !claimed {
 			markImageSwap(swapping, inst)
 			if h.log != nil {
 				h.log.Info("image refresh follower-swap claimed by another worker", "app", inst.App)
@@ -977,6 +978,21 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) {
 			h.log.Error("refresh isolated image", "app", inst.App, "err", err)
 		}
 	}
+}
+
+// locked runs change, which writes the whole meta of app, while no switch can
+// store itself there. It returns false when it did not get the lock.
+func (h *handler) locked(app string, change func()) bool {
+	_, release, err := h.lock(app)
+	if err != nil {
+		if h.log != nil {
+			h.log.Info("image refresh", "app", app, "err", err)
+		}
+		return false
+	}
+	defer release()
+	change()
+	return true
 }
 
 func markImageSwap(swapping map[string]bool, inst *postgres.Instance) {
@@ -1108,7 +1124,8 @@ func (h *handler) watchUpgradeTask(app, taskID string) {
 		for {
 			task, err := h.store.GetTask(taskID)
 			if err != nil || task == nil || task.Status == postgres.TaskDone || task.Status == postgres.TaskFailed {
-				clearImageSwapClaim(h.client, app)
+				// A claim that stays is overwritten by the next one.
+				h.locked(app, func() { clearImageSwapClaim(h.client, app) })
 				if h.log != nil {
 					if task != nil && task.Status == postgres.TaskFailed {
 						h.log.Error("image refresh follower-swap failed", "app", app, "task", taskID, "err", task.Error)
@@ -1202,12 +1219,23 @@ func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
 	if err != nil || !isolatedImageStale(rel, controllerArtifactID(h.rolloutImageID()), inst.EngineVersion) {
 		return err
 	}
+	if role := postgres.Role(rel.Env["FLYNN_POSTGRES_ROLE"]); role == postgres.RoleFollower || role == postgres.RoleDeposed {
+		return nil // Another instance was promoted in its place, so it stays stopped.
+	}
 	return h.restartOnImage(inst, check)
 }
 
 // refreshInstanceImage is refreshIsolatedPluginImage with the engine version of
-// the release recorded in the store.
+// the release recorded in the store. It does nothing during a switch of inst.
 func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
+	_, release, err := h.claim(inst.App)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if app, err := h.storedSwitch(inst.App); err != nil || app != nil {
+		return errors.Join(fmt.Errorf("a switch of %s is not settled yet", inst.App), err)
+	}
 	if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst); err != nil {
 		return err
 	}

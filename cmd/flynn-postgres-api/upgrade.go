@@ -39,13 +39,17 @@ func (h *handler) afterDrop() func(*postgres.Instance) error {
 		if h == nil || !h.live() || old == nil || strings.TrimSpace(old.App) == "" {
 			return nil
 		}
-		if err := datastoreguard.RefuseIfReferenced(datastoreguard.NewControllerSource(h.client), old.App); err != nil {
+		err := datastoreguard.RefuseIfReferenced(datastoreguard.NewControllerSource(h.client), old.App)
+		if err == nil {
+			err = h.refuseWritable(old.App)
+		}
+		if err != nil {
 			if h.log != nil {
 				h.log.Error("upgrade after-drop kept data", "app", old.App, "err", err)
 			}
 			return err
 		}
-		_, err := h.client.DeleteApp(old.App)
+		_, err = h.client.DeleteApp(old.App)
 		if h.log != nil {
 			if err != nil {
 				h.log.Error("upgrade after-drop", "app", old.App, "err", err)
@@ -62,19 +66,11 @@ func (h *handler) afterReplace() func(old, nf *postgres.Instance) error {
 		if h == nil || !h.live() {
 			return nil
 		}
-		if _, err := h.adoptInstanceName(old, nf); err != nil {
-			if h.log != nil {
-				h.log.Error("upgrade adopt resource name", "from", oldApp(old), "to", oldApp(nf), "err", err)
-			}
-			return err
+		err := h.replaceUpgraded(old, nf)
+		if err != nil && h.log != nil {
+			h.log.Error("upgrade after-replace", "from", oldApp(old), "to", oldApp(nf), "err", err)
 		}
-		if err := h.cutoverAttachedApps(old, nf); err != nil {
-			if h.log != nil {
-				h.log.Error("upgrade after-replace cutover", "from", oldApp(old), "to", oldApp(nf), "err", err)
-			}
-			return err
-		}
-		return h.afterDrop()(old)
+		return err
 	}
 }
 
@@ -93,6 +89,7 @@ func (h *handler) upgradeOptions(mode postgres.ReplicationMode, runtime string) 
 		Switch:       h.upgradeSwitch,
 		AfterPromote: h.afterPromote(),
 		AfterDrop:    h.afterDrop(),
+		Replaceable:  h.replaceable,
 		AfterReplace: h.afterReplace(),
 	}
 }

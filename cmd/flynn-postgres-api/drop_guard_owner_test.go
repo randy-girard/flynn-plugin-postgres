@@ -20,6 +20,14 @@ type dropCtl struct {
 
 func (f *dropCtl) AppList() ([]*ct.App, error)              { return f.apps, nil }
 func (f *dropCtl) ResourceListAll() ([]*ct.Resource, error) { return f.resources, nil }
+func (f *dropCtl) GetApp(ref string) (*ct.App, error) {
+	for _, app := range f.apps {
+		if app.ID == ref || app.Name == ref {
+			return app, nil
+		}
+	}
+	return nil, controller.ErrNotFound
+}
 func (f *dropCtl) GetAppRelease(id string) (*ct.Release, error) {
 	if r := f.rel[id]; r != nil {
 		return r, nil
@@ -42,7 +50,7 @@ func upgradedCluster() *dropCtl {
 			{ID: "b-id", Name: "b-web", OwnerAccount: "user:b"},
 		},
 		rel: map[string]*ct.Release{
-			"old-id": {Env: map[string]string{"FLYNN_POSTGRES": oldPrimary}},
+			"old-id": {Env: map[string]string{"FLYNN_POSTGRES": oldPrimary, "FLYNN_POSTGRES_ROLE": "deposed"}},
 			"b-id":   {Env: map[string]string{"X": oldPrimary}},
 		},
 	}

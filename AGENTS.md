@@ -22,14 +22,15 @@ long-running change must be visible there. Delete an instance app with
 `deleteInstanceApp`, which marks it for the other process.
 Tenant resource env never carries `FLYNN_POSTGRES_PRIMARY_URL`.
 No in-place resize: pg:upgrade follows, waits, then promotes.
-Every role change (upgrade, promote, failover, unfollow, restart on the image)
-goes through `cmd/flynn-postgres-api/switch.go` and `pluginkit.Adoption`
+Every role change (upgrade, promote, failover, unfollow, restart on the image),
+and the replacement of a follower at the end of an upgrade, goes through `cmd/flynn-postgres-api/switch.go` and `pluginkit.Adoption`
 (DATA-21). Keep these rules: take the lock (`claim`) and read the roles under it
 (`checkRoles`); never replace a primary without `proveComplete`; never undo a
 primary that is `Open` in its `InstanceRecord` (`record.go`, written by
 `cmd/flynn-postgres` before it registers); never delete the last copy; a new step
 must survive a crash (`TestOtherProcessSettlesACrashedSwitch` stops at each
-controller write).
+controller write). When the new primary stays and only the rest fails, the switch
+stays stored for another try (`errUnfinished`); it must not keep a failover away.
 `cli.job_token` is true (NEW-88): `flynn pg:<task>` runs
 `/bin/flynn-postgres-api task ...` as a plugin CLI job with
 `FLYNN_PLUGIN_TOKEN`/`FLYNN_PLUGIN_URL`, and the API accepts the

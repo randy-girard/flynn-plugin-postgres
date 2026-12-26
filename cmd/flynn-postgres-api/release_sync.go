@@ -91,7 +91,7 @@ func (h *handler) reviveHalfRetired(fol, leader *postgres.Instance, opts promote
 	}
 	l := liveInstance{postgres.InstanceFromEnv(leader.ID, leader.App, cloneEnv(rel.Env))}
 	if l.Instance == nil || l.Role != postgres.RoleDeposed || !l.follows(fol) {
-		h.refreshFrom(leader, rel)
+		*leader = *h.refreshFrom(leader, rel)
 		return nil
 	}
 	if !opts.Force && !opts.PrimaryDown {

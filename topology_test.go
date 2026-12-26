@@ -23,6 +23,16 @@ func TestFormatTopologyLine(t *testing.T) {
 	}
 }
 
+func TestSwitchUnfinishedTopology(t *testing.T) {
+	if TopologyEventName(CodeSwitchUnfinished) != "switch-unfinished" || TopologySeverity(CodeSwitchUnfinished) != "error" {
+		t.Fatalf("%s %s", TopologyEventName(CodeSwitchUnfinished), TopologySeverity(CodeSwitchUnfinished))
+	}
+	desc := TopologyDescription(CodeSwitchUnfinished, "", "postgresql-basin-73690", "no host; pg:promote postgresql-basin-73690 does the rest")
+	if desc != "postgresql-basin-73690 has its new role, but something that follows is not done (no host; pg:promote postgresql-basin-73690 does the rest)" {
+		t.Fatalf("desc %q", desc)
+	}
+}
+
 func TestFollowerRemovedTopology(t *testing.T) {
 	if TopologyEventName(CodeFollowerRemoved) != "follower-removed" || TopologySeverity(CodeFollowerRemoved) != "info" {
 		t.Fatalf("%s %s", TopologyEventName(CodeFollowerRemoved), TopologySeverity(CodeFollowerRemoved))

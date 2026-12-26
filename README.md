@@ -247,8 +247,10 @@ Running `pg:promote` or `pg:unfollow` again
 after it finished is a no-op, also on the API process that did not run it
 (it records the release and the server it finds). One upgrade, promote,
 failover or unfollow runs per database at a time, across both API processes
-(a lock in discoverd); a second one is refused and changes nothing. A process
-that loses its lock, or discoverd, stops at the next step.
+(a lock in discoverd); a second one is refused and changes nothing. For an
+upgrade that is the switch to the copy, and later the moment in which a new
+follower takes the place of an old one, not the hours in which they copy. A
+process that loses its lock, or discoverd, stops at the next step.
 
 Each API process keeps its own list of instances. `pg:info`,
 `addons:create --follow`, `addons:destroy`, and creating or dropping a database
@@ -285,6 +287,13 @@ stays, because they may have written to it: when an app then does not deploy, or
 a follower cannot be recreated, the rest still runs, and the task fails and
 names each problem.
 
+While the new followers copy, the old ones still follow the new primary, and you
+can use them. The upgrade does not replace a follower that you unfollow or
+destroy meanwhile, and keeps an unfollowed copy with its writes. When you
+promote one, or a failover goes to one, the upgrade stops there: the task fails
+and says to run `pg:upgrade` for that instance, which can still be on the image
+from before.
+
 ### When a switch stops in the middle
 
 An upgrade, promote, failover or unfollow stores what it is about to do on the
@@ -293,14 +302,22 @@ loses the controller, the process that holds the failover lease ends it: it
 looks every 5 seconds and can start when the lock of the dead process expired
 (10 seconds). It goes back to the old primary, unless the new one was already
 open (after a failover: already started); then it finishes the switch. As long as the switch
-runs or is stored, the instances of it cannot be removed. As long as it is stored, automatic
-failover leaves that database alone.
+runs or is stored, the instances of it cannot be removed. As long as it can still be undone, automatic
+failover leaves that database alone. `pg:promote` and `pg:unfollow` of an
+instance that is part of it end it first. A new follower that was taking the
+place of an old one stays if it runs; else the old one starts again.
+
+When the new primary serves and only the rest fails, for example the deploy of
+an app, the plugin tries that again for 2 minutes. Then it gives up and says so
+in the instance's log and as the dashboard event **Switch not finished** (P23),
+with the reason and the command that does the rest.
 
 | What you see | What to do |
 | --- | --- |
 | The error says `rolled back` or `the old primary serves again` | Nothing. Fix the reason and run it again |
 | The error says `the plugin finishes or undoes it as soon as it can` | Wait for `settled an unfinished switch` in the plugin log. `an unfinished switch cannot be settled yet` names what is in the way, for example a controller that does not answer |
 | `did not shut down cleanly in time` | The primary was killed before its shutdown checkpoint (it has 17 seconds for that), so its last writes may be only on its volume. It was started again. Retry when it writes less. `pg:promote --force` accepts the loss |
+| The event **Switch not finished**, or `event#switch-unfinished` in the log | The new primary serves, but apps can still be on the old one. Fix the reason and run the command that it names |
 | `the old primary is not back` | The copy is kept. Start the old primary (`flynn -a <name> ps`, `flynn -a <name> log`). Do not delete the copy before that: it can be the only one that starts |
 | `failover target not promoted` in the plugin log | Bring the primary's host back. If it is lost: `pg:promote --force <follower>` |
 

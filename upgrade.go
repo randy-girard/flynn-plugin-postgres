@@ -57,8 +57,14 @@ type UpgradeOptions struct {
 	// task, but the new primary stays and the followers are still recreated.
 	AfterPromote func(*PromoteResult) error
 	AfterDrop    func(*Instance) error
+	// Replaceable runs before a follower is copied again for the new primary.
+	// Its errors are ErrFollowerLeft, ErrPrimaryLeft, or that it cannot tell.
+	Replaceable func(old, primary *Instance) error
 	// AfterReplace rewrites tenant attachments from an old follower onto the
 	// new replica, then drops the old isolated app. If nil, AfterDrop is used.
+	// After an error old is as before, except when nf has its name by then, and
+	// the upgrade drops nf, except with ErrKeepCopy. It has the errors of
+	// Replaceable too: the copy takes long, and the roles can change meanwhile.
 	AfterReplace func(old, nf *Instance) error
 	// DropPrevious deletes the old primary after the new one is serving and
 	// attachments have been rewritten. Image refresh uses this. An engine
@@ -70,6 +76,15 @@ type UpgradeOptions struct {
 // ErrKeepCopy is part of an error of UpgradeOptions.Switch when leader does not
 // serve again: the copy may be all there is.
 var ErrKeepCopy = errors.New("the copy stays")
+
+var (
+	// ErrFollowerLeft says that somebody unfollowed or destroyed a follower
+	// during the upgrade. It is not replaced, and that is no failure.
+	ErrFollowerLeft = errors.New("it is not a follower of the upgraded database any more")
+	// ErrPrimaryLeft says that another instance was promoted in place of the new
+	// primary during the upgrade. The followers are those of that one now.
+	ErrPrimaryLeft = errors.New("another instance was promoted in its place")
+)
 
 // FollowerReplace is one old follower recreated against the new primary.
 type FollowerReplace struct {
@@ -413,8 +428,13 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 		s.markUpgrade(leaderID, TaskReplacingFollowers, "", fol.ID)
 	}
 	for _, old := range oldFollowers {
-		if err := s.replaceUpgradeFollower(ctx, old, newPrimary.ID, runtime, opts, res); err != nil {
-			errs = append(errs, fmt.Errorf("replace follower %s: %w", old.App, err))
+		name := old.App
+		err := s.replaceUpgradeFollower(ctx, old, newPrimary, runtime, opts, res)
+		if errors.Is(err, ErrPrimaryLeft) {
+			return nil, fmt.Errorf("%s was upgraded, but %w", newPrimary.App, errors.Join(append([]error{err}, errs...)...))
+		}
+		if err != nil && !errors.Is(err, ErrFollowerLeft) {
+			errs = append(errs, fmt.Errorf("replace follower %s: %w", name, err))
 		}
 	}
 	if opts.DropPrevious && len(errs) == 0 {
@@ -434,13 +454,19 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 
 // replaceUpgradeFollower creates a follower of the new primary for old, a
 // follower as it was before the upgrade. When it fails old stays.
-func (s *Store) replaceUpgradeFollower(ctx context.Context, old *Instance, primaryID, runtime string, opts UpgradeOptions, res *UpgradeResult) (err error) {
+func (s *Store) replaceUpgradeFollower(ctx context.Context, old, primary *Instance, runtime string, opts UpgradeOptions, res *UpgradeResult) (err error) {
+	primaryID := primary.ID
+	if opts.Replaceable != nil {
+		if err := opts.Replaceable(old, primary); err != nil {
+			return err
+		}
+	}
 	// A primary has one failover target. old gives this up for its
 	// replacement, and gets it back when there is none.
 	setFailover := func(auto, platform bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if cur := s.lookupLocked(old.ID); cur != nil {
+		if cur := s.lookupLocked(old.ID); cur != nil && cur.Role == RoleFollower {
 			cur.AutoFailover, cur.PlatformReplica = auto, platform
 			cur.LeaderID = primaryID
 			s.linkFollowerLocked(cur)
@@ -448,7 +474,7 @@ func (s *Store) replaceUpgradeFollower(ctx context.Context, old *Instance, prima
 	}
 	setFailover(false, false)
 	defer func() {
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrFollowerLeft) && !errors.Is(err, ErrPrimaryLeft) {
 			setFailover(old.AutoFailover, old.PlatformReplica)
 		}
 	}()
@@ -483,6 +509,8 @@ func (s *Store) replaceUpgradeFollower(ctx context.Context, old *Instance, prima
 			if nf.App == name {
 				// nf has taken over. What failed came after that.
 				s.Forget(old.ID)
+			} else if !errors.Is(replaceErr, ErrKeepCopy) {
+				s.dropUpgradeFollower(nf, opts)
 			}
 			return replaceErr
 		}
@@ -543,7 +571,10 @@ func (s *Store) dropUpgradeFollower(fol *Instance, opts UpgradeOptions) {
 		return
 	}
 	if opts.AfterDrop != nil {
-		_ = opts.AfterDrop(fol)
+		if err := opts.AfterDrop(fol); err != nil {
+			// It is still there, for example because it was promoted.
+			return
+		}
 	}
 	s.Forget(fol.ID)
 }

@@ -328,6 +328,13 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 		var release func()
 		if release, err = h.claimRemoval(inst); err == nil {
 			defer release()
+			// A promote can have ended before this had the lock.
+			now, readErr := h.refreshInstance(id)
+			if readErr == nil {
+				inst = now
+			} else if !errors.Is(readErr, postgres.ErrNotFound) {
+				err = readErr
+			}
 		}
 	}
 	var names []string

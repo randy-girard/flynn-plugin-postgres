@@ -345,7 +345,14 @@ func TestOtherProcessSettlesACrashedSwitch(t *testing.T) {
 				down := newFailoverDowntime()
 				other := rig.otherProcess()
 				rig.ctl.rig.h = other
+				now := time.Now()
+				other.clock = func() time.Time { return now }
 				other.settleSwitches(down)
+				if kind == switchUnfollow && len(rig.marked()) != 0 {
+					// This rig has no login for the copy, so the rest always fails.
+					now = now.Add(finishWait)
+					other.settleSwitches(down)
+				}
 				if len(rig.marked()) != 0 {
 					t.Errorf("%s: not settled: %v", name, down.logged)
 				}

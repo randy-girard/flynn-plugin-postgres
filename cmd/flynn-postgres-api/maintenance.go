@@ -56,20 +56,12 @@ func instanceAdoption() pluginkit.Adoption {
 	}
 }
 
-// adoptInstanceName moves the replacement app onto the original resource name.
-// The replacement comes up under a temporary name. At the switch the original
-// app is renamed aside, the replacement takes the original name, and its
-// release service and env follow. Attachment URLs keep that name; a host
-// change is applied later by cutover.
-func (h *handler) adoptInstanceName(previous, next *postgres.Instance) (string, error) {
-	if h == nil || h.client == nil || previous == nil || next == nil {
-		return "", nil
-	}
-	return adoptAppName(h.client, instanceAdoption(), previous, next)
-}
-
-// adoptAppName runs ad.Adopt. previous and next change when the switch counts:
-// on success and with pluginkit.ErrKept.
+// adoptAppName runs ad.Adopt, which moves the replacement app onto the original
+// resource name. The replacement comes up under a temporary name. At the switch
+// the original app is renamed aside, the replacement takes the original name,
+// and its release service and env follow. Attachment URLs keep that name; a host
+// change is applied later by cutover. previous and next change when the switch
+// counts: on success and with pluginkit.ErrKept.
 func adoptAppName(c pluginkit.AppController, ad pluginkit.Adoption, previous, next *postgres.Instance) (string, error) {
 	if c == nil || previous == nil || next == nil {
 		return "", nil

@@ -113,20 +113,38 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	if fol.Role != postgres.RoleFollower || strings.TrimSpace(fol.LeaderID) == "" {
 		return nil, postgres.ErrNotFollower
 	}
+	// The primary is found by its name: an upgrade that died has the name on the
+	// old app, on the copy or on none, until it is settled.
+	leaderApp := fol.LeaderID
+	if known := h.store.Known(leaderApp); known != nil {
+		leaderApp = known.App
+	}
+	leaderCheck, leaderRelease, err := h.lock(leaderApp)
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: %w", err)
+	}
+	defer leaderRelease()
+	if opts.PrimaryDown {
+		err = h.refuseUndecided(leaderApp, fol.App)
+	} else {
+		err = h.settleStored(leaderApp, opts.Force, leaderCheck)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: %w", err)
+	}
 	leader := h.leaderOf(fol)
 	if leader == nil {
-		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", fol.LeaderID, fol.App)
+		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", leaderApp, fol.App)
+	}
+	if leader.App != leaderApp {
+		return nil, fmt.Errorf("promote refused: %s was promoted in place of %s, and %s follows it now; run pg:promote again", leader.App, leaderApp, fol.App)
 	}
 	// Its other followers have to follow fol. A failover does not wait for a
 	// release that cannot be read.
 	if _, err := h.refreshFollowers(leader); err != nil && !opts.PrimaryDown {
 		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
 	}
-	leaderCheck, leaderRelease, err := h.claim(leader.App)
-	if err != nil {
-		return nil, fmt.Errorf("promote refused: %w", err)
-	}
-	defer leaderRelease()
+	defer h.markSwitching(leader.App)()
 	folCheck := check
 	check = func() error { return errors.Join(folCheck(), leaderCheck()) }
 	if err := h.reviveHalfRetired(fol, leader, opts); err != nil {
@@ -142,7 +160,9 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if !failover {
 			return nil, fmt.Errorf("promote refused: %s is not an auto-failover follower; nothing was changed", fol.App)
 		}
-		if down, known := primaryObservedDown(h, leader.App); !down || !known {
+		if down, known := primaryObservedDown(h, leader.App); !known {
+			return nil, fmt.Errorf("promote refused: the controller does not tell whether primary %s is still down; nothing was changed", leader.App)
+		} else if !down {
 			return nil, fmt.Errorf("promote refused: primary %s is not down any more; nothing was changed", leader.App)
 		}
 		if behind, why := h.failoverTargetBehind(fol, opts.Target); behind {
@@ -316,19 +336,28 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 	if !h.live() || before == nil {
 		return h.finishUnfollow(before)
 	}
-	names := []string{before.App}
 	leader := h.leaderOf(before)
-	if leader != nil {
-		// A promote of another follower restarts this one.
-		names = append(names, leader.App)
-	}
-	check, release, err := h.claim(names...)
+	check, release, err := h.claim(before.App)
 	if err != nil {
 		return nil, fmt.Errorf("unfollow refused: %w", err)
 	}
 	defer release()
+	// Before the lock of the leader: a promote that died needs both.
 	if err := h.settleStored(before.App, false, check); err != nil {
 		return nil, fmt.Errorf("unfollow refused: %w", err)
+	}
+	if now := h.leaderOf(before); now != nil {
+		leader = now
+	}
+	if leader != nil {
+		// A promote of another follower restarts this one.
+		leaderCheck, leaderRelease, err := h.claim(leader.App)
+		if err != nil {
+			return nil, fmt.Errorf("unfollow refused: %w", err)
+		}
+		defer leaderRelease()
+		own := check
+		check = func() error { return errors.Join(own(), leaderCheck()) }
 	}
 	now, err := h.seeFinished(before)
 	if err != nil {

@@ -15,7 +15,8 @@ import (
 
 // A switch restarts an instance in another role (DATA-21): an upgrade, a
 // promote, an automatic failover, an unfollow, or a restart on the current
-// image. All of them are a pluginkit.Adoption with the same rules:
+// image. An upgrade also puts new followers in place of the old ones. All of them
+// are a pluginkit.Adoption with the same rules:
 //
 //   - One switch at a time per database, for all API jobs (claim). A job that
 //     lost its lock does nothing more.
@@ -34,6 +35,7 @@ const (
 	switchFailover = "failover"
 	switchUnfollow = "unfollow"
 	switchRestart  = "restart"
+	switchReplace  = "replacement"
 )
 
 const (
@@ -57,7 +59,15 @@ var (
 	// settleBackWait is how long the watch waits for a primary that it started
 	// again.
 	settleBackWait = 30 * time.Second
+	// finishWait is how long the watch tries again to do what is left of a switch
+	// that has its new primary, for example to deploy an app. It is longer than a
+	// failover of the controller. The switch keeps other changes away meanwhile.
+	finishWait = 2 * time.Minute
 )
+
+// errUnfinished says that the instances of a switch are in their new roles, but
+// what follows is not done. The switch stays stored, for another try.
+var errUnfinished = errors.New("a step after the switch failed")
 
 // dbSwitch makes fol the primary. Without leader there is none to stop.
 type dbSwitch struct {
@@ -83,15 +93,22 @@ func (h *handler) claim(apps ...string) (check func() error, release func(), err
 	if err != nil {
 		return nil, nil, err
 	}
+	unmark := h.markSwitching(apps...)
+	return check, func() {
+		unmark()
+		unlock()
+	}, nil
+}
+
+func (h *handler) markSwitching(apps ...string) (unmark func()) {
 	for _, app := range apps {
 		h.switching.Store(app, struct{}{})
 	}
-	return check, func() {
+	return func() {
 		for _, app := range apps {
 			h.switching.Delete(app)
 		}
-		unlock()
-	}, nil
+	}
 }
 
 func (h *handler) lock(apps ...string) (check func() error, release func(), err error) {
@@ -181,12 +198,12 @@ func (h *handler) settleStored(name string, force bool, check func() error) erro
 	if err != nil {
 		return err
 	}
-	what, err := h.settleSwitch(app, name, check)
+	what, err := h.settleSwitch(app, name, check, true)
 	if err != nil {
 		return fmt.Errorf("an earlier switch of %s is not finished, and cannot be ended yet: %w", name, err)
 	}
 	h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
-	if !strings.HasSuffix(what, settledUndone) || s.Old.App == "" {
+	if !strings.HasSuffix(what, settledUndone) || s.Old.App == "" || s.Note[noteKind] == switchReplace {
 		return nil
 	}
 	old, err := h.liveInstance(s.Old.App)
@@ -203,6 +220,30 @@ func (h *handler) settleStored(name string, force bool, check func() error) erro
 	return nil
 }
 
+// refuseUndecided keeps a failover away from apps with a stored switch that can
+// still be undone: that starts the old primary again. One that only has work
+// left does not hold up the failover.
+func (h *handler) refuseUndecided(apps ...string) error {
+	for _, name := range apps {
+		app, err := h.storedSwitch(name)
+		if err != nil {
+			return err
+		}
+		if app == nil {
+			continue
+		}
+		s, err := pluginkit.SwitchOf(app)
+		if err == nil {
+			var stays bool
+			if stays, err = h.opened(s); stays {
+				continue
+			}
+		}
+		return errors.Join(fmt.Errorf("an earlier switch of %s is not settled yet; nothing was changed", name), err)
+	}
+	return nil
+}
+
 // checkRoles reads the roles under the lock. Until then the other API process
 // can have finished a switch that this one has not seen.
 func (h *handler) checkRoles(leader, fol string) error {
@@ -211,7 +252,11 @@ func (h *handler) checkRoles(leader, fol string) error {
 		if err != nil {
 			return fmt.Errorf("read the role of %s: %w; nothing was changed", app, err)
 		}
-		if a, err := h.client.GetApp(app); err != nil || instanceDeleting(a) {
+		a, err := h.client.GetApp(app)
+		if err != nil {
+			return fmt.Errorf("read %s: %w; nothing was changed", app, err)
+		}
+		if instanceDeleting(a) {
 			return fmt.Errorf("%s is being removed; nothing was changed", app)
 		}
 		if inst.Role != want {
@@ -451,16 +496,48 @@ func switchService(s *pluginkit.Switch) string {
 
 var errOpened = errors.New("opened")
 
+// opened tells whether the new primary of s stays, as clientsUsed does, and
+// changes nothing.
+func (h *handler) opened(s *pluginkit.Switch) (bool, error) {
+	if s.Next == "" {
+		return false, nil
+	}
+	if s.Note[noteKind] == switchReplace {
+		return h.runsOn(s.New.App, s.Next)
+	}
+	if s.Note[noteRecords] != "true" {
+		return h.everStarted(s.New.App, s.Next)
+	}
+	rec, _, err := h.records.Get(switchService(s))
+	return err == nil && openedAs(s, rec), err
+}
+
+func openedAs(s *pluginkit.Switch, rec postgres.InstanceRecord) bool {
+	// After a failover there is no primary to go back to, and the replica has left
+	// its place in the old WAL as soon as it started.
+	return rec.Release == s.Next && (rec.Open || s.Note[noteKind] == switchFailover)
+}
+
+// runsOn tells whether app has a running job of release.
+func (h *handler) runsOn(app, release string) (bool, error) {
+	jobs, err := h.client.JobList(app)
+	return slices.ContainsFunc(jobs, func(j *ct.Job) bool {
+		return j != nil && j.State == ct.JobStateUp && j.ReleaseID == release
+	}), err
+}
+
 // clientsUsed is Adoption.Served. When it answers no, the release is closed.
 func (h *handler) clientsUsed(s *pluginkit.Switch) (used bool, err error) {
+	if s.Note[noteKind] == switchReplace {
+		// A follower has no writes of its own. The new one stays if it runs.
+		return h.runsOn(s.New.App, s.Next)
+	}
 	if s.Note[noteRecords] != "true" {
 		// Such an instance registers as soon as it runs.
 		return h.everStarted(s.New.App, s.Next)
 	}
 	_, err = postgres.UpdateInstanceRecord(h.records, switchService(s), recordTimeout, func(rec *postgres.InstanceRecord) error {
-		// After a failover there is no primary to go back to, and the replica
-		// has left its place in the old WAL as soon as it started.
-		if used = rec.Release == s.Next && (rec.Open || s.Note[noteKind] == switchFailover); used {
+		if used = openedAs(s, *rec); used {
 			return errOpened
 		}
 		// An earlier try to settle this may have started the old primary, whose
@@ -550,16 +627,20 @@ func (h *handler) startSettling(term *failoverTerm) {
 			names = switchNames(s)
 		}
 		h.work.start(term.ctx, h.promotes, names, func(*workTask) {
-			what, err := h.settleSwitch(app, "", nil)
+			key := "settle " + app.ID
+			what, err := h.settleSwitch(app, "", nil, term.down.failedFor(key, h.now()) >= finishWait)
+			if errors.Is(err, errUnfinished) {
+				term.down.failed(key, h.now())
+			}
 			switch {
 			case errors.Is(err, pluginkit.ErrLocked):
 				// It still runs.
 			case err != nil:
-				if term.down.firstNote("settle "+app.ID, err.Error()) {
+				if term.down.firstNote(key, err.Error()) {
 					h.logSwitch("an unfinished switch cannot be settled yet", "app", app.Name, "err", err)
 				}
 			case what != "":
-				term.down.forget("settle " + app.ID)
+				term.down.forget(key)
 				h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
 			}
 		})
@@ -586,8 +667,10 @@ func postgresApp(app *ct.App) bool {
 const settledUndone = " undone"
 
 // settleSwitch ends the switch that is stored on app. held is an app that the
-// caller has claimed, with its check, or "".
-func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error) (what string, err error) {
+// caller has claimed, with its check, or "". When the new primary stays and what
+// follows fails, the switch stays too (errUnfinished), but not with last: then
+// the user gets an event, and nobody tries again.
+func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error, last bool) (what string, err error) {
 	s, err := pluginkit.SwitchOf(app)
 	if err != nil {
 		return "", err
@@ -613,31 +696,52 @@ func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error)
 	}
 	kind := s.Note[noteKind]
 	if !kept {
-		if kind == switchUpgrade {
+		if kind == switchUpgrade || kind == switchReplace {
 			h.dropUndoneCopy(s)
 		}
 		return kind + settledUndone, nil
 	}
 	if err := h.finishSwitch(s); err != nil {
-		h.logSwitch("a finished switch left work", "app", app.Name, "kind", kind, "err", err)
+		if !last {
+			return "", fmt.Errorf("%s: %w: %w", kind, errUnfinished, err)
+		}
+		h.reportUnfinished(s, err)
 	}
 	return kind + " finished", ad.Done(h.client, app.ID)
 }
 
+// reportUnfinished tells the user what is left of a switch that nobody comes
+// back to.
+func (h *handler) reportUnfinished(s *pluginkit.Switch, err error) {
+	name := switchService(s)
+	command := "pg:promote " + name
+	switch s.Note[noteKind] {
+	case switchUnfollow:
+		command = "pg:unfollow " + name
+	case switchReplace:
+		command = "a deploy of the app"
+	}
+	h.logSwitch("a finished switch left work", "app", name, "kind", s.Note[noteKind], "repair", command, "err", err)
+	h.emitTopology(postgres.CodeSwitchUnfinished, &postgres.Instance{App: name}, "", name, fmt.Sprintf("%v; %s does the rest", err, command))
+}
+
 // dropUndoneCopy deletes the copy of an upgrade when the old primary serves
 // again. Else it stays, and reapOrphanPostgresApps keeps it as long as the
-// primary does not run.
+// primary does not run. A copy of a follower is no use to anybody.
 func (h *handler) dropUndoneCopy(s *pluginkit.Switch) {
-	old, err := h.liveInstance(s.Old.App)
-	if err == nil {
-		err = h.waitBack(old, settleBackWait)
+	if s.Note[noteKind] == switchUpgrade {
+		old, err := h.liveInstance(s.Old.App)
+		if err == nil {
+			err = h.waitBack(old, settleBackWait)
+		}
+		if err != nil {
+			h.logSwitch("the copy of an undone upgrade stays", "app", s.Original, "copy", s.Temp, "err", err)
+			return
+		}
 	}
-	if err != nil {
-		h.logSwitch("the copy of an undone upgrade stays", "app", s.Original, "copy", s.Temp, "err", err)
-		return
+	if h.afterDrop()(&postgres.Instance{App: s.Temp}) == nil {
+		h.store.Forget(s.Temp)
 	}
-	_ = h.afterDrop()(&postgres.Instance{App: s.Temp})
-	h.store.Forget(s.Temp)
 }
 
 // liveInstance reads an instance from the app with this id.
@@ -679,13 +783,16 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 		_, err := h.finishUnfollow(fol)
 		return err
 	}
-	if kind == switchUpgrade {
-		leader, err := h.liveInstance(s.Old.App)
+	if kind == switchUpgrade || kind == switchReplace {
+		old, err := h.liveInstance(s.Old.App)
 		if err != nil {
 			return err
 		}
 		h.store.Refresh(fol)
-		return h.cutoverAttachedApps(leader, fol)
+		if err := h.cutoverAttachedApps(old, fol); err != nil || kind == switchUpgrade {
+			return err
+		}
+		return h.afterDrop()(old)
 	}
 	rel, err := h.instanceRelease(fol)
 	if err != nil {

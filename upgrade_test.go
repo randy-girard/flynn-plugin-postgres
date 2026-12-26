@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -402,6 +403,107 @@ func TestUpgradeSyncsAdoptedNameWhenTheOldFollowerStays(t *testing.T) {
 	}
 	if _, err := s.Get(old.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("the retired follower is still an instance: %v", err)
+	}
+}
+
+// DATA-21: a follower that was unfollowed while its replacement copied stays a
+// standalone instance, whatever the upgrade then fails on, and the replacement
+// goes.
+func TestUpgradeDoesNotRelinkAnUnfollowedFollower(t *testing.T) {
+	for _, left := range []bool{false, true} {
+		s := NewStore()
+		leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		old, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID, AutoFailover: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dropped []string
+		res, err := s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+			AfterDrop: func(inst *Instance) error { dropped = append(dropped, inst.App); return nil },
+			AfterReplace: func(prev, nf *Instance) error {
+				if _, err := s.Unfollow(prev.ID); err != nil {
+					t.Fatal(err)
+				}
+				if left {
+					return ErrFollowerLeft
+				}
+				return errors.New("no lock")
+			},
+		})
+		if (err == nil) != left {
+			t.Fatalf("left %v: upgrade: %v", left, err)
+		}
+		if got, err := s.Get(old.ID); err != nil || got.Role != RoleStandalone || got.LeaderID != "" || got.AutoFailover {
+			t.Errorf("left %v: %+v, %v", left, got, err)
+		}
+		if len(dropped) != 1 || dropped[0] == old.App {
+			t.Errorf("left %v: dropped %v, want the replacement", left, dropped)
+		}
+		if left && (len(res.ReplacedFollowers) != 0 || len(s.FollowerApps(res.Promoted.ID)) != 0) {
+			t.Errorf("result %+v, followers %v", res, s.FollowerApps(res.Promoted.ID))
+		}
+	}
+}
+
+// DATA-21: another instance was promoted during the upgrade. Its followers stay
+// its own, and none is copied for the primary from before.
+func TestUpgradeStopsWhenItsPrimaryIsReplaced(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fols []*Instance
+	for range 3 {
+		fol, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fols = append(fols, fol)
+	}
+	copies, promoted := 0, ""
+	_, err = s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+		AfterFollow: func(*Instance) error { copies++; return nil },
+		AfterReplace: func(old, _ *Instance) error {
+			for _, fol := range fols {
+				if fol.ID != old.ID && promoted == "" {
+					promoted = fol.ID
+				}
+			}
+			if _, err := s.Switchover(promoted); err != nil {
+				t.Fatal(err)
+			}
+			return fmt.Errorf("%w: %s is the primary now", ErrPrimaryLeft, promoted)
+		},
+	})
+	if err == nil || strings.Contains(err.Error(), "serves") || !strings.Contains(err.Error(), promoted) || copies != 2 {
+		t.Fatalf("%d copies, err %v", copies, err)
+	}
+	for _, fol := range fols {
+		if got, err := s.Get(fol.ID); err != nil || fol.ID != promoted && got.LeaderID != promoted {
+			t.Errorf("%+v, %v, want a follower of %s", got, err, promoted)
+		}
+	}
+}
+
+func TestUpgradeCopiesNoFollowerThatLeft(t *testing.T) {
+	s := NewStore()
+	leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID}); err != nil {
+		t.Fatal(err)
+	}
+	copies := 0
+	if _, err := s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+		AfterFollow: func(*Instance) error { copies++; return nil },
+		Replaceable: func(_, _ *Instance) error { return ErrFollowerLeft },
+	}); err != nil || copies != 1 {
+		t.Fatalf("%d copies, err %v", copies, err)
 	}
 }
 

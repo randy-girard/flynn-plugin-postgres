@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn/pkg/datastoreguard"
@@ -73,6 +75,118 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance) error {
 		return fmt.Errorf("switch %s to its upgraded copy: %w; the old primary is not back: %w; %w", original, err, back, postgres.ErrKeepCopy)
 	}
 	return fmt.Errorf("switch %s to its upgraded copy: %w; the old primary serves again", original, err)
+}
+
+// replaceable tells whether old, a follower as it was before an upgrade, still
+// follows primary, the new one. If it does not, the store gets its real role.
+func (h *handler) replaceable(old, primary *postgres.Instance) error {
+	if !h.live() {
+		return nil
+	}
+	name := primary.App
+	if now := h.store.Known(primary.ID); now != nil {
+		name = now.App
+	}
+	up, err := h.liveInstance(name)
+	if err != nil {
+		return fmt.Errorf("read the role of %s: %w", name, err)
+	}
+	app, err := h.client.GetApp(old.App)
+	gone := isNotFound(err) || instanceDeleting(app)
+	if err != nil && !gone {
+		return fmt.Errorf("read %s: %w", old.App, err)
+	}
+	var fol *postgres.Instance
+	if gone {
+		h.store.Forget(old.ID)
+	} else if fol, err = h.liveInstance(app.ID); err != nil {
+		return fmt.Errorf("read the role of %s: %w", old.App, err)
+	}
+	switch {
+	case up.Role != postgres.RolePrimary:
+		h.store.Refresh(up)
+		if fol != nil {
+			h.store.Refresh(fol)
+		}
+		return fmt.Errorf("%w: %s is the primary now. It may run the version from before; run pg:upgrade %s to upgrade it", postgres.ErrPrimaryLeft, up.LeaderID, up.LeaderID)
+	case gone:
+	case fol.Role == postgres.RoleFollower && slices.Contains([]string{up.App, up.ID, up.StableService(), primary.ID}, fol.LeaderID):
+		return nil
+	default:
+		h.store.Refresh(fol)
+	}
+	if h.log != nil {
+		h.log.Info("the upgrade does not replace a follower that was unfollowed or destroyed", "app", old.App, "primary", name)
+	}
+	return postgres.ErrFollowerLeft
+}
+
+// followerLockWait is how long an upgrade waits for another change of a follower
+// that it has copied. A failover can still go to the follower until the lock is
+// taken, so that is only after the copy.
+var followerLockWait = 2 * time.Minute
+
+// replaceUpgraded puts nf, a follower of an upgraded primary, in place of old: it
+// gets the name, and the apps. Nobody can promote or unfollow either of them
+// meanwhile. A crash is settled like that of any switch.
+func (h *handler) replaceUpgraded(old, nf *postgres.Instance) error {
+	var check func() error
+	var release func()
+	var err error
+	for deadline := time.Now().Add(followerLockWait); ; time.Sleep(manualPoll) {
+		check, release, err = h.claim(old.App, nf.App)
+		if !errors.Is(err, pluginkit.ErrLocked) || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	for _, app := range []string{old.App, nf.App} {
+		if err := h.settleStored(app, false, check); err != nil {
+			return err
+		}
+	}
+	primary, err := h.store.Get(nf.LeaderID)
+	if err != nil {
+		return fmt.Errorf("the primary %s of %s: %w", nf.LeaderID, nf.App, err)
+	}
+	if err := h.replaceable(old, primary); err != nil {
+		return err
+	}
+	if err := h.refuseWritable(nf.App); err != nil {
+		return err
+	}
+	ad := h.settleAdoption(check)
+	ad.Note = map[string]string{noteKind: switchReplace}
+	_, err = adoptAppName(h.client, ad, old, nf)
+	switch {
+	case errors.Is(err, pluginkit.ErrUnsettled):
+		return fmt.Errorf("%w; the plugin finishes or undoes it as soon as it can: %w", err, postgres.ErrKeepCopy)
+	case err != nil && !errors.Is(err, pluginkit.ErrKept):
+		return err
+	}
+	if err := h.cutoverAttachedApps(old, nf); err != nil {
+		return err // The switch stays stored, and the watch tries this again.
+	}
+	return errors.Join(ad.Done(h.client, old.App), h.afterDrop()(old))
+}
+
+// refuseWritable is for an app that is to go, or to be another instance: a
+// primary has writes that nobody else has.
+func (h *handler) refuseWritable(app string) error {
+	inst, err := h.liveInstance(app)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the role of %s: %w", app, err)
+	}
+	if !isReplica(inst) {
+		return fmt.Errorf("%s was promoted or unfollowed, so it stays", app)
+	}
+	return nil
 }
 
 // dropRetired deletes the old primaries that upgrades of app put aside. One
