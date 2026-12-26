@@ -600,6 +600,16 @@ one-off jobs are refused) as a plugin CLI job, the `flynn-host` form on
 running. `flynn-*-api` refuses any subcommand it does not know (exit 2) instead
 of starting the API server.
 
+Run maintenance after every plugin update, also when the engine version stays
+the same. `plugin:update` does not touch running instances, and fixes in the
+code around the engine come with the image.
+
+Images of plugin releases up to v20261126.0.0 put the URL of the primary, with
+its password, in the arguments of `pg_basebackup` while a new follower copies.
+The host's process list shows it. Maintenance ends this, but it does not change
+a password. If someone may have seen one, make a new resource and move the data
+there.
+
 #### Resources made by an older plugin
 
 `pg:maintenance` also adds what such a resource lacks. A resource that lacks
