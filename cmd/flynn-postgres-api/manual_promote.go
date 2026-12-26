@@ -136,6 +136,11 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		return nil, fmt.Errorf("promote refused: %w", err)
 	}
 	leader := h.leaderOf(fol)
+	if leader != nil && !opts.PrimaryDown {
+		if err := h.settleFollowers(leader, opts.Force); err != nil {
+			return nil, fmt.Errorf("promote refused: %w", err)
+		}
+	}
 	if leader == nil {
 		return nil, fmt.Errorf("promote refused: primary %s of %s is not known to the plugin; nothing was changed", leaderApp, fol.App)
 	}
@@ -558,6 +563,10 @@ func (h *handler) waitApplied(fol *postgres.Instance, target int64, haveTarget b
 	}
 }
 
+// errNotWritable also says that nothing is known about the instance: it may only
+// restart.
+var errNotWritable = errors.New("failed verification")
+
 // verifyWritable polls the restarted job until it is out of recovery,
 // accepts a write, and (when known) is at or past target.
 func (h *handler) verifyWritable(inst *postgres.Instance, target int64, haveTarget bool, wait time.Duration) error {
@@ -580,7 +589,7 @@ func (h *handler) verifyWritable(inst *postgres.Instance, target int64, haveTarg
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s failed verification within %s: %s", inst.App, wait, last)
+			return fmt.Errorf("%s %w within %s: %s", inst.App, errNotWritable, wait, last)
 		}
 		time.Sleep(manualPoll)
 	}

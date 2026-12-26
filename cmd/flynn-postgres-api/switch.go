@@ -201,7 +201,7 @@ func (h *handler) settleStored(name string, force bool, check func() error) erro
 	if err != nil {
 		return err
 	}
-	what, err := h.settleSwitch(app, name, check, true)
+	what, err := h.settleSwitch(app, name, check, commandGivesUp(force))
 	if err != nil {
 		return fmt.Errorf("an earlier switch of %s is not finished, and cannot be ended yet: %w", name, err)
 	}
@@ -219,6 +219,41 @@ func (h *handler) settleStored(name string, force bool, check func() error) erro
 	}
 	if err != nil {
 		return fmt.Errorf("an earlier switch of %s was undone, and its primary is not back yet: %w", name, err)
+	}
+	return nil
+}
+
+// commandGivesUp is giveUp of settleSwitch for a command. It does the rest itself
+// and says what fails, so it need not leave that to the watch. But it does not
+// know whether a primary that is silent now is gone, unless the user forces it.
+func commandGivesUp(force bool) func(error) bool {
+	return func(err error) bool { return force || !errors.Is(err, errNotWritable) }
+}
+
+// settleFollowers ends what a dead process left of a change of a follower of
+// leader. The caller has locked leader, so a change that runs has not stored
+// anything yet, or only has apps to deploy: that one keeps its lock.
+func (h *handler) settleFollowers(leader *postgres.Instance, force bool) error {
+	apps, err := h.client.AppList()
+	if err != nil {
+		return fmt.Errorf("%w: look for unfinished changes of the followers of %s: %w", errControllerUnavailable, leader.App, err)
+	}
+	for _, app := range apps {
+		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" || !postgresApp(app) {
+			continue
+		}
+		inst, err := h.liveInstance(app.ID)
+		if err != nil {
+			return fmt.Errorf("read the role of %s, which has an unfinished change: %w", app.Name, err)
+		}
+		if !(liveInstance{inst}).follows(leader) {
+			continue
+		}
+		what, err := h.settleSwitch(app, "", nil, commandGivesUp(force))
+		if err != nil {
+			return fmt.Errorf("a change of the follower %s is not finished, and cannot be ended yet: %w", app.Name, err)
+		}
+		h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
 	}
 	return nil
 }
@@ -635,7 +670,7 @@ func (h *handler) startSettling(term *failoverTerm) {
 		}
 		h.work.start(term.ctx, h.promotes, names, func(*workTask) {
 			start := h.now()
-			what, err := h.settleSwitch(app, "", nil, term.down.failedFor(key, start) >= finishWait)
+			what, err := h.settleSwitch(app, "", nil, func(error) bool { return term.down.failedFor(key, start) >= finishWait })
 			if errors.Is(err, errUnfinished) {
 				term.down.failed(key, start, h.now())
 			}
@@ -675,9 +710,9 @@ const settledUndone = " undone"
 
 // settleSwitch ends the switch that is stored on app. held is an app that the
 // caller has claimed, with its check, or "". When the new primary stays and what
-// follows fails, the switch stays too (errUnfinished), but not with last: then
-// the user gets an event, and nobody tries again.
-func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error, last bool) (what string, err error) {
+// follows fails, the switch stays too (errUnfinished), unless giveUp says so:
+// then the user gets an event, and nobody tries again.
+func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error, giveUp func(error) bool) (what string, err error) {
 	s, err := pluginkit.SwitchOf(app)
 	if err != nil {
 		return "", err
@@ -709,7 +744,7 @@ func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error,
 		return kind + settledUndone, nil
 	}
 	if err := h.finishSwitch(s); err != nil {
-		if !last {
+		if !giveUp(err) {
 			return "", fmt.Errorf("%s: %w: %w", kind, errUnfinished, err)
 		}
 		h.reportUnfinished(s, err)

@@ -140,7 +140,19 @@ func (h *handler) claimSoon(apps ...string) (check func() error, release func(),
 // gets the name, and the apps. Nobody can promote or unfollow either of them, or
 // promote another follower of their primary, meanwhile. A crash is settled like
 // that of any switch.
+//
+// The copy took long, so it waits when an earlier switch cannot be ended yet,
+// and has no lock then: its primary may be down, and a failover needs them.
 func (h *handler) replaceUpgraded(old, nf *postgres.Instance) error {
+	for deadline := time.Now().Add(followerLockWait); ; time.Sleep(manualPoll) {
+		err := h.replaceLocked(old, nf)
+		if !errors.Is(err, errUnfinished) || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
+func (h *handler) replaceLocked(old, nf *postgres.Instance) error {
 	ownCheck, release, err := h.claimSoon(old.App, nf.App)
 	if err != nil {
 		return err
@@ -182,6 +194,9 @@ func (h *handler) replaceUpgraded(old, nf *postgres.Instance) error {
 	case err != nil && !errors.Is(err, pluginkit.ErrKept):
 		return err
 	}
+	// The rest does not need the primary, and can take long. A failover of it does
+	// not wait for that.
+	primaryRelease()
 	if err := h.cutoverAttachedApps(old, nf); err != nil {
 		return err // The switch stays stored, and the watch tries this again.
 	}

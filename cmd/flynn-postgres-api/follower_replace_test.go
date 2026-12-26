@@ -192,13 +192,13 @@ func TestImageSwapClaimHeld(t *testing.T) {
 		{Name: "postgresql-valley-30620", Meta: map[string]string{imageSwapMetaKey: "job-a"}},
 		{Name: "postgresql-upland-22935", Meta: map[string]string{}},
 	}}
-	if !imageSwapClaimHeld(f, "postgresql-valley-30620") {
+	if imageSwapClaim(f, "postgresql-valley-30620") != "job-a" {
 		t.Fatal("claimed swap must block follower replace")
 	}
-	if imageSwapClaimHeld(f, "postgresql-upland-22935") {
+	if imageSwapClaim(f, "postgresql-upland-22935") != "" {
 		t.Fatal("empty meta is not a claim")
 	}
-	if imageSwapClaimHeld(f, "missing") {
+	if imageSwapClaim(f, "missing") != "" {
 		t.Fatal("missing app is not a claim")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -418,7 +419,7 @@ func (h *handler) skipFollowerReplace(fol *postgres.Instance) string {
 		// it must not be torn down as broken (NEW-33, as redis NEW-20).
 		down, known := primaryObservedDown(h, primary.App)
 		leaderDown = down && known
-		leaderSwap = imageSwapClaimHeld(h.client, primary.App) || imageSwapClaimHeld(h.client, fol.LeaderID)
+		leaderSwap = h.imageSwapClaimed(primary.App) || h.imageSwapClaimed(fol.LeaderID)
 		if h.client != nil && !leaderSwap {
 			s, err := h.switchOn(primary.App)
 			leaderSwap = err == nil && s != nil
@@ -530,19 +531,33 @@ func livePostgresRole(c interface {
 	return strings.ToLower(strings.TrimSpace(rel.Env["FLYNN_POSTGRES_ROLE"]))
 }
 
-func imageSwapClaimHeld(c interface {
+// imageSwapClaimed reports whether an API job swaps the image of app. The claim
+// has the id of that job, and a job that died does not remove it.
+func (h *handler) imageSwapClaimed(app string) bool {
+	token := imageSwapClaim(h.client, app)
+	if token == "" {
+		return false
+	}
+	plugin, own := os.Getenv("FLYNN_APP_ID"), os.Getenv("FLYNN_JOB_ID")
+	if plugin == "" || own == "" || token == own {
+		return true
+	}
+	jobs, err := h.listAppJobs(plugin)
+	if err != nil || !slices.ContainsFunc(jobs, func(j *ct.Job) bool { return j != nil && j.ID == own }) {
+		return true // This list does not tell.
+	}
+	return slices.ContainsFunc(jobs, func(j *ct.Job) bool { return j != nil && j.ID == token && jobOccupies(j.State) })
+}
+
+func imageSwapClaim(c interface {
 	GetApp(string) (*ct.App, error)
-}, app string) bool {
-	if c == nil {
-		return false
+}, app string) string {
+	if c == nil || strings.TrimSpace(app) == "" {
+		return ""
 	}
-	app = strings.TrimSpace(app)
-	if app == "" {
-		return false
+	a, err := c.GetApp(strings.TrimSpace(app))
+	if err != nil || a == nil {
+		return ""
 	}
-	a, err := c.GetApp(app)
-	if err != nil || a == nil || a.Meta == nil {
-		return false
-	}
-	return strings.TrimSpace(a.Meta[imageSwapMetaKey]) != ""
+	return strings.TrimSpace(a.Meta[imageSwapMetaKey])
 }

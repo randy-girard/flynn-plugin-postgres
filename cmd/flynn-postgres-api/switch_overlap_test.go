@@ -810,7 +810,7 @@ func TestSiblingPromoteDuringAFollowerReplacement(t *testing.T) {
 			want := leader.App
 			if promoted == nil {
 				want = sib.App
-				if !errors.Is(err, postgres.ErrPrimaryLeft) {
+				if err != nil && !errors.Is(err, postgres.ErrPrimaryLeft) {
 					t.Errorf("same process %v, after %q: %v", sameProcess, ctl.op, err)
 				}
 			} else if !errors.Is(promoted, pluginkit.ErrLocked) || err != nil {
@@ -1031,4 +1031,189 @@ func (c *slowDeployCtl) DeployAppRelease(string, string, <-chan struct{}) error 
 	c.n++
 	c.spend()
 	return errors.New("the deploy did not end")
+}
+
+// moreFollowers adds n followers of leader that both processes know.
+func moreFollowers(t *testing.T, rig *promoteRig, two *handler, leader *postgres.Instance, auto bool, n int) (out []*postgres.Instance) {
+	t.Helper()
+	for range n {
+		fol := rig.addFollower(mustGet(t, rig.store, leader.ID), auto)
+		rig.ctl.apps[fol.App].Meta = map[string]string{"flynn-system-app": "true"}
+		out = append(out, fol)
+	}
+	two.adoptFailoverTargets(rig.ctl)
+	return out
+}
+
+// A promote died before the apps moved, and its new primary does not answer for
+// a moment. A command that ends old switches first must not give that one up:
+// its apps would stay on the stopped primary.
+func TestCommandKeepsAPromoteWhosePrimaryDoesNotAnswer(t *testing.T) {
+	for _, command := range []string{"promote a sibling", "promote again", "replace"} {
+		rig, two, leader, fol := overlapRig(t, false)
+		more := moreFollowers(t, rig, two, leader, false, 2)
+		promoteThenCrash(t, rig, fol)
+		silent := func(yes bool) {
+			rig.mu.Lock()
+			defer rig.mu.Unlock()
+			rig.nodes[fol.App].unreadable = yes
+		}
+		silent(true)
+		var err error
+		if command == "replace" {
+			time.AfterFunc(300*time.Millisecond, func() { silent(false) })
+			// It waits for that, without any lock: the copy took hours. Here fol
+			// is the primary then, so there is nothing to replace.
+			if err = two.afterReplace()(mustGet(t, two.store, more[0].App), mustGet(t, two.store, more[1].App)); !errors.Is(err, postgres.ErrPrimaryLeft) {
+				t.Errorf("%s: %v", command, err)
+			}
+		} else {
+			target := fol.App
+			if command == "promote a sibling" {
+				target = more[0].App
+			}
+			if _, err = two.promoteFollower(target, promoteOptions{}); !errors.Is(err, errUnfinished) || len(rig.marked()) != 1 {
+				t.Errorf("%s: %v, stored on %v", command, err, rig.marked())
+			}
+			silent(false)
+		}
+		two.settleSwitches(newFailoverDowntime())
+		if len(rig.marked()) != 0 || rig.shopOn() != fol.App {
+			t.Errorf("%s: stored on %v, the app is on %s, want %s", command, rig.marked(), rig.shopOn(), fol.App)
+		}
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// Force goes on without a primary that is gone.
+func TestForcedPromoteGivesUpTheRestOfAnOldOne(t *testing.T) {
+	rig, two, _, fol := overlapRig(t, false)
+	promoteThenCrash(t, rig, fol)
+	rig.mu.Lock()
+	rig.nodes[fol.App].unreadable = true
+	rig.mu.Unlock()
+	_, err := two.promoteFollower(fol.App, promoteOptions{Force: true})
+	if errors.Is(err, errUnfinished) || len(rig.marked()) != 0 {
+		t.Errorf("%v, stored on %v", err, rig.marked())
+	}
+}
+
+// The API process died while it put a replacement in place of a follower. A
+// promote of another follower restarts all of them on the new primary, and has
+// to end that first.
+func TestSiblingPromoteAfterACrashedReplacement(t *testing.T) {
+	steps := 0
+	for _, after := range []bool{false, true} {
+		for at := 1; ; at++ {
+			rig, two, leader, fol := overlapRig(t, false)
+			more := moreFollowers(t, rig, two, leader, false, 2)
+			sib, nf := more[0], more[1]
+			ctl := &crashCtl{promoteCtl: rig.ctl, at: at, after: after}
+			rig.h.client = ctl
+			if !crashes(func() { _ = rig.h.afterReplace()(mustGet(t, rig.store, fol.ID), mustGet(t, rig.store, nf.ID)) }) {
+				break
+			}
+			rig.h.client = rig.ctl
+			steps++
+			if _, err := two.promoteFollower(sib.App, promoteOptions{}); err != nil {
+				t.Errorf("crash at %q, written=%v: %v", ctl.op, after, err)
+			}
+			for range 3 {
+				two.settleSwitches(newFailoverDowntime())
+			}
+			for _, name := range []string{fol.App, nf.App} {
+				if _, err := rig.ctl.GetApp(name); err != nil {
+					continue // One of them took the other's place.
+				}
+				follows := ""
+				if rel := rig.ctl.releases[rig.ctl.runningRelease(name)]; rel != nil {
+					follows = rel.Env["FLYNN_POSTGRES_LEADER"]
+				}
+				if follows != sib.App || rig.jobs(name) != 1 {
+					t.Errorf("crash at %q, written=%v: %s has %d jobs and follows %q, want %s", ctl.op, after, name, rig.jobs(name), follows, sib.App)
+				}
+			}
+			if len(rig.marked()) != 0 || len(rig.primaries()) != 1 {
+				t.Errorf("crash at %q, written=%v: stored on %v, primaries %v", ctl.op, after, rig.marked(), rig.primaries())
+			}
+		}
+	}
+	if steps < 10 {
+		t.Fatalf("only %d steps", steps)
+	}
+}
+
+// The apps of a replaced follower can take minutes to deploy. The primary can
+// die then, and its failover does not wait for them.
+func TestFailoverDuringTheDeployOfAReplacedFollower(t *testing.T) {
+	rig, two, leader, fol := overlapRig(t, false)
+	auto := moreFollowers(t, rig, two, leader, true, 1)[0]
+	nf := moreFollowers(t, rig, two, leader, false, 1)[0]
+	url := "postgres://ro@leader." + fol.App + ".discoverd:5432/db"
+	rig.ctl.addApp("reports", map[string]string{"DATABASE_URL": url, "FLYNN_POSTGRES": fol.App})
+	rig.ctl.resources[1].Apps = []string{"reports"}
+	rig.ctl.resources[1].Env["DATABASE_URL"] = url
+	died := false
+	rig.h.client = &duringDeployCtl{promoteCtl: rig.ctl, do: func() {
+		died = true
+		killPrimary(rig, leader)
+		if _, err := two.promoteFollower(auto.App, promoteOptions{PrimaryDown: true, Target: 5000}); err != nil {
+			t.Errorf("failover: %v", err)
+		}
+	}}
+	if err := rig.h.afterReplace()(mustGet(t, rig.store, fol.ID), mustGet(t, rig.store, nf.ID)); err != nil || !died {
+		t.Errorf("replacement: %v, deployed %v", err, died)
+	}
+	if got := rig.primaries(); !slices.Equal(got, []string{auto.App}) || len(rig.marked()) != 0 {
+		t.Errorf("primaries %v, stored on %v", got, rig.marked())
+	}
+}
+
+type duringDeployCtl struct {
+	*promoteCtl
+	do func()
+}
+
+func (c *duringDeployCtl) DeployAppRelease(app, rel string, stop <-chan struct{}) error {
+	if do := c.do; do != nil {
+		c.do = nil
+		do()
+	}
+	return c.promoteCtl.DeployAppRelease(app, rel, stop)
+}
+
+// The claim of an image swap ends with the API job that made it. Else a job
+// that died keeps the watch from repairing followers until the next maintenance.
+func TestImageSwapClaimEndsWithItsJob(t *testing.T) {
+	t.Setenv("FLYNN_APP_ID", "plugin-app")
+	t.Setenv("FLYNN_JOB_ID", "host1-me")
+	jobs := []*ct.Job{{ID: "host1-me", State: ct.JobStateUp}, {ID: "host1-other", State: ct.JobStateUp}, {ID: "host1-dead", State: ct.JobStateDown}}
+	for _, c := range []struct {
+		claim string
+		jobs  []*ct.Job
+		err   error
+		held  bool
+	}{
+		{"", jobs, nil, false},
+		{"host1-me", jobs, nil, true},
+		{"host1-other", jobs, nil, true},
+		{"host1-dead", jobs, nil, false},
+		{"host1-gone", jobs, nil, false},
+		{"host1-gone", nil, errors.New("controller unavailable"), true},
+		{"host1-gone", jobs[1:], nil, true}, // a list without this job is not to be trusted
+	} {
+		rig, _, leader, _ := overlapRig(t, false)
+		rig.ctl.apps[leader.App].Meta[imageSwapMetaKey] = c.claim
+		rig.h.jobs = func(app string) ([]*ct.Job, error) {
+			if app != "plugin-app" {
+				t.Errorf("jobs of %q", app)
+			}
+			return c.jobs, c.err
+		}
+		if held := rig.h.imageSwapClaimed(leader.App); held != c.held {
+			t.Errorf("claim %q, %d jobs, %v: held %v", c.claim, len(c.jobs), c.err, held)
+		}
+	}
 }
