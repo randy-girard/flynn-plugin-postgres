@@ -825,8 +825,9 @@ and their comments. Every instance database gets `uuid-ossp`, `pgcrypto` and
 `pg_stat_statements` from the OS `postgres` role, so the instance login can
 neither drop them (`--clean`) nor comment on them, and `--exit-on-error` would
 stop the restore at the first one. Each skipped extension is created with
-`CREATE EXTENSION IF NOT EXISTS` first (a no-op when the database has it); one
-the login may not create fails the restore only if a restored object needs it.
+`CREATE EXTENSION IF NOT EXISTS` first, in the schema that it has in the source (a
+no-op when the database has it). One that the login may not create fails the restore
+only if a restored object needs it, and the error then names it.
 The restore spools the dump to a temporary file, because it reads the table of
 contents before the data.
 

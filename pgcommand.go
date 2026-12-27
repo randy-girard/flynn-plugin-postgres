@@ -138,6 +138,17 @@ func PgRestoreListCommand(archive string) PGCommand {
 // and one of them may be gone: a removed follower's login or a dropped user.
 // Inside the restore the first such GRANT failed it (DATA-20).
 func PgRestorePrivilegesCommand(archive, list, out string) PGCommand {
+	return pgRestoreScriptCommand(archive, list, out)
+}
+
+// PgRestoreExtensionsCommand writes the CREATE EXTENSION statements of archive
+// (list is their ExtensionsTOCList) to the SQL file out. Only they have the
+// schemas: the table of contents does not.
+func PgRestoreExtensionsCommand(archive, list, out string) PGCommand {
+	return pgRestoreScriptCommand(archive, list, out)
+}
+
+func pgRestoreScriptCommand(archive, list, out string) PGCommand {
 	return PGCommand{Args: []string{"pg_restore", "--no-owner", "-L", list, "-f", out, archive}}
 }
 
@@ -293,31 +304,91 @@ func PrivilegeErrors(stderr string) error {
 	return fmt.Errorf("%s", strings.Join(lines, "; "))
 }
 
-// RestoreTOCList drops the EXTENSION entries and their comments from a
-// pg_restore -l listing and returns the extension names. Every instance
-// database has uuid-ossp, pgcrypto and pg_stat_statements created by the OS
-// postgres role, so the instance login can neither DROP (--clean) nor COMMENT
-// on them, and --exit-on-error would stop the restore at the first one.
-func RestoreTOCList(toc string) (string, []string) {
+// ExtensionsTOCList keeps only the EXTENSION entries of a pg_restore -l listing.
+func ExtensionsTOCList(toc string) string {
 	var b strings.Builder
-	var exts []string
+	for _, line := range strings.Split(toc, "\n") {
+		if !strings.HasPrefix(line, ";") && tocDescribes(line, "EXTENSION - ") {
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// DumpExtension is an extension of a dump.
+type DumpExtension struct {
+	Name string
+	// SQL creates its schema, if that is in the dump, and the extension.
+	SQL []string
+	// schema is in the dump.
+	schema string
+}
+
+// sqlIdent is a name in the SQL of a dump. One without quotes is in small letters.
+const sqlIdent = `("(?:[^"]|"")+"|[a-z_][a-z0-9_]*)`
+
+var createExtensionRE = regexp.MustCompile(`^CREATE EXTENSION IF NOT EXISTS ` + sqlIdent + ` WITH SCHEMA ` + sqlIdent + `$`)
+
+// DumpExtensions reads the output of PgRestoreExtensionsCommand. It ignores what
+// is not CREATE EXTENSION.
+func DumpExtensions(toc, script string) []DumpExtension {
+	schemas := map[string]bool{}
+	for _, line := range strings.Split(toc, "\n") {
+		if name, ok := tocSchema(line); ok {
+			schemas[name] = true
+		}
+	}
+	var exts []DumpExtension
+	for _, sql := range splitStatements(script) {
+		m := createExtensionRE.FindStringSubmatch(sql)
+		if m == nil {
+			continue
+		}
+		ext := DumpExtension{Name: sqlName(m[1])}
+		if schema := sqlName(m[2]); schemas[schema] {
+			ext.schema = schema
+			ext.SQL = append(ext.SQL, "CREATE SCHEMA IF NOT EXISTS "+m[2])
+		}
+		ext.SQL = append(ext.SQL, sql)
+		exts = append(exts, ext)
+	}
+	return exts
+}
+
+// sqlName is the name that ident, a match of sqlIdent, stands for.
+func sqlName(ident string) string {
+	if quoted, ok := strings.CutPrefix(ident, `"`); ok {
+		return strings.ReplaceAll(strings.TrimSuffix(quoted, `"`), `""`, `"`)
+	}
+	return ident
+}
+
+// RestoreTOCList drops the EXTENSION entries and their comments from a
+// pg_restore -l listing. Every instance database has uuid-ossp, pgcrypto and
+// pg_stat_statements created by the OS postgres role, so the instance login can
+// neither DROP (--clean) nor COMMENT on them, and --exit-on-error would stop the
+// restore at the first one. The caller creates exts first, so their schemas are
+// dropped from the listing too: --clean cannot drop a schema with an extension
+// in it.
+func RestoreTOCList(toc string, exts []DumpExtension) string {
+	var b strings.Builder
 	for _, line := range strings.Split(toc, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		if !strings.HasPrefix(line, ";") {
-			if name, ok := tocExtension(line); ok {
-				exts = append(exts, name)
+			if tocDescribes(line, "EXTENSION - ") || tocDescribes(line, "COMMENT - EXTENSION ") {
 				continue
 			}
-			if tocDescribes(line, "COMMENT - EXTENSION ") {
+			if name, ok := tocSchema(line); ok && slices.ContainsFunc(exts, func(e DumpExtension) bool { return e.schema == name }) {
 				continue
 			}
 		}
 		b.WriteString(line)
 		b.WriteString("\n")
 	}
-	return b.String(), exts
+	return b.String()
 }
 
 // tocDescribes reports whether a TOC line ("<id>; <tableoid> <oid> <desc>")
@@ -331,30 +402,17 @@ func tocDescribes(line, prefix string) bool {
 	return len(fields) == 3 && strings.HasPrefix(fields[2], prefix)
 }
 
-func tocExtension(line string) (string, bool) {
-	if !tocDescribes(line, "EXTENSION - ") {
+// tocSchema is the name in a SCHEMA entry, which ends with the owner.
+func tocSchema(line string) (string, bool) {
+	if strings.HasPrefix(line, ";") || !tocDescribes(line, "SCHEMA - ") {
 		return "", false
 	}
-	_, rest, _ := strings.Cut(line, "; ")
-	desc := strings.SplitN(rest, " ", 3)[2]
-	return strings.TrimSpace(strings.TrimPrefix(desc, "EXTENSION - ")), true
-}
-
-// CreateExtensionSQL re-creates an extension skipped by RestoreTOCList when
-// the target database lacks it. IF NOT EXISTS makes it a no-op (without an
-// ownership check) for one the instance already has.
-func CreateExtensionSQL(name string) (string, error) {
-	if name == "" {
-		return "", fmt.Errorf("extension name is required")
+	_, name, _ := strings.Cut(line, "SCHEMA - ")
+	end := strings.LastIndexByte(name, ' ')
+	if end < 0 {
+		return "", false
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c == '-' {
-			continue
-		}
-		return "", fmt.Errorf("unsupported extension name %q", name)
-	}
-	return `CREATE EXTENSION IF NOT EXISTS "` + name + `"`, nil
+	return name[:end], true
 }
 
 func libpqCommandURL(connURL, database string) (string, string, error) {

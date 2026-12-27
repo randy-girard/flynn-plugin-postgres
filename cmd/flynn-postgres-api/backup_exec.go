@@ -95,9 +95,10 @@ func ensureDatabase(ctx context.Context, connURL, database string) (created bool
 // restoreArchive runs pg_restore into database without the dump's EXTENSION
 // entries, which the instance login cannot drop or comment on. The dump is
 // read more than once (TOC, then data), so it has to be a file. Skipped
-// extensions are created IF NOT EXISTS first; one the login may not create is
-// left to fail the restore if anything needs it. load runs pg_restore with the
-// entries in the file list: restoreData, or loadData for an empty database.
+// extensions are created IF NOT EXISTS first, in the schema that they had; one
+// the login may not create is left to fail the restore if anything needs it.
+// load runs pg_restore with the entries in the file list: restoreData, or
+// loadData for an empty database.
 func restoreArchive(ctx context.Context, connURL, database string, r io.Reader, load func(ctx context.Context, connURL, database, archive, list string) error) error {
 	dir, err := os.MkdirTemp("", "flynn-postgres-restore-")
 	if err != nil {
@@ -108,28 +109,46 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader, 
 	if err != nil {
 		return err
 	}
+	return restoreFile(ctx, connURL, database, dir, archive, load, func(msg string) { restoreLog.Warn(msg, "database", database) })
+}
+
+// restoreFile is restoreArchive for a file. Its own files go into dir, and warn gets
+// what does not fail the restore.
+func restoreFile(ctx context.Context, connURL, database, dir, archive string, load func(ctx context.Context, connURL, database, archive, list string) error, warn func(string)) error {
 	var toc bytes.Buffer
 	if err := runPG(ctx, postgres.PgRestoreListCommand(archive), nil, &toc); err != nil {
 		return err
 	}
-	list, exts := postgres.RestoreTOCList(toc.String())
-	listPath := filepath.Join(dir, "list")
-	if err := os.WriteFile(listPath, []byte(list), 0600); err != nil {
+	exts, err := dumpExtensions(ctx, dir, archive, toc.String())
+	if err != nil {
 		return err
 	}
-	for _, name := range exts {
-		sql, err := postgres.CreateExtensionSQL(name)
-		if err != nil {
-			continue
+	listPath := filepath.Join(dir, "list")
+	if err := os.WriteFile(listPath, []byte(postgres.RestoreTOCList(toc.String(), exts)), 0600); err != nil {
+		return err
+	}
+	var missing []string
+	for _, ext := range exts {
+		var args []string
+		for _, sql := range ext.SQL {
+			args = append(args, "-c", sql)
 		}
-		create, err := postgres.PsqlStatement(connURL, database, "-c", sql)
+		create, err := postgres.PsqlStatement(connURL, database, args...)
 		if err != nil {
 			return err
 		}
-		_ = runPG(ctx, create, nil, io.Discard)
+		if err := runPG(ctx, create, nil, io.Discard); err != nil {
+			missing = append(missing, fmt.Sprintf("the extension %s could not be created: %s", ext.Name, err))
+		}
 	}
 	if err := load(ctx, connURL, database, archive, listPath); err != nil {
+		if len(missing) > 0 {
+			return fmt.Errorf("%w\n%s", err, strings.Join(missing, "\n"))
+		}
 		return err
+	}
+	for _, m := range missing {
+		warn(m)
 	}
 	// The data is in place. A privilege that the server refuses does not fail the
 	// restore, but a restore that could not run the GRANTs at all did not work.
@@ -142,12 +161,38 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader, 
 		}
 	}
 	if err != nil {
-		restoreLog.Warn("restored the data, but not every privilege", "database", database, "err", err)
+		warn("restored the data, but not every privilege: " + err.Error())
 	}
 	if readersErr != nil {
-		restoreLog.Warn("grant the followers' logins after a restore", "database", database, "err", readersErr)
+		warn("grant the followers' logins after a restore: " + readersErr.Error())
 	}
 	return nil
+}
+
+// dumpExtensions reads the extensions of a dump with the table of contents toc.
+func dumpExtensions(ctx context.Context, dir, archive, toc string) ([]postgres.DumpExtension, error) {
+	list := postgres.ExtensionsTOCList(toc)
+	if list == "" {
+		return nil, nil
+	}
+	script, err := dumpScript(ctx, dir, "extensions", list, func(list, out string) postgres.PGCommand {
+		return postgres.PgRestoreExtensionsCommand(archive, list, out)
+	})
+	return postgres.DumpExtensions(toc, script), err
+}
+
+// dumpScript returns the SQL that cmd writes for the entries in list. name is for
+// its files in dir.
+func dumpScript(ctx context.Context, dir, name, list string, cmd func(list, out string) postgres.PGCommand) (string, error) {
+	listPath, sqlPath := filepath.Join(dir, name+".list"), filepath.Join(dir, name+".sql")
+	if err := os.WriteFile(listPath, []byte(list), 0600); err != nil {
+		return "", err
+	}
+	if err := runPG(ctx, cmd(listPath, sqlPath), nil, io.Discard); err != nil {
+		return "", err
+	}
+	script, err := os.ReadFile(sqlPath)
+	return string(script), err
 }
 
 // Tests shorten these.
@@ -199,18 +244,13 @@ func restorePrivileges(ctx context.Context, connURL, database, dir, archive, toc
 	if list == "" {
 		return nil
 	}
-	listPath, sqlPath := filepath.Join(dir, "privileges.list"), filepath.Join(dir, "privileges.sql")
-	if err := os.WriteFile(listPath, []byte(list), 0600); err != nil {
-		return err
-	}
-	if err := runPG(ctx, postgres.PgRestorePrivilegesCommand(archive, listPath, sqlPath), nil, io.Discard); err != nil {
-		return err
-	}
-	script, err := os.ReadFile(sqlPath)
+	script, err := dumpScript(ctx, dir, "privileges", list, func(list, out string) postgres.PGCommand {
+		return postgres.PgRestorePrivilegesCommand(archive, list, out)
+	})
 	if err != nil {
 		return err
 	}
-	batches, skipped := postgres.PrivilegeStatements(string(script))
+	batches, skipped := postgres.PrivilegeStatements(script)
 	var errs []error
 	if skipped > 0 {
 		errs = append(errs, fmt.Errorf("%d statements in the dump are not privileges", skipped))

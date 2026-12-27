@@ -25,7 +25,7 @@ const instanceDumpTOC = `;
 `
 
 func TestRestoreTOCListSkipsExtensions(t *testing.T) {
-	list, exts := RestoreTOCList(instanceDumpTOC)
+	list := RestoreTOCList(instanceDumpTOC, nil)
 	for _, line := range strings.Split(list, "\n") {
 		if strings.Contains(line, "3079 ") || strings.Contains(line, "COMMENT - EXTENSION") {
 			t.Errorf("extension entry kept: %q", line)
@@ -36,19 +36,40 @@ func TestRestoreTOCListSkipsExtensions(t *testing.T) {
 			t.Errorf("list lost %q:\n%s", want, list)
 		}
 	}
-	if strings.Join(exts, ",") != "pg_stat_statements,pgcrypto,uuid-ossp" {
-		t.Errorf("extensions %q", exts)
+	if got := ExtensionsTOCList(instanceDumpTOC); strings.Count(got, "\n") != 3 || strings.Contains(got, "COMMENT") || strings.Contains(got, "TABLE") {
+		t.Errorf("extensions %q", got)
 	}
 }
 
-func TestCreateExtensionSQLQuotesName(t *testing.T) {
-	sql, err := CreateExtensionSQL("uuid-ossp")
-	if err != nil || sql != `CREATE EXTENSION IF NOT EXISTS "uuid-ossp"` {
-		t.Fatalf("%q %v", sql, err)
+// EDGE-82: the extensions were created in public, and a column of a type of an
+// extension in another schema failed the restore.
+func TestDumpExtensionsKeepTheirSchema(t *testing.T) {
+	toc := instanceDumpTOC + "6; 2615 16500 SCHEMA - extensions app\n7; 2615 16501 SCHEMA - Odd \"one app\n8; 2615 16502 SCHEMA - extensions2 app\n" +
+		"3490; 0 0 COMMENT - SCHEMA extensions app\n222; 1259 16471 TABLE public SCHEMA - extensions app\n"
+	script := "SET statement_timeout = 0;\n\n--\n-- Name: citext; Type: EXTENSION; Schema: -; Owner: -\n--\n\n" +
+		"CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA extensions;\n" +
+		"CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;\n" +
+		"CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA \"Odd \"\"one\";\n" +
+		"CREATE EXTENSION IF NOT EXISTS cube WITH SCHEMA extensions CASCADE;\nDROP TABLE t;\n"
+	exts := DumpExtensions(toc, script)
+	want := [][]string{
+		{"citext", "CREATE SCHEMA IF NOT EXISTS extensions", "CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA extensions"},
+		// public is not in the dump.
+		{"uuid-ossp", `CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public`},
+		{"hstore", `CREATE SCHEMA IF NOT EXISTS "Odd ""one"`, `CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA "Odd ""one"`},
 	}
-	for _, bad := range []string{"", `x"; DROP TABLE t; --`, "a b"} {
-		if _, err := CreateExtensionSQL(bad); err == nil {
-			t.Errorf("accepted %q", bad)
+	if len(exts) != len(want) {
+		t.Fatalf("extensions %+v", exts)
+	}
+	for i, ext := range exts {
+		if got := append([]string{ext.Name}, ext.SQL...); !slices.Equal(got, want[i]) {
+			t.Errorf("got %q, want %q", got, want[i])
+		}
+	}
+	list := RestoreTOCList(toc, exts)
+	for line, kept := range map[string]bool{"SCHEMA - extensions app\n3": false, "SCHEMA - Odd": false, "SCHEMA - extensions2 app": true, "COMMENT - SCHEMA extensions": true, "TABLE public SCHEMA - extensions app": true, "6; 2615": false} {
+		if strings.Contains(list, line) != kept {
+			t.Errorf("%q in the list is not %v:\n%s", line, kept, list)
 		}
 	}
 }

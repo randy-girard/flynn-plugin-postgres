@@ -188,9 +188,13 @@ func fakeRestoreTools(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(dir, "toc"), []byte(toc), 0600); err != nil {
 		t.Fatal(err)
 	}
+	extensions := "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;\nCREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public;\n"
+	if err := os.WriteFile(filepath.Join(dir, "extensions"), []byte(extensions), 0600); err != nil {
+		t.Fatal(err)
+	}
 	restore := "#!/bin/sh\n" +
 		"if [ \"$1\" = -l ]; then cat '" + dir + "/toc'; exit 0; fi\n" +
-		"case \"$*\" in *\" -f \"*) while [ \"$1\" != -f ]; do shift; done; : > \"$2\"; exit 0;; esac\n" +
+		"case \"$*\" in *extensions.sql*) cp '" + dir + "/extensions' \"$5\"; exit 0;; *\" -f \"*) while [ \"$1\" != -f ]; do shift; done; : > \"$2\"; exit 0;; esac\n" +
 		"printf '%s\\n' \"$@\" > '" + dir + "/restore.argv'\n" +
 		"while [ $# -gt 0 ]; do if [ \"$1\" = -L ]; then cp \"$2\" '" + dir + "/restore.list'; fi; shift; done\n" +
 		"cat > '" + dir + "/restore.stdin'\n"
@@ -221,7 +225,7 @@ func checkRestoreSkipsExtensions(t *testing.T, dir string) {
 		t.Errorf("restore stdin %q", in)
 	}
 	psql, _ := os.ReadFile(filepath.Join(dir, "psql.argv"))
-	for _, want := range []string{`CREATE EXTENSION IF NOT EXISTS "uuid-ossp"`, `CREATE EXTENSION IF NOT EXISTS "pg_stat_statements"`} {
+	for _, want := range []string{`CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public`, `CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public`} {
 		if !strings.Contains(string(psql), want) {
 			t.Errorf("psql never ran %s: %q", want, psql)
 		}
@@ -320,6 +324,10 @@ func TestRestoreReappliesGrants(t *testing.T) {
 // commands in the API, which has the cluster's keys.
 func TestRestoreRunsNoShellCommandFromTheDump(t *testing.T) {
 	dir := fakeRestoreTools(t)
+	extensions := "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;\nCREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public;\n"
+	if err := os.WriteFile(filepath.Join(dir, "extensions"), []byte(extensions), 0600); err != nil {
+		t.Fatal(err)
+	}
 	restore := "#!/bin/sh\n" +
 		"if [ \"$1\" = -l ]; then cat '" + dir + "/toc'; exit 0; fi\n" +
 		"while [ $# -gt 0 ]; do if [ \"$1\" = -f ]; then printf '%s\\n' 'GRANT SELECT ON TABLE a TO b;' '\\! touch pwned' 'GRANT SELECT ON TABLE c TO d;' > \"$2\"; fi; shift; done\n"
