@@ -533,9 +533,14 @@ again when that answers with the same database (`system_identifier`); until then
 files stay. A primary that came back on an empty volume has another database, so the log of
 the follower says that, and the follower waits: it can have the only copy.
 
-A follower copies its primary into `/data/.flynn-copy` and moves `PG_VERSION` to `/data`
-last. When its job is killed in the copy, the next start sees no `PG_VERSION`, or no
-`global/pg_control` after an older version of the plugin, and copies again.
+A follower copies its primary into `/data/.flynn-copy`. When `pg_basebackup` has ended well
+it renames that to `/data/.flynn-copied` and moves the files to `/data`, `PG_VERSION` last.
+When its job is killed in the moves, the next start goes on with them, also while the
+primary is away. When it is killed before that, the next start copies again. It deletes what
+is there only after the primary has answered, with the same `system_identifier` when there is
+a `global/pg_control`. Until then its log says `waiting for the primary`. A
+`/data/.flynn-copy` with that file can be whole, because only the last sync was missing: it
+stays, but it is not started.
 
 Any other follower of a primary that came back empty keeps its data, also over a restart,
 and does not replicate. Its log says `database system identifier differs between the primary

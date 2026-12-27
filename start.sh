@@ -38,13 +38,17 @@ follower_basebackup() {
 
 # same_database is true when the primary answers and has the database that the
 # data directory is a copy of. A primary that came back on an empty volume has
-# another one, and then the copy can be the only one (NEW-213).
+# another one, and then the copy can be the only one (NEW-213). Without a control
+# file there is no database, and the answer of the primary is enough.
 same_database() {
   local primary_dsn primary_pw theirs ours
   primary_auth "$1"
   if [[ "${primary_dsn}" == *\?* ]]; then primary_dsn+="&"; else primary_dsn+="?"; fi
   theirs="$(PGPASSWORD="${primary_pw}" PGCONNECT_TIMEOUT=5 as_postgres "${PG_BIN}/psql" -XAt --no-password -d "${primary_dsn}replication=true" -c IDENTIFY_SYSTEM)" || return 1
   theirs="${theirs%%|*}"
+  if [[ -n "${theirs}" && ! -s "$2/global/pg_control" ]]; then
+    return 0
+  fi
   ours="$(as_postgres "${PG_BIN}/pg_controldata" -D "$2" | sed -n 's/^Database system identifier: *//p')"
   [[ -n "${theirs}" ]] || return 1
   if [[ "${theirs}" != "${ours}" ]]; then
@@ -54,22 +58,34 @@ same_database() {
 }
 
 # copy_primary makes the data directory $2 a copy of the primary at $1, for the
-# value $3 of FLYNN_POSTGRES_RESEED. The job can be killed at any point, so
-# PG_VERSION goes first and comes last: without it there is no whole copy.
+# value $3 of FLYNN_POSTGRES_RESEED. It deletes what is there, so the primary has
+# to have answered. The job can be killed at any point: .flynn-copy can be a part
+# of a copy, .flynn-copied is a whole one, and PG_VERSION comes last.
 copy_primary() {
-  local dir="$2" copy="$2/.flynn-copy" file
+  local dir="$2" copy="$2/.flynn-copy"
   rm -f "${dir}/PG_VERSION"
   find "${dir}" -mindepth 1 -delete
   follower_basebackup "$1" "${copy}"
+  if [[ -n "$3" ]]; then
+    echo "$3" > "${copy}/.flynn-reseed"
+  fi
+  mv "${copy}" "${dir}/.flynn-copied"
+  finish_copy "${dir}"
+}
+
+# finish_copy moves a whole copy to its place in the data directory $1. The next
+# start goes on with it when the job is killed: the primary can be lost by then.
+# The primary's own side directories are no part of its database.
+finish_copy() {
+  local dir="$1" copy="$1/.flynn-copied" file
   for file in "${copy}"/* "${copy}"/.[!.]*; do
-    # The primary's own side directory is no part of its database.
-    if [[ -e "${file}" && "${file}" != "${copy}/PG_VERSION" && "${file##*/}" != .flynn-copy ]]; then
+    case "${file##*/}" in
+      PG_VERSION | .flynn-copy | .flynn-copied) continue ;;
+    esac
+    if [[ -e "${file}" ]]; then
       mv "${file}" "${dir}/"
     fi
   done
-  if [[ -n "$3" ]]; then
-    echo "$3" > "${dir}/.flynn-reseed"
-  fi
   mv "${copy}/PG_VERSION" "${dir}/"
   rm -rf "${copy}"
 }
@@ -87,6 +103,11 @@ reseed="${FLYNN_POSTGRES_RESEED:-}"
 if [[ "${FLYNN_POSTGRES_ROLE:-}" != "follower" || -z "${primary_url}" ]]; then
   reseed=""
 fi
+if [[ ! -s /data/PG_VERSION && -s /data/.flynn-copied/PG_VERSION ]]; then
+  echo "the copy of the primary is whole: move it to its place"
+  finish_copy /data
+  chown -R postgres:postgres /data
+fi
 # pg_basebackup writes global/pg_control last. An older start.sh that was killed
 # in the copy left the other files. They are no database, and nobody can start
 # them.
@@ -96,31 +117,34 @@ if [[ "${FLYNN_POSTGRES_ROLE:-}" == "follower" && -n "${primary_url}" && -s /dat
 fi
 if [[ -s /data/PG_VERSION && -s /data/global/pg_control ]]; then
   # The job was killed at the end of a copy.
-  rm -rf /data/.flynn-copy
+  rm -rf /data/.flynn-copy /data/.flynn-copied
 fi
+copy_again=""
 if [[ -n "${reseed}" && -s /data/PG_VERSION && "$(cat /data/.flynn-reseed 2>/dev/null || true)" != "${reseed}" ]]; then
   echo "this data left the history of the primary: copy it again"
-  until same_database "${primary_url}" /data; do
-    echo "waiting for the primary"
-    sleep 5
-  done
-  rm -f /data/PG_VERSION
+  copy_again=yes
 fi
-if [[ ! -s /data/PG_VERSION ]]; then
-  if [[ -n "${primary_url}" ]]; then
-    # --checkpoint=fast: spread (the default) waits for the next scheduled
-    # checkpoint, which on an idle/empty primary can be checkpoint_timeout
-    # (5 minutes) because nothing fills WAL.
-    copy_primary "${primary_url}" /data "${reseed}"
-    chown -R postgres:postgres /data
-  else
-    as_postgres "${PG_BIN}/initdb" -D /data --auth-local=trust --auth-host=md5
-    # A restore runs in one transaction and locks every table in it. The
-    # default (64) is enough for about 700 tables. Set here only: a follower
-    # copies the file, and postgres refuses to run a follower whose value is
-    # lower than its primary's.
-    echo "max_locks_per_transaction = 1024" >> /data/postgresql.conf
+if [[ -n "${copy_again}" || ! -s /data/PG_VERSION && -n "${primary_url}" ]]; then
+  # What is there can be the only copy, also the one that a killed job left in
+  # .flynn-copy: nothing is deleted before the primary answers.
+  if [[ -n "$(ls -A /data)" ]]; then
+    until same_database "${primary_url}" /data && same_database "${primary_url}" /data/.flynn-copy; do
+      echo "waiting for the primary"
+      sleep 5
+    done
   fi
+  # --checkpoint=fast: spread (the default) waits for the next scheduled
+  # checkpoint, which on an idle/empty primary can be checkpoint_timeout
+  # (5 minutes) because nothing fills WAL.
+  copy_primary "${primary_url}" /data "${reseed}"
+  chown -R postgres:postgres /data
+elif [[ ! -s /data/PG_VERSION ]]; then
+  as_postgres "${PG_BIN}/initdb" -D /data --auth-local=trust --auth-host=md5
+  # A restore runs in one transaction and locks every table in it. The
+  # default (64) is enough for about 700 tables. Set here only: a follower
+  # copies the file, and postgres refuses to run a follower whose value is
+  # lower than its primary's.
+  echo "max_locks_per_transaction = 1024" >> /data/postgresql.conf
 fi
 
 conf=/data/postgresql.conf
