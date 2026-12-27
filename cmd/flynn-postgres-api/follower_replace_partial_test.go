@@ -65,8 +65,9 @@ func (c *replaceCtl) CreateApp(app *ct.App) error {
 	return nil
 }
 
-func (c *replaceCtl) DeleteApp(name string) (*ct.AppDeletion, error) {
+func (c *replaceCtl) DeleteApp(ref string) (*ct.AppDeletion, error) {
 	c.mu.Lock()
+	name := c.key(ref)
 	c.deleted = append(c.deleted, name)
 	delete(c.apps, name)
 	delete(c.current, name)

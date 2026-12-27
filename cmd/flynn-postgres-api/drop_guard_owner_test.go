@@ -64,7 +64,7 @@ func TestUpgradeDropIgnoresOtherAccountsUnattachedEnv(t *testing.T) {
 	if err := h.afterDrop()(&postgres.Instance{App: oldPrimary}); err != nil {
 		t.Fatalf("after-drop refused because of another account's env: %v", err)
 	}
-	if len(c.deleted) != 1 || c.deleted[0] != oldPrimary {
+	if len(c.deleted) != 1 || c.deleted[0] != "old-id" {
 		t.Fatalf("deleted %v, want the old primary", c.deleted)
 	}
 }

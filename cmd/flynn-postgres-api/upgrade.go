@@ -41,7 +41,7 @@ func (h *handler) afterDrop() func(*postgres.Instance) error {
 			return nil
 		}
 		// The name can be that of a retired instance, so only the mark counts.
-		_, err := pluginkit.InstanceApp(h.client, old.App, func(string) bool { return true })
+		app, err := pluginkit.InstanceApp(h.client, old.App, func(string) bool { return true })
 		if isNotFound(err) || errors.Is(err, pluginkit.ErrNoInstance) {
 			return nil // It is gone. A tenant's app can have the name now.
 		}
@@ -57,7 +57,7 @@ func (h *handler) afterDrop() func(*postgres.Instance) error {
 			}
 			return err
 		}
-		_, err = h.client.DeleteApp(old.App)
+		_, err = h.client.DeleteApp(app.ID)
 		if h.log != nil {
 			if err != nil {
 				h.log.Error("upgrade after-drop", "app", old.App, "err", err)

@@ -202,7 +202,7 @@ func TestAnUpgradeDeletesNoTenantsApp(t *testing.T) {
 		"a tenant's app has the name": {app: evil},
 		"the app is gone":             {app: "postgresql-gone-44444"},
 		"an unknown app":              {app: evil, err: errors.New("no answer"), fails: true},
-		"what the upgrade put aside":  {app: aside, want: []string{"delete " + aside}},
+		"what the upgrade put aside":  {app: aside, want: []string{"delete aside"}},
 	} {
 		ctl := newLookalikeCtl()
 		ctl.apps = append(ctl.apps, &ct.App{ID: "aside", Name: aside, Meta: metaOf(aside)})
@@ -315,4 +315,89 @@ func metaOf(name string) map[string]string {
 		return app.Meta
 	}
 	return nil
+}
+
+// takenCtl is a controller where the instance postgresql-plateau-91572 is gone at the change
+// number at, and a tenant's app has its name from then on. The first reads of it
+// fail when unread is set.
+type takenCtl struct {
+	*lookalikeCtl
+	at     int
+	unread int
+}
+
+func (c *takenCtl) change(what string) {
+	if c.at--; c.at == 0 {
+		c.take()
+	}
+	_ = c.write(what)
+}
+
+func (c *takenCtl) take() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.apps[0] = &ct.App{ID: "tenant", Name: c.apps[0].Name, Meta: map[string]string{"owner": "a tenant"}}
+}
+
+func (c *takenCtl) GetApp(ref string) (*ct.App, error) {
+	if c.unread > 0 && ref == "postgresql-plateau-91572" {
+		if c.unread--; c.unread == 0 {
+			c.take()
+		}
+		return nil, errors.New("503")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lookalikeCtl.GetApp(ref)
+}
+
+// It takes a name or an ID, like the controller.
+func (c *takenCtl) UpdateAppMeta(app *ct.App) error {
+	c.change("metadata of " + app.ID)
+	return nil
+}
+
+func (c *takenCtl) DeleteApp(ref string) (*ct.AppDeletion, error) {
+	app, err := c.GetApp(ref)
+	if err != nil {
+		c.change("delete " + ref)
+		return nil, err
+	}
+	c.change("delete " + app.ID)
+	return nil, nil
+}
+
+// The deletion of one app can take a minute. Meanwhile the next one can be gone, and
+// a tenant can give an own app its name (NEW-193).
+func TestATenantTakesTheNameDuringTheDestroy(t *testing.T) {
+	for at := 1; at <= 4; at++ {
+		ctl := &takenCtl{lookalikeCtl: newLookalikeCtl(), at: at}
+		ctl.apps[1].Meta = map[string]string{"flynn-system-app": "true"} // It is a follower here.
+		if err := (&handler{store: postgres.NewStore(), client: ctl}).deleteInstanceApps("postgresql-evil-33333", "postgresql-plateau-91572"); err != nil {
+			t.Errorf("at %d: %v", at, err)
+		}
+		want := []string{"metadata of own", "metadata of evil", "delete evil", "delete own"}
+		if got := ctl.wrote(); !slices.Equal(got, want) {
+			t.Errorf("at %d: %v, want %v", at, got, want)
+		}
+	}
+	for unread := 1; unread <= 2; unread++ {
+		ctl := &takenCtl{lookalikeCtl: newLookalikeCtl(), unread: unread}
+		if err := (&handler{store: postgres.NewStore(), client: ctl}).deleteInstanceApps("postgresql-plateau-91572"); err == nil {
+			t.Errorf("unread %d times: no error", unread)
+		}
+		if got := ctl.wrote(); len(got) != 0 {
+			t.Errorf("unread %d times: %v", unread, got)
+		}
+	}
+	// The mark of a follower is no condition for the destroy, but its deletion is not
+	// that of a tenant's app.
+	ctl := &takenCtl{lookalikeCtl: newLookalikeCtl(), unread: 1}
+	ctl.apps[1].Meta = map[string]string{"flynn-system-app": "true"}
+	if err := (&handler{store: postgres.NewStore(), client: ctl}).deleteInstanceApps("postgresql-plateau-91572", "postgresql-evil-33333"); err != nil {
+		t.Error(err)
+	}
+	if got, want := ctl.wrote(), []string{"metadata of evil", "delete evil"}; !slices.Equal(got, want) {
+		t.Errorf("a follower that was unread: %v, want %v", got, want)
+	}
 }

@@ -319,34 +319,33 @@ func instanceDeleting(app *ct.App) bool {
 // and nothing changes. The watch asks again for what is left. When a tenant's app
 // has the name of an instance, it deletes nothing (pluginkit.ErrNoInstance).
 func (h *handler) deleteInstanceApps(names ...string) error {
-	names, err := pluginkit.AppsToDelete(h.client, names, postgres.IsolatedInstanceApp)
+	apps, err := pluginkit.InstancesToDelete(h.client, names, postgres.IsolatedInstanceApp)
 	if err != nil {
 		return err
 	}
-	for i, name := range slices.Backward(names) {
-		err := h.markDeleting(name)
-		if err != nil && !appGone(err) && i == len(names)-1 {
-			return fmt.Errorf("%w: mark %s as deleted: %w; it was not deleted", errControllerUnavailable, name, err)
+	for i, ref := range slices.Backward(apps) {
+		app, err := ref.Read(h.client, postgres.IsolatedInstanceApp)
+		if err == nil {
+			err = h.markDeleting(app)
+		}
+		if err != nil && !appGone(err) && i == len(apps)-1 {
+			return fmt.Errorf("%w: mark %s as deleted: %w; it was not deleted", errControllerUnavailable, ref.Name, err)
 		}
 		if err != nil && !appGone(err) && h.log != nil {
-			h.log.Error("mark an instance as deleted; its leader cannot be deleted until its app is gone", "app", name, "err", err)
+			h.log.Error("mark an instance as deleted; its leader cannot be deleted until its app is gone", "app", ref.Name, "err", err)
 		}
 	}
 	go func() {
-		for _, name := range names {
-			if _, err := h.client.DeleteApp(name); err != nil && !missingApp(err) && h.log != nil {
-				h.log.Error("delete an instance; the watch asks again", "app", name, "err", err)
+		for _, ref := range apps {
+			if err := ref.Delete(h.client, postgres.IsolatedInstanceApp); err != nil && !missingApp(err) && h.log != nil {
+				h.log.Error("delete an instance; the watch asks again", "app", ref.Name, "err", err)
 			}
 		}
 	}()
 	return nil
 }
 
-func (h *handler) markDeleting(name string) error {
-	app, err := h.client.GetApp(name)
-	if err != nil {
-		return err
-	}
+func (h *handler) markDeleting(app *ct.App) error {
 	next := *app
 	next.Meta = cloneEnv(app.Meta)
 	next.Meta[deletingMeta] = h.now().UTC().Format(time.RFC3339)
