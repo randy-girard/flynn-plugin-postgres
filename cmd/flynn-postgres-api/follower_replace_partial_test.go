@@ -360,3 +360,128 @@ func TestReplaceBrokenFollowersBacksOff(t *testing.T) {
 		t.Fatalf("%d tries after the second wait", n)
 	}
 }
+
+// The primary is lost while the new follower copies it, or right after. The old follower
+// is not held for the half hour that a copy may take, and the new one stays: it can have
+// the better copy. The next try goes on with it, also in another process.
+func TestAReplacementWhosePrimaryIsLost(t *testing.T) {
+	was, every := primaryAway, copyLook
+	primaryAway, copyLook = 100*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { primaryAway, copyLook = was, every })
+	for name, tc := range map[string]struct{ lost, restart, failsAgain bool }{
+		"the primary is lost":                     {lost: true},
+		"and the process restarts":                {lost: true, restart: true},
+		"and the copy does not end the next time": {lost: true, failsAgain: true},
+		"the copy fails, and the primary runs":    {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig, ctl, leader, old := brokenFollowerRig(t)
+			ctl.failDeploy = nil
+			phase := postgres.PhaseStarting
+			if !tc.lost {
+				phase = postgres.PhaseFailed
+			}
+			progress := func(inst *postgres.Instance) (*postgres.ReplicaProgress, error) {
+				if tc.lost && inst.App != leader.App {
+					rig.node(leader.App).up = phase == ""
+				}
+				return &postgres.ReplicaProgress{Phase: phase, Error: "the copy failed", Ready: phase == ""}, nil
+			}
+			rig.store.SetLiveProgress(progress)
+			done := make(chan error, 1)
+			go func() { done <- rig.h.recreateFollower(nil, old, leader) }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("no error")
+				}
+				t.Log(err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("it still waits, and the old follower is claimed")
+			}
+			if len(ctl.created) != 1 {
+				t.Fatalf("setup: created %v", ctl.created)
+			}
+			nf := ctl.created[0]
+			if kept := len(ctl.deleted) == 0; kept != tc.lost {
+				t.Fatalf("deleted %v", ctl.deleted)
+			}
+			if _, release, err := rig.otherProcess().claim(old.App); err != nil {
+				t.Errorf("the old follower cannot be promoted: %v", err)
+			} else {
+				release()
+			}
+			if !tc.lost {
+				return
+			}
+
+			rig.node(leader.App).up = true
+			h := rig.h
+			if tc.restart {
+				h = newHandler(postgres.NewStore())
+				rig.connect(h, "10.0.0.3:3000")
+				h.client, h.imageID, h.availability, h.hostFits = rig.h.client, rig.h.imageID, rig.h.availability, rig.h.hostFits
+				h.store.LoadMissing = func(name string) *postgres.Instance { return loadLivePostgres(h.client, name) }
+				h.store.SetLiveProgress(progress)
+				h.adoptFailoverTargets(ctl)
+			}
+			if phase = ""; tc.failsAgain {
+				phase = postgres.PhaseFailed
+				rig.store.SetLiveProgress(func(*postgres.Instance) (*postgres.ReplicaProgress, error) {
+					return &postgres.ReplicaProgress{Phase: phase, Error: "the copy failed"}, nil
+				})
+			}
+			primary, err := h.store.Get(leader.App)
+			if err != nil {
+				t.Fatal(err)
+			}
+			broken, err := h.store.Get(old.App)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = h.recreateFollower(nil, broken, primary)
+			want := old.App
+			if tc.failsAgain {
+				want = nf
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if len(ctl.created) != 1 || strings.Join(ctl.deleted, ",") != want {
+				t.Errorf("created %v, deleted %v: %v", ctl.created, ctl.deleted, err)
+			}
+		})
+	}
+}
+
+// A primary whose connections are all in use runs, and one that restarts is back soon.
+func TestAReplacementWaitsForAPrimaryThatIsSlow(t *testing.T) {
+	was, every := primaryAway, copyLook
+	primaryAway, copyLook = 200*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { primaryAway, copyLook = was, every })
+	for text, takes := range map[string]time.Duration{
+		"FATAL:  sorry, too many clients already": 500 * time.Millisecond,
+		"connection refused":                      50 * time.Millisecond,
+	} {
+		rig, ctl, leader, old := brokenFollowerRig(t)
+		ctl.failDeploy = nil
+		var began time.Time
+		run := runSQL
+		runSQL = func(connURL, query string) (string, error) {
+			if !began.IsZero() && time.Since(began) < takes && strings.Contains(connURL, leader.App) {
+				return "", errors.New(text)
+			}
+			return run(connURL, query)
+		}
+		rig.store.SetLiveProgress(func(inst *postgres.Instance) (*postgres.ReplicaProgress, error) {
+			if began.IsZero() {
+				began = time.Now()
+			}
+			return &postgres.ReplicaProgress{Phase: postgres.PhaseStarting, Ready: time.Since(began) > takes}, nil
+		})
+		err := rig.h.recreateFollower(nil, old, leader)
+		runSQL = run
+		if err != nil || strings.Join(ctl.deleted, ",") != old.App {
+			t.Errorf("%s: deleted %v: %v", text, ctl.deleted, err)
+		}
+	}
+}

@@ -213,16 +213,23 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 		if nf, err = h.startReplacement(t, old, primary); err != nil {
 			return err
 		}
+		defer h.replacing.Delete(nf.App)
 	} else {
-		if !h.followerStreaming(nf) {
-			return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
-		}
 		if _, running := h.replacing.LoadOrStore(nf.App, joining); running {
 			// nf is new, or it is being replaced itself.
 			return nil
 		}
+		defer h.replacing.Delete(nf.App)
+		if named, err := h.namedReplacement(old, primary); err != nil {
+			return err
+		} else if named == nil { // An earlier try did not see the end of the copy.
+			if err := h.finishCopy(t, nf, primary); err != nil {
+				return err
+			}
+		} else if !h.followerStreaming(nf) {
+			return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
+		}
 	}
-	defer h.replacing.Delete(nf.App)
 	if _, err := h.moveAttachedApps(t, old, nf); err != nil {
 		// A failover may have changed the primary while the apps moved.
 		if cur := h.store.Known(old.ID); cur != nil {
@@ -230,9 +237,8 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 				primary = now
 			}
 		}
-		if named, listErr := h.startedReplacement(old, primary); listErr == nil && named == nil {
-			// Nothing moved, so no later try would find nf.
-			h.dropReplacement(nf)
+		if named, listErr := h.namedReplacement(old, primary); listErr == nil && named == nil {
+			return h.dropCopy(nf, primary, err) // Nothing moved.
 		}
 		return err
 	}
@@ -296,9 +302,49 @@ func namesInstance(r *ct.Resource, inst *postgres.Instance) bool {
 	return resourceMatchesInstance(r, inst.App) || resourceMatchesInstance(r, inst.ID)
 }
 
-// startedReplacement is the replica an earlier try made for old, if any: a
-// resource that named old names it now.
+// replacesFollowerMeta on the app of a follower names the one that it replaces. Until a
+// resource names it nothing else tells that.
+const replacesFollowerMeta = "flynn-postgres-replaces-follower"
+
+// startedReplacement is the replica an earlier try made for old, if any.
 func (h *handler) startedReplacement(old, primary *postgres.Instance) (*postgres.Instance, error) {
+	nf, err := h.namedReplacement(old, primary)
+	lister, ok := h.client.(appListReleaser)
+	if nf != nil || err != nil || !ok {
+		return nf, err
+	}
+	apps, err := lister.AppList()
+	if err != nil {
+		return nil, err
+	}
+	for _, app := range apps {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) || instanceDeleting(app) || app.Meta[replacesFollowerMeta] != old.App {
+			continue
+		}
+		if nf, err := h.store.Get(app.Name); err == nil && nf.Role == postgres.RoleFollower && (nf.LeaderID == primary.ID || nf.LeaderID == primary.App) {
+			return nf, nil
+		}
+	}
+	return nil, nil
+}
+
+func (h *handler) markReplacement(nf, old *postgres.Instance) error {
+	if h.client == nil {
+		return nil
+	}
+	app, err := h.client.GetApp(nf.App)
+	if err != nil {
+		return err
+	}
+	next := *app
+	next.Meta = cloneEnv(app.Meta)
+	next.Meta[replacesFollowerMeta] = old.App
+	return h.client.UpdateAppMeta(&next)
+}
+
+// namedReplacement is the replacement of old that a resource names, if any: one that named
+// old names it now.
+func (h *handler) namedReplacement(old, primary *postgres.Instance) (*postgres.Instance, error) {
 	list, err := h.allResources()
 	if err != nil {
 		return nil, err
@@ -354,18 +400,76 @@ func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance)
 		err = h.retargetFollowerJob(cur)
 	}
 	if err == nil {
-		ctx, cancel := context.WithTimeout(t.context(), postgres.DefaultUpgradeTimeout)
-		defer cancel()
-		err = h.store.Wait(ctx, nf.ID)
-		if lost := t.mayChange(); lost != nil {
-			err = lost
-		}
+		err = h.markReplacement(nf, old)
 	}
 	if err != nil {
 		h.dropReplacement(nf)
 		return nil, err
 	}
+	if err := h.finishCopy(t, nf, primary); err != nil {
+		h.replacing.Delete(nf.App)
+		return nil, err
+	}
 	return nf, nil
+}
+
+// primaryAway is how long the primary may not answer before a replacement gives up, and
+// copyLook how often it is asked. The old follower is claimed meanwhile, and once the
+// primary is lost somebody may have to promote it.
+var (
+	primaryAway = 30 * time.Second
+	copyLook    = 5 * time.Second
+)
+
+// finishCopy waits until nf has copied primary, and drops nf when it cannot.
+func (h *handler) finishCopy(t *workTask, nf, primary *postgres.Instance) error {
+	ctx, cancel := context.WithTimeout(t.context(), postgres.DefaultUpgradeTimeout)
+	defer cancel()
+	for seen := time.Now(); ; {
+		look, end := context.WithTimeout(ctx, copyLook)
+		err := h.store.Wait(look, nf.ID)
+		looked := look.Err() != nil && ctx.Err() == nil
+		end()
+		if lost := t.mayChange(); lost != nil {
+			err = lost
+		} else if err == nil {
+			return nil
+		} else if looked {
+			if err = h.answers(primary); err == nil {
+				seen = time.Now()
+				continue
+			}
+			away := time.Since(seen)
+			if away <= primaryAway {
+				continue
+			}
+			err = fmt.Errorf("no answer of the primary for %s", away.Round(time.Second))
+		}
+		return h.dropCopy(nf, primary, err)
+	}
+}
+
+// answers is why inst does not run, nil when it does. One whose connections are all in use
+// runs.
+func (h *handler) answers(inst *postgres.Instance) error {
+	if !h.live() {
+		return nil
+	}
+	if _, err := readPosition(postgres.ProbeURL(inst.MaintenanceURL(), "")); !errors.Is(err, pluginkit.ErrNoPosition) {
+		return err
+	}
+	return nil
+}
+
+// dropCopy deletes nf, a copy of primary that nothing names, and returns cause. While the
+// primary does not answer nf stays: it can have the better copy, and the next try goes on
+// with it.
+func (h *handler) dropCopy(nf, primary *postgres.Instance, cause error) error {
+	if err := h.answers(primary); err != nil {
+		return fmt.Errorf("%w (%s stays, and the next try goes on with it: the primary %s does not answer: %w)", cause, nf.App, primary.App, err)
+	}
+	h.dropReplacement(nf)
+	return cause
 }
 
 func (h *handler) dropReplacement(nf *postgres.Instance) {

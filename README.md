@@ -329,7 +329,10 @@ as it is and is logged once; promote by hand with `pg:promote --force`. Each che
 followers and platform replicas from the controller, so the lease holder
 promotes a follower the other process created. A follower of a primary with
 no running job, or one whose job is younger than two minutes, is never
-replaced as broken. The replacement replica is owned by the tenant that owns
+replaced as broken. A primary that stops answering for 30 seconds ends the wait for the copy
+of a replacement, so the old follower can be promoted by hand. The new follower stays then,
+because it can have the better copy, and a later check goes on with it (app metadata
+`flynn-postgres-replaces-follower`). The replacement replica is owned by the tenant that owns
 the resource (not the instance app), and destroying it clears the primary's
 pending replica in its release, so neither process makes another. The lease
 holder looks after the primaries side by side: a follower that is being copied,
