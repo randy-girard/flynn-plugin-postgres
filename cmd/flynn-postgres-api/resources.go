@@ -11,11 +11,24 @@ import (
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
+// ownSize is the size of the follower fol that is not that of its leader until now
+// (pluginkit.FollowerSize). What replaces fol keeps it.
+func (h *handler) ownSize(fol, leader *postgres.Instance) (*pluginkit.OwnSize, error) {
+	if h.client == nil || leader == nil {
+		return nil, nil
+	}
+	own, err := pluginkit.FollowerSize(h.client, dbruntime.EnginePostgres, postgres.ProcessName, fol.App, leader.App)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errControllerUnavailable, err)
+	}
+	return own, nil
+}
+
 // instanceResources is the CPU and memory limits for the job of the new instance
-// inst: the size of the request, or what leader has now (pluginkit.InstanceSize). Nil
-// keeps the controller default.
+// inst: the size of the request, what it keeps (Instance.Own), or what leader has now
+// (pluginkit.InstanceSize). Nil keeps the controller default.
 func instanceResources(c any, inst, leader *postgres.Instance) (resource.Resources, error) {
-	size := pluginkit.InstanceSize{Engine: dbruntime.EnginePostgres, Process: postgres.ProcessName, Runtime: inst.Runtime, CPU: inst.CPU, Memory: inst.Memory}
+	size := pluginkit.InstanceSize{Engine: dbruntime.EnginePostgres, Process: postgres.ProcessName, Runtime: inst.Runtime, CPU: inst.CPU, Memory: inst.Memory, Own: inst.Own}
 	if leader != nil {
 		size.Leader, size.LeaderRuntime = leader.App, leader.Runtime
 	}

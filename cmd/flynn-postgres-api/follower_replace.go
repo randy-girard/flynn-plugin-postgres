@@ -395,13 +395,22 @@ func (h *handler) namedReplacement(old, primary *postgres.Instance) (*postgres.I
 }
 
 // startReplacement starts a replica of primary that can take over from old,
-// and waits until it has caught up.
+// and waits until it has caught up. It keeps a size of its own that old has (NEW-215).
 func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance) (*postgres.Instance, error) {
+	own, err := h.ownSize(old, primary)
+	if err != nil {
+		return nil, err
+	}
+	runtime := old.Runtime
+	if own == nil && h.client != nil {
+		runtime = "" // that of primary
+	}
 	nf, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{
 		Starting:     true,
 		Follow:       firstNonEmptyLocal(primary.ID, primary.App),
 		Mode:         postgres.ModeStreaming,
-		Runtime:      old.Runtime,
+		Runtime:      runtime,
+		Own:          own,
 		AutoFailover: old.AutoFailover,
 		Replaces:     old.ID,
 		Tenant:       firstNonEmptyLocal(old.Tenant, primary.Tenant, primary.App),

@@ -343,7 +343,7 @@ func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Ins
 	} else if inst.Role == postgres.RoleFollower {
 		leaderApp = inst.LeaderID
 	}
-	volSize, err := instanceVolumeSize(c, dbruntime.EnginePostgres, inst.Runtime, inst.Disk, leaderApp)
+	volSize, err := instanceVolumeSize(c, inst, leaderApp)
 	if err != nil {
 		return err
 	}

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // TaskKindUpgrade is follow → wait → promote for the primary, then recreate each follower.
@@ -61,6 +63,10 @@ type UpgradeOptions struct {
 	// Replaceable runs before a follower is copied again for the new primary.
 	// Its errors are ErrFollowerLeft, ErrPrimaryLeft, or that it cannot tell.
 	Replaceable func(old, primary *Instance) error
+	// OwnSize is the size of a follower that is not that of leader, its primary
+	// before the upgrade, and nil when it has the same one. Its replacement keeps
+	// that size (Instance.Own) and its runtime, else it gets those of the new primary.
+	OwnSize func(old, leader *Instance) (*pluginkit.OwnSize, error)
 	// AfterReplace rewrites tenant attachments from an old follower onto the
 	// new replica, then drops the old isolated app. If nil, AfterDrop is used.
 	// After an error old is as before, except when nf has its name by then, and
@@ -460,10 +466,22 @@ func (s *Store) replaceUpgradeFollower(ctx context.Context, old, primary *Instan
 			return err
 		}
 	}
+	var own *pluginkit.OwnSize
+	as := firstNonEmpty(runtime, old.Runtime)
+	if opts.OwnSize != nil {
+		var err error
+		if own, err = opts.OwnSize(old, res.PreviousLeader); err != nil {
+			return err
+		}
+		if as = runtime; own != nil {
+			as = old.Runtime
+		}
+	}
 	nf, _, err := s.ProvisionTrusted(ProvisionRequest{
 		Follow:          primaryID,
 		Mode:            ModeStreaming,
-		Runtime:         firstNonEmpty(runtime, old.Runtime),
+		Runtime:         as,
+		Own:             own,
 		AutoFailover:    old.AutoFailover,
 		PlatformReplica: old.PlatformReplica,
 		Replaces:        old.ID,

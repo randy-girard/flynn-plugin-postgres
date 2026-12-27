@@ -140,8 +140,11 @@ type Instance struct {
 	// memory (addons:create --cpu/--memory or the runtime's). Zero sizes
 	// the job from the published runtime, or the leader's limits for a
 	// follower of an unpublished (custom) runtime.
-	CPU             int64
-	Memory          int64
+	CPU    int64
+	Memory int64
+	// Own is the size that a follower keeps from the one that it replaces, nil when
+	// it takes that of its leader. Then Runtime, Disk, CPU and Memory do not count.
+	Own             *pluginkit.OwnSize `json:"-"`
 	EngineVersion   string
 	Role            Role
 	LeaderID        string
@@ -209,6 +212,7 @@ type ProvisionRequest struct {
 	Disk            int64
 	CPU             int64
 	Memory          int64
+	Own             *pluginkit.OwnSize // Instance.Own
 	ForUpgrade      bool
 	AutoFailover    bool
 	PlatformReplica bool
@@ -394,6 +398,7 @@ func (s *Store) provisionLocked(app string, req ProvisionRequest) (*Instance, ma
 		Disk:              req.Disk,
 		CPU:               req.CPU,
 		Memory:            req.Memory,
+		Own:               req.Own,
 		EngineVersion:     EngineVersion(),
 		Role:              RolePrimary,
 		Starting:          req.Starting,

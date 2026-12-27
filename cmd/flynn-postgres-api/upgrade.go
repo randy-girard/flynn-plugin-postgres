@@ -107,6 +107,7 @@ func (h *handler) upgradeOptions(mode postgres.ReplicationMode, runtime string) 
 		AfterPromote: h.afterPromote(),
 		AfterDrop:    guard.drop,
 		Replaceable:  h.replaceable,
+		OwnSize:      h.ownSize,
 		AfterReplace: h.afterReplace(),
 	}
 }

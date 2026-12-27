@@ -851,6 +851,13 @@ the CPU and memory that the leader has at that time, also when
 runtime, `--cpu` and `--memory` give a follower its own size. A replica is kept off
 its primary's host when another host has room for these limits and the volume.
 
+A follower that is made again, because it broke or by an upgrade, keeps its CPU,
+memory and volume when one of them differs from what its leader had until then.
+Else it gets what its leader has now. The volume is never smaller than the
+leader's. No release says who chose a size: after a `limit:set` on the leader
+alone the follower differs, and keeps what it has. Run `limit:set` on the
+follower too when both are to have the same.
+
 The release also carries `FLYNN_DB_SHARED_BUFFERS` (25% of the memory limit)
 and `FLYNN_DB_EFFECTIVE_CACHE_SIZE` (75%). `start.sh` writes them into
 `postgresql.conf` on every start (`apply_memory_settings`), replacing initdb's

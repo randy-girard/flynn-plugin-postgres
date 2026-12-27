@@ -37,7 +37,7 @@ func (h *handler) replicaNeed(inst, leader *postgres.Instance) (memory, disk uin
 	if err != nil {
 		return 0, 0
 	}
-	size, err := instanceVolumeSize(h.client, dbruntime.EnginePostgres, inst.Runtime, inst.Disk, leader.App)
+	size, err := instanceVolumeSize(h.client, inst, leader.App)
 	if err != nil {
 		return 0, 0
 	}
