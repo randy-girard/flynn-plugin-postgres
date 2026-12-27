@@ -478,6 +478,9 @@ as the note is there. The plugin removes the note when the follower replays agai
 primary writes, for example after the primary got its own volume back. It writes the note
 only when it sees both servers while the primary is behind. It looks every 5 seconds.
 
+A failover or a promote is another case. A second follower can have more than the promoted
+one. It cannot follow that one, so it is cut off and replaced, and what only it had is lost.
+
 `pg:upgrade` and `pg:maintenance` are refused in both cases, and nothing is changed. They
 are also refused while the primary or a follower cannot be read: start such a follower or
 remove it, and try again. A follower that is still being made does not count. To use the
