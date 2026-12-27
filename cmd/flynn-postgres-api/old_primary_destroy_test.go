@@ -45,13 +45,19 @@ func (r *removalRig) attach(resource, as string) {
 	maps.Copy(r.shopEnv(), resname.MergeAttachment(r.shopEnv(), r.ctl.resource(resource).Env, as, false))
 }
 
+// followerURL gives the add-on of the follower a login of its own to the same database.
+func (r *removalRig) followerURL() {
+	db := r.shopEnv()["DATABASE_URL"]
+	r.change("res-2", func(row *ct.Resource) {
+		row.Env["DATABASE_URL"] = "postgres://ro:p@leader." + r.fol.App + ".discoverd:5432" + db[strings.LastIndex(db, "/"):]
+	})
+}
+
 // failedOver is a database whose follower serves the name of the old primary. Both have
 // a resource with a URL of their own.
 func failedOver(t *testing.T) (r *removalRig, url string) {
 	r, url = pairAndPond(t)
-	r.change("res-2", func(row *ct.Resource) {
-		row.Env["DATABASE_URL"] = "postgres://ro:p@leader." + r.fol.App + ".discoverd:5432/db"
-	})
+	r.followerURL()
 	delete(r.shopEnv(), "FLYNN_POSTGRES") // No attach sets it.
 	r.lose(t, r.leader.App, r.h)
 	r.wantServed(t, r.fol.App, url)
@@ -70,9 +76,7 @@ var attachLine = regexp.MustCompile("`flynn -a shop addons:attach (\\S+) --as (\
 // the old primary, and would be without the database.
 func TestAnAppKeepsItsDatabaseAfterAPromote(t *testing.T) {
 	r := removals(t, false)
-	r.change("res-2", func(row *ct.Resource) {
-		row.Env["DATABASE_URL"] = "postgres://ro:p@leader." + r.fol.App + ".discoverd:5432/db"
-	})
+	r.followerURL()
 	delete(r.shopEnv(), "FLYNN_POSTGRES") // No attach sets it.
 	r.promote(t, r.h, r.fol)
 	apps := r.instances()

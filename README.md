@@ -395,12 +395,14 @@ the apps. An app that has both keeps them, unless it still uses the name of the
 old primary. For any other app the destroy is refused with a 409. It names the
 app, the variables and the instance, and the commands that give the app the URL
 of another add-on: `flynn addons:attach`, or `flynn env:set` for a URL that you
-made yourself, for example for another database. Run those, then destroy again.
-When no command helps, the answer says to keep the add-on. The deletion of the
-app itself is not refused: the controller marks the app first
-(`flynn-controller.deleting`). An older controller sets no mark: its first
-attempt fails with this text, and the next one, a few seconds later, goes
-through.
+made yourself, for example for another database. Where `env:set` refuses the
+variable, the command is `flynn release:update`. A URL of your own keeps its
+login and its path. Run those, then destroy again. An app that no longer needs
+the database can detach the other add-on after that. When no command helps, the
+answer says to keep the add-on. The deletion of the app itself is not refused:
+the controller marks the app first (`flynn-controller.deleting`). An older
+controller sets no mark: its first attempt fails with this text, and the next
+one, a few seconds later, goes through.
 
 Destroying an instance also deletes the primaries that it retired in promotes,
 the ones that those retired, and what upgrades of any of them put aside
