@@ -50,6 +50,38 @@ func TestAFollowerThatHadMoreStaysWhenThePrimaryPassesIt(t *testing.T) {
 	}
 }
 
+// While the primary is behind in the same WAL segment, postgres sends that segment, and the
+// follower is connected. It is cut off only when the primary has passed it.
+func TestAConnectedFollowerThatHadMoreIsNoted(t *testing.T) {
+	for name, comesBack := range map[string]func(r *cutOffRig, fol *pgNode){
+		"a look saw no connection": func(r *cutOffRig, fol *pgNode) {
+			fol.severed = true
+			r.watch(autoFailoverTick)
+			fol.severed = false
+		},
+		"no look saw that": func(_ *cutOffRig, fol *pgNode) { fol.connects++ },
+		"the primary does not start yet": func(r *cutOffRig, fol *pgNode) {
+			fol.connects++
+			r.node(r.leader.App).recovers = true
+			r.watch(3 * autoFailoverTick)
+			r.node(r.leader.App).recovers = false
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newCutOffRig(t)
+			leader, fol := r.node(r.leader.App), r.node(r.fol.App)
+			leader.wal, fol.replay, fol.severed = 4500, 4500, false
+			r.watch(3 * autoFailoverTick)
+			comesBack(r, fol)
+			leader.wal = 4000
+			r.watch(autoFailoverTick)
+			leader.wal, fol.severed = 5000, true
+			r.watch(3 * followerCutOff)
+			r.stays("the only copy of the changes")
+		})
+	}
+}
+
 // Both start again after an outage. The follower is not replaced in its first minutes, or
 // after a try that failed, and the primary can pass it then.
 func TestAFollowerThatHadMoreIsNotedBeforeItCanBeReplaced(t *testing.T) {
@@ -116,25 +148,31 @@ func TestAFollowerThatHadMoreThanThePromotedOneIsReplaced(t *testing.T) {
 	}
 }
 
-// Nearly every follower is connected and has no note. It is asked nothing more (NEW-210). And
-// a primary whose host is lost would hold up the look for a minute.
+// Nearly every follower is connected and has no note. The two are compared once for each
+// connection (NEW-210). And a primary whose host is lost would hold up the look for a minute.
 func TestNobodyIsAskedForDataWithoutAReason(t *testing.T) {
 	run := runSQL
 	defer func() { runSQL = run }()
-	for name, breaks := range map[string]func(r *cutOffRig){
-		"the follower streams":        func(r *cutOffRig) { r.node(r.fol.App).severed = false },
-		"the primary does not answer": func(r *cutOffRig) { r.node(r.leader.App).unreadable = true },
+	for name, tc := range map[string]struct {
+		breaks func(r *cutOffRig)
+		want   int
+	}{
+		"the follower streams":        {func(r *cutOffRig) { r.node(r.fol.App).severed = false }, 2},
+		"the primary does not answer": {func(r *cutOffRig) { r.node(r.leader.App).unreadable = true }, 0},
 	} {
 		r := newCutOffRig(t)
-		breaks(r)
-		asks := runSQL
+		tc.breaks(r)
+		asks, n := runSQL, 0
 		runSQL = func(connURL, query string) (string, error) {
 			if query == sqlDataOf {
-				t.Errorf("%s: %s", name, connURL)
+				n++
 			}
 			return asks(connURL, query)
 		}
-		r.watch(3 * autoFailoverTick)
+		r.watch(5 * autoFailoverTick)
+		if n != tc.want {
+			t.Errorf("%s: asked %d times for data, want %d", name, n, tc.want)
+		}
 	}
 }
 
@@ -197,23 +235,26 @@ func (c *noFollowerCtl) GetApp(id string) (*ct.App, error) {
 // Another change has the lock of the follower: a note writes all metadata of the app. The next
 // look writes it. While the note cannot be read, nobody knows.
 func TestTheNoteOfAFollowerThatHadMoreNeedsItsLock(t *testing.T) {
-	r := olderVolume(t)
-	_, release, err := r.otherProcess().claim(r.fol.App)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.watch(autoFailoverTick)
-	if note := r.note(); note != "" {
-		t.Errorf("note %q without the lock", note)
-	}
-	release()
-	r.watch(autoFailoverTick)
-	if r.note() == "" {
-		t.Error("no note")
-	}
-	r.node(r.leader.App).wal = 5000
-	r.h.client = &noFollowerCtl{r.ctl, r.fol.App}
-	if err := r.h.lostData(r.leader, r.fol); !errors.Is(err, errDataUnknown) {
-		t.Errorf("no answer of the controller: %v", err)
+	for _, connected := range []bool{false, true} {
+		r := olderVolume(t)
+		r.node(r.fol.App).severed = !connected
+		_, release, err := r.otherProcess().claim(r.fol.App)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.watch(2 * autoFailoverTick)
+		if note := r.note(); note != "" {
+			t.Errorf("connected %v: note %q without the lock", connected, note)
+		}
+		release()
+		r.watch(autoFailoverTick)
+		if r.note() == "" {
+			t.Errorf("connected %v: no note", connected)
+		}
+		r.node(r.leader.App).wal = 5000
+		r.h.client = &noFollowerCtl{r.ctl, r.fol.App}
+		if err := r.h.lostData(r.leader, r.fol); !errors.Is(err, errDataUnknown) {
+			t.Errorf("connected %v, no answer of the controller: %v", connected, err)
+		}
 	}
 }

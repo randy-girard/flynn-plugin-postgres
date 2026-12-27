@@ -117,8 +117,8 @@ func (h *handler) upgradeInProgress(id string) bool {
 
 // followerStreaming is whether fol is a standby that is connected to its primary.
 func (h *handler) followerStreaming(fol *postgres.Instance) bool {
-	recovering, connected, ok := queryFollower(fol)
-	return ok && recovering && connected
+	recovering, receiver, ok := queryFollower(fol)
+	return ok && recovering && receiver != ""
 }
 
 // followerRecovers is whether fol is a standby, connected or not.
@@ -127,19 +127,24 @@ func (h *handler) followerRecovers(fol *postgres.Instance) bool {
 	return ok && recovering
 }
 
-// sqlFollower is whether a server is in recovery, and its connections to its primary.
-const sqlFollower = `SELECT pg_is_in_recovery()::int, (SELECT count(*) FROM pg_stat_wal_receiver)`
+// sqlFollower is whether a server is in recovery, and the process that is connected to its
+// primary, 0 without one. Each connection is another process. Every role may read that much.
+const sqlFollower = `SELECT pg_is_in_recovery()::int, COALESCE((SELECT pid FROM pg_stat_wal_receiver), 0)`
 
-func queryFollower(fol *postgres.Instance) (recovering, connected, ok bool) {
+// queryFollower asks fol for them. receiver is "" when fol is not connected.
+func queryFollower(fol *postgres.Instance) (recovering bool, receiver string, ok bool) {
 	if fol == nil || strings.TrimSpace(fol.MaintenanceURL()) == "" {
-		return false, false, false
+		return false, "", false
 	}
 	out, err := runSQL(postgres.ProbeURL(fol.MaintenanceURL(), ""), sqlFollower)
 	if err != nil {
-		return false, false, false
+		return false, "", false
 	}
-	rec, conns, ok := strings.Cut(firstSQLLine(out), "|")
-	return rec == "1", conns != "0", ok
+	rec, receiver, ok := strings.Cut(firstSQLLine(out), "|")
+	if receiver == "0" {
+		receiver = ""
+	}
+	return rec == "1", receiver, ok
 }
 
 // followerCutOff is how long a standby has no connection to its primary, which answers,
@@ -154,6 +159,8 @@ type cutFollowers struct {
 	// follows is how far a follower with a note of noteAhead was when it was connected at the
 	// last look.
 	follows map[string]followed
+	// compared is for which connection the data of a follower and its primary were compared.
+	compared map[string]string
 }
 
 type cutFollower struct {
@@ -171,6 +178,21 @@ func (c *cutFollowers) over(app string) {
 	defer c.mu.Unlock()
 	delete(c.since, app)
 	delete(c.follows, app)
+}
+
+func (c *cutFollowers) wasCompared(app, receiver string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.compared[app] == receiver
+}
+
+func (c *cutFollowers) setCompared(app, receiver string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.compared == nil {
+		c.compared = map[string]string{}
+	}
+	c.compared[app] = receiver
 }
 
 // goesOn tells whether app has replayed more since the last look. It was connected then, and
@@ -641,20 +663,23 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead boo
 		return
 	}
 	// Nearly every follower is connected, and then the controller is not asked (NEW-210).
-	recovering, connected, ok := queryFollower(fol)
-	if ok && recovering && connected && ahead {
-		h.followsAgain(fol)
+	recovering, receiver, ok := queryFollower(fol)
+	if !ok || receiver == "" {
+		h.cut.setCompared(fol.App, "")
+	}
+	if !ok {
+		h.cut.over(fol.App)
 		return
 	}
-	if !ok || recovering && connected {
-		h.cut.over(fol.App)
+	if recovering && receiver != "" {
+		h.lookAtConnected(fol, receiver, ahead)
 		return
 	}
 	primary, err := h.store.Get(fol.LeaderID)
 	var has *serverData
 	if recovering && err == nil && primary != nil {
 		// Before the reasons to wait: the primary writes on meanwhile.
-		has = h.noteAhead(fol, primary)
+		has, _ = h.noteAhead(fol, primary)
 	}
 	if h.skipFollowerReplace(fol) != "" {
 		h.cut.over(fol.App)
@@ -677,6 +702,25 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead boo
 	}
 	if err := h.recreateFollower(t, fol, primary); err != nil && h.log != nil {
 		h.log.Error("replace broken follower", "app", fol.App, "err", err)
+	}
+}
+
+// lookAtConnected is the look at fol while its process receiver is connected to its primary.
+func (h *handler) lookAtConnected(fol *postgres.Instance, receiver string, ahead bool) {
+	if ahead {
+		h.followsAgain(fol)
+		return
+	}
+	h.cut.over(fol.App)
+	if h.cut.wasCompared(fol.App, receiver) {
+		return
+	}
+	primary, err := h.store.Get(fol.LeaderID)
+	if err != nil || primary == nil {
+		return
+	}
+	if _, sure := h.noteAhead(fol, primary); sure {
+		h.cut.setCompared(fol.App, receiver)
 	}
 }
 

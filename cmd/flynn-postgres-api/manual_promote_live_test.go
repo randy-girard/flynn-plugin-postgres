@@ -43,6 +43,8 @@ type pgNode struct {
 	killed bool
 	// severed: this standby receives nothing more.
 	severed bool
+	// connects is how often it has connected to its primary.
+	connects int
 	// full: the tenants use every connection.
 	full bool
 	// hung: it takes connections and answers nothing.
@@ -729,14 +731,14 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 			}
 			return "0|" + strconv.FormatInt(n.replay, 10), nil
 		case sqlFollower:
-			answer := []byte("0|0")
+			recovery, receiver := 0, 0
 			if n.recovery {
-				answer[0] = '1'
+				recovery = 1
 			}
 			if receives {
-				answer[2] = '1'
+				receiver = 71 + n.connects
 			}
-			return string(answer), nil
+			return fmt.Sprintf("%d|%d", recovery, receiver), nil
 		case sqlDataOf:
 			replayed, written, recovery := n.replay, n.wal, 0
 			if n.recovery {

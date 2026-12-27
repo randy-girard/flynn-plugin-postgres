@@ -476,7 +476,9 @@ changes. So while it is behind, the plugin notes on the app of the follower that
 more (app metadata `flynn-postgres-ahead`), and the follower counts as the last copy as long
 as the note is there. The plugin removes the note when the follower replays again what the
 primary writes, for example after the primary got its own volume back. It writes the note
-only when it sees both servers while the primary is behind. It looks every 5 seconds.
+only when it sees both servers while the primary is behind. It looks every 5 seconds, and
+compares a connected follower with its primary once for each connection: postgres can send WAL
+to a follower that is ahead of it.
 
 A failover or a promote is another case. A second follower can have more than the promoted
 one. It cannot follow that one, so it is cut off and replaced, and what only it had is lost.

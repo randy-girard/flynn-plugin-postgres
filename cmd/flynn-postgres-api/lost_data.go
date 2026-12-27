@@ -442,26 +442,32 @@ func (h *handler) wasAhead(fol *postgres.Instance, had serverData) (bool, error)
 	return err == nil && app.Meta[aheadMeta] == had.system, err
 }
 
-// noteAhead notes that fol, which has no connection, has more than primary. One that has more
-// than the follower that was promoted lost it with the failover, and gets no note. It returns
-// what fol has, nil when fol cannot be read or primary does not run.
-func (h *handler) noteAhead(fol, primary *postgres.Instance) *serverData {
+// noteAhead notes that fol has more than primary. fol can be connected: postgres sends a WAL
+// segment from its start, also when fol is further in it. One that has more than the follower
+// that was promoted lost it with the failover, and gets no note. has is what fol has, nil when
+// fol cannot be read or primary does not run. sure is whether this need not be asked again
+// while the two stay connected.
+func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, sure bool) {
 	if h.answers(primary) != nil {
-		return nil // Its host can be lost, and this waits for 5 s only.
+		return nil, false // Its host can be lost, and this waits for 5 s only.
 	}
 	// The follower first, as in lostData.
 	had, err := readData(fol)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	now, err := readPrimaryData(primary)
-	if err != nil || now.has(had) || now.timeline > had.timeline {
-		return &had
+	if err != nil {
+		return &had, false
 	}
-	if ahead, err := h.wasAhead(fol, had); err == nil && !ahead {
+	if now.has(had) || now.timeline > had.timeline {
+		return &had, true
+	}
+	ahead, err := h.wasAhead(fol, had)
+	if err == nil && !ahead {
 		h.setAhead(fol, had.system)
 	}
-	return &had
+	return &had, ahead
 }
 
 // setAhead does nothing when another change has the lock of fol, or when the controller does
