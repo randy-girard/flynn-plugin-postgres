@@ -374,7 +374,7 @@ func TestStartScriptDoesNotExecAShellFunction(t *testing.T) {
 		t.Fatal("HA postgres-plugin workers must claim the primary before starting a second swap")
 	}
 	swapStart := strings.Index(string(liveSrc), "CodeSwapStarted")
-	startUp := strings.Index(string(liveSrc), "h.startUpgrade(inst.ID, h.imageRefreshOptions(inst))")
+	startUp := strings.Index(string(liveSrc), "h.startUpgrade(inst.ID, opts)")
 	if swapStart < 0 || startUp < 0 || swapStart > startUp {
 		t.Fatal("image refresh must log swap-start on the original instance before StartUpgrade (pg_basebackup/checkpoint)")
 	}
