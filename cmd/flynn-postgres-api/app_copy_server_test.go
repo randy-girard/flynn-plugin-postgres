@@ -364,12 +364,28 @@ func TestServerExportKnowsTheExtensionsOfANewResource(t *testing.T) {
 	inExtensions := []string{"CREATE SCHEMA extensions", "CREATE EXTENSION pgcrypto SCHEMA extensions",
 		"CREATE TABLE tokens (token bytea DEFAULT extensions.gen_random_bytes(8))"}
 	pgtest.Exec(t, src, append([]string{"CREATE DATABASE other", "DROP SCHEMA public CASCADE", "CREATE SCHEMA public"}, inExtensions...)...)
+	pgtest.Exec(t, src, `CREATE EXTENSION "uuid-ossp" SCHEMA extensions`)
 	pgtest.Exec(t, inDatabase(src, "other"), inExtensions...)
 	err := runAppCopy(context.Background(), "export", src, nil, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "CREATE EXTENSION pgcrypto SCHEMA public") || !strings.HasPrefix(err.Error(), "db_src: ") {
+	if err == nil || !strings.Contains(err.Error(), "CREATE EXTENSION pgcrypto SCHEMA public") || !strings.Contains(err.Error(), `CREATE EXTENSION "uuid-ossp" SCHEMA public`) || !strings.HasPrefix(err.Error(), "db_src: ") {
 		t.Errorf("pgcrypto in another schema: %v", err)
 	}
-	// A dump of an older plugin.
+	pgtest.Exec(t, src, `DROP EXTENSION "uuid-ossp"`)
+	// A dump of an older plugin. Nothing fails while it is loaded: only the body of a
+	// function has the schema.
+	src2 := s.Resource("src2")
+	pgtest.Exec(t, src2, "DROP SCHEMA public CASCADE", "CREATE SCHEMA public", "CREATE SCHEMA extensions", "CREATE EXTENSION pgcrypto SCHEMA extensions",
+		"CREATE FUNCTION token() RETURNS bytea LANGUAGE plpgsql AS 'BEGIN RETURN extensions.gen_random_bytes(8); END'")
+	var body bytes.Buffer
+	if err := (&appDump{}).DumpDatabase(context.Background(), src2, "db_src2", &body); err != nil {
+		t.Fatal(err)
+	}
+	err = (&appDump{}).RestoreDatabase(context.Background(), dstServer.Resource("dst2"), "db_dst2", &body)
+	if err == nil || !strings.Contains(err.Error(), "the extension pgcrypto is in the schema public here") {
+		t.Errorf("import of a function that names the schema: %v", err)
+	}
+	dstServer.Admin("postgres", "DROP DATABASE db_dst2")
+	s.Admin("postgres", "DROP DATABASE db_src2")
 	var old bytes.Buffer
 	if err := (&appDump{}).DumpDatabase(context.Background(), src, "db_src", &old); err != nil {
 		t.Fatal(err)
