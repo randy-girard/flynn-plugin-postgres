@@ -16,18 +16,41 @@ as_postgres() {
   setpriv --reuid=postgres --regid=postgres --init-groups --inh-caps=-all "$@"
 }
 
-# follower_basebackup seeds a follower's data directory from the primary.
-# The password goes in PGPASSWORD and the URL loses it: pg_basebackup's argv
-# is readable by every process in the job (/proc/<pid>/cmdline). -R still
+# primary_auth splits the URL of the primary into primary_dsn, without the
+# password, and primary_pw. The password goes in PGPASSWORD: the argv of a
+# program is readable by every process in the job (/proc/<pid>/cmdline).
+primary_auth() {
+  primary_dsn="$1" primary_pw=""
+  if [[ "${primary_dsn}" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)([^:@/]*):([^@/]*)@(.*)$ ]]; then
+    primary_dsn="${BASH_REMATCH[1]}${BASH_REMATCH[2]}@${BASH_REMATCH[4]}"
+    primary_pw="${BASH_REMATCH[3]}"
+    primary_pw="$(printf '%b' "${primary_pw//%/\\x}")"
+  fi
+}
+
+# follower_basebackup seeds a follower's data directory from the primary. -R
 # writes the password into primary_conninfo in postgresql.auto.conf (0600).
 follower_basebackup() {
-  local url="$1" dir="$2" pw=""
-  if [[ "${url}" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)([^:@/]*):([^@/]*)@(.*)$ ]]; then
-    url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}@${BASH_REMATCH[4]}"
-    pw="${BASH_REMATCH[3]}"
-    pw="$(printf '%b' "${pw//%/\\x}")"
+  local primary_dsn primary_pw dir="$2"
+  primary_auth "$1"
+  PGPASSWORD="${primary_pw}" as_postgres "${PG_BIN}/pg_basebackup" -d "${primary_dsn}" -D "${dir}" -Fp -Xs -R --checkpoint=fast --no-password
+}
+
+# same_database is true when the primary answers and has the database that the
+# data directory is a copy of. A primary that came back on an empty volume has
+# another one, and then the copy can be the only one (NEW-213).
+same_database() {
+  local primary_dsn primary_pw theirs ours
+  primary_auth "$1"
+  if [[ "${primary_dsn}" == *\?* ]]; then primary_dsn+="&"; else primary_dsn+="?"; fi
+  theirs="$(PGPASSWORD="${primary_pw}" PGCONNECT_TIMEOUT=5 as_postgres "${PG_BIN}/psql" -XAt --no-password -d "${primary_dsn}replication=true" -c IDENTIFY_SYSTEM)" || return 1
+  theirs="${theirs%%|*}"
+  ours="$(as_postgres "${PG_BIN}/pg_controldata" -D "$2" | sed -n 's/^Database system identifier: *//p')"
+  [[ -n "${theirs}" ]] || return 1
+  if [[ "${theirs}" != "${ours}" ]]; then
+    echo "the primary has another database (${theirs}, not ${ours}): it runs on a new volume, or its data are gone. This copy stays" >&2
+    return 1
   fi
-  PGPASSWORD="${pw}" as_postgres "${PG_BIN}/pg_basebackup" -d "${url}" -D "${dir}" -Fp -Xs -R --checkpoint=fast --no-password
 }
 
 install -d -o postgres -g postgres -m 0700 /data
@@ -38,17 +61,16 @@ primary_url="${FLYNN_POSTGRES_PRIMARY_URL:-${POSTGRES_PRIMARY_URL:-}}"
 # A follower that had started as a primary, before its promotion was undone, has
 # WAL that its primary does not have, on the same timeline. Replication would go
 # on over it with wrong data. The API then asks for a new copy, once per value.
-# The old files stay until the primary answers.
+# The old files stay until the primary answers with the same database.
 reseed="${FLYNN_POSTGRES_RESEED:-}"
 if [[ "${FLYNN_POSTGRES_ROLE:-}" != "follower" || -z "${primary_url}" ]]; then
   reseed=""
 fi
 if [[ -n "${reseed}" && -s /data/PG_VERSION && "$(cat /data/.flynn-reseed 2>/dev/null || true)" != "${reseed}" ]]; then
   echo "this data left the history of the primary: copy it again"
-  # pg_isready needs no password, and argv is not secret.
-  until "${PG_BIN}/pg_isready" -q -d "$(sed -E 's#://[^@/]*@#://#' <<<"${primary_url}")"; do
+  until same_database "${primary_url}" /data; do
     echo "waiting for the primary"
-    sleep 2
+    sleep 5
   done
   find /data -mindepth 1 -delete
 fi

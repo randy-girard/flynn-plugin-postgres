@@ -316,7 +316,7 @@ func TestStartScriptDoesNotExecAShellFunction(t *testing.T) {
 	if gate := strings.Index(src, `primary_url="${FLYNN_POSTGRES_PRIMARY_URL:-`); gate < 0 || gate > backup {
 		t.Fatal("pg_basebackup must run when FLYNN_POSTGRES_PRIMARY_URL is set; gating on POSTGRES_PRIMARY_URL initdb's the follower, which enters standby with no primary_conninfo and the image swap waits forever")
 	}
-	wipe, ask := strings.Index(src, "find /data -mindepth 1 -delete"), strings.Index(src, `pg_isready" -q`)
+	wipe, ask := strings.Index(src, "find /data -mindepth 1 -delete"), strings.Index(src, `until same_database "${primary_url}" /data; do`)
 	if ask < 0 || wipe < ask || backup < wipe {
 		t.Fatal("a follower may drop its data only when the primary answers, and must copy it again after that (DATA-21)")
 	}
@@ -633,7 +633,7 @@ func TestStartScriptKeepsPrimaryPasswordOffArgv(t *testing.T) {
 	if strings.Contains(src, `pg_basebackup" -d "${primary_url}"`) {
 		t.Fatal("start.sh passes the primary URL, password included, to pg_basebackup on argv")
 	}
-	fn := startFunction(t, "follower_basebackup")
+	fn := startFunction(t, "primary_auth") + startFunction(t, "follower_basebackup")
 	if !strings.Contains(src, "\n    follower_basebackup \"${primary_url}\" /data\n") {
 		t.Fatal("start.sh must seed a follower with follower_basebackup")
 	}
@@ -671,5 +671,44 @@ func TestStartScriptKeepsPrimaryPasswordOffArgv(t *testing.T) {
 	argv, pw = run("postgres://app_abc@leader.pg-x.discoverd:5432/db_x")
 	if pw != "" || !strings.Contains(argv, "postgres://app_abc@leader.pg-x.discoverd:5432/db_x\n") {
 		t.Fatalf("URL without password: argv %q pw %q", argv, pw)
+	}
+}
+
+// A follower that has to copy again deletes its data first. When the primary came back on an
+// empty volume these can be the only copy, so they stay until the primary has the same
+// database (NEW-213).
+func TestStartScriptReseedsOnlyFromTheSameDatabase(t *testing.T) {
+	src := string(mustRead(t, "start.sh"))
+	if i, j := strings.Index(src, "\n  until same_database "), strings.Index(src, "\n  find /data -mindepth 1 -delete\n"); i < 0 || j < i {
+		t.Fatal("start.sh deletes the data before it knows that the primary has the same database")
+	}
+	fn := startFunction(t, "primary_auth") + startFunction(t, "same_database")
+	for name, tc := range map[string]struct {
+		psql string
+		want bool
+	}{
+		"the same":                 {"echo '7723852938881523740|1|0/3000018|'", true},
+		"another one":              {"echo '7723852964524408860|1|0/3000018|'", false},
+		"it does not answer":       {"exit 2", false},
+		"an answer without a word": {"exit 0", false},
+	} {
+		bin := t.TempDir()
+		for file, body := range map[string]string{
+			"psql":           "printf '%s\\n' \"$@\" > " + bin + "/argv\n" + tc.psql,
+			"pg_controldata": "echo 'pg_control version number:            1300'\necho 'Database system identifier:           7723852938881523740'",
+		} {
+			if err := os.WriteFile(bin+"/"+file, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", "-c", "set -euo pipefail\nas_postgres() { \"$@\"; }\n"+fn+"\nif same_database \"$1\" /data; then echo same; fi", "bash", "postgres://app_abc:s3cr%40t@leader.pg-x.discoverd:5432/db_x?sslmode=require")
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "PG_BIN=" + bin}
+		out, err := cmd.CombinedOutput()
+		if err != nil || (strings.TrimSpace(string(out)) == "same") != tc.want {
+			t.Errorf("%s: %v %s", name, err, out)
+		}
+		if argv := string(mustRead(t, bin+"/argv")); strings.Contains(argv, "s3cr") || !strings.Contains(argv, "sslmode=require&replication=true\n") {
+			t.Errorf("%s: argv %s", name, argv)
+		}
 	}
 }

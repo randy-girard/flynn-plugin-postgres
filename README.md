@@ -476,7 +476,13 @@ first switch goes to its successor.
 
 A replica that already ran as a primary when its promotion was undone has WAL of
 its own. It gets `FLYNN_POSTGRES_RESEED` in its release and copies the primary
-again when that answers; until then its old files stay.
+again when that answers with the same database (`system_identifier`); until then its old
+files stay. A primary that came back on an empty volume has another database, so the log of
+the follower says that, and the follower waits: it can have the only copy.
+
+Any other follower of a primary that came back empty keeps its data, also over a restart,
+and does not replicate. Its log says `database system identifier differs between the primary
+and standby`. `pg:promote --force <follower>` makes it the primary.
 
 The retired app stays stopped with its data for 7 days, then the plugin deletes
 it, but only while the app that has its name now is a primary that accepts a
