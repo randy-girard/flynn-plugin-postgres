@@ -270,25 +270,31 @@ func (g *upgradeGuard) switchOver(fol, leader *postgres.Instance) error {
 	if !h.live() {
 		return h.upgradeSwitch(fol, leader)
 	}
-	if has, err := readData(fol); err == nil {
-		// Its primary can lose changes from now on. When this fails, the note from its
-		// start stays.
-		if app, err := h.client.GetApp(fol.App); err == nil {
-			_ = h.setAppMeta(fol.App, copyMeta, app.ReleaseID+" "+has.note())
+	var data serverData
+	// Under the lock of the switch: a mark writes all metadata of the app, and a promote in
+	// the other process stores its switch in them.
+	err := h.upgradeSwitch(fol, leader, func() error {
+		if has, err := readData(fol); err == nil {
+			// Its primary can lose changes from now on. When this fails, the note from its
+			// start stays.
+			if app, err := h.client.GetApp(fol.App); err == nil {
+				_ = h.setAppMeta(fol.App, copyMeta, app.ReleaseID+" "+has.note())
+			}
 		}
-	}
-	if err := h.lostData(leader, fol); err != nil {
-		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: %w", leader.App, err)
-	}
-	data, err := readPrimaryData(leader)
+		err := h.lostData(leader, fol)
+		if err != nil {
+			return err
+		}
+		if data, err = readPrimaryData(leader); err != nil {
+			return fmt.Errorf("read it: %w", err)
+		}
+		// Before the switch: when this process ends in it, the watch finishes it.
+		if err := h.setAppMeta(leader.App, dataMeta, data.system); err != nil {
+			return fmt.Errorf("note which data it has: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: read it: %w", leader.App, err)
-	}
-	// Before the switch: when this process ends in it, the watch finishes it.
-	if err := h.setAppMeta(leader.App, dataMeta, data.system); err != nil {
-		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: note which data it has: %w", leader.App, err)
-	}
-	if err := h.upgradeSwitch(fol, leader); err != nil {
 		return err
 	}
 	data.replayed = data.written

@@ -23,8 +23,9 @@ var retiredReaper = pluginkit.RetiredReaper{Isolated: postgres.IsolatedInstanceA
 //  4. wait until it accepted a write. Only then clients can find it.
 //
 // An error undoes 2 to 4 and starts the old primary again. On success fol and
-// leader have their new names, and afterPromote removes the stored switch.
-func (h *handler) upgradeSwitch(fol, leader *postgres.Instance) error {
+// leader have their new names, and afterPromote removes the stored switch. Each before runs
+// under the lock of both apps ahead of the first step, and its error ends the switch.
+func (h *handler) upgradeSwitch(fol, leader *postgres.Instance, before ...func() error) error {
 	if !h.live() {
 		// Development and tests: only the names change.
 		fol.App, fol.ServiceHost, leader.App = leader.App, leader.ServiceHost, leader.App+"-retired1"
@@ -42,6 +43,11 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance) error {
 	original := leader.App
 	if err := h.refuseRunsOn(leader, fol); err != nil {
 		return fmt.Errorf("switch %s to its upgraded copy: %w", original, err)
+	}
+	for _, f := range before {
+		if err := f(); err != nil {
+			return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: %w", original, err)
+		}
 	}
 	err = func() error {
 		if sw.leaderRelease, err = h.ensureRecords(leader, check); err != nil {

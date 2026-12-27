@@ -794,3 +794,53 @@ func TestAReplacementWhoseNoteCannotBeRemovedStays(t *testing.T) {
 		t.Errorf("made %v, deleted %v", made, ctl.deleted)
 	}
 }
+
+// marksSeen calls on before a mark of an upgrade is written.
+type marksSeen struct {
+	controller.Client
+	on func(app *ct.App, key string)
+}
+
+func (c marksSeen) UpdateAppMeta(app *ct.App) error {
+	had, err := c.GetApp(app.ID)
+	if err != nil {
+		return err
+	}
+	for _, key := range []string{copyMeta, dataMeta} {
+		if app.Meta[key] != had.Meta[key] {
+			c.on(app, key)
+		}
+	}
+	return c.Client.UpdateAppMeta(app)
+}
+
+// A mark writes all metadata of the app. A promote in the other process stores its switch in
+// them, so without the lock a mark erases that.
+func TestAnUpgradeMarksUnderTheLock(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	other, seen := rig.otherProcess(), map[string]bool{}
+	rig.h.client = marksSeen{rig.h.client, func(app *ct.App, key string) {
+		seen[key] = true
+		if lock, err := other.locks.Acquire(app.Name); err == nil {
+			lock.Release()
+			t.Errorf("%s of %s is written without the lock", key, app.Name)
+		}
+	}}
+	if _, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, "")); err != nil {
+		t.Fatal(err)
+	}
+	if !seen[copyMeta] || !seen[dataMeta] {
+		t.Errorf("only %v", seen)
+	}
+
+	rig, leader = upgradeRig(t)
+	rig.h.client = marksSeen{rig.h.client, func(app *ct.App, key string) { t.Errorf("%s of %s is written while a promote runs", key, app.Name) }}
+	held, err := rig.otherProcess().locks.Acquire(leader.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if _, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, "")); !errors.Is(err, pluginkit.ErrLocked) {
+		t.Errorf("%v", err)
+	}
+}
