@@ -100,8 +100,8 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 }
 
 // copyMeta is on the app of a copy that an upgrade or a replacement makes: its first release,
-// and which data it has: those that its primary had when the copy began, and before the switch
-// its own. A copy that does not run, because the new image crashes for example, need not be
+// and which data it has: those that its primary had when the copy began, and its own once it is
+// complete. A copy that does not run, because the new image crashes for example, need not be
 // read then. Another primary, a promote and the place of the old instance give it another
 // release. It can have more data then, and the note does not count.
 const copyMeta = "flynn-postgres-copy"
@@ -135,6 +135,38 @@ func (h *handler) copyNote(name string) (d serverData, ok bool) {
 	d.system = f[1]
 	d.replayed, err = strconv.ParseInt(f[2], 10, 64)
 	return d, err == nil
+}
+
+// noteAgain writes into the note of the copy inst which data it has now. A long copy has more
+// than its primary had when it began (NEW-223). A note that does not count stays as it is, and
+// so does one of a copy that cannot be read. The caller has the lock of inst: this writes all
+// metadata of the app.
+func (h *handler) noteAgain(inst *postgres.Instance) {
+	if !h.live() {
+		return
+	}
+	if _, ok := h.copyNote(inst.App); !ok {
+		return
+	}
+	has, err := readData(inst)
+	if err != nil {
+		return
+	}
+	if app, err := h.client.GetApp(inst.App); err == nil {
+		_ = h.setAppMeta(inst.App, copyMeta, app.ReleaseID+" "+has.note())
+	}
+}
+
+// noteAgainLocked is noteAgain for a caller without the lock. When another change has it, the
+// note stays as it is.
+func (h *handler) noteAgainLocked(inst *postgres.Instance) {
+	if !h.live() {
+		return
+	}
+	if _, release, err := h.claim(inst.App); err == nil {
+		defer release()
+		h.noteAgain(inst)
+	}
 }
 
 // neverServed is true for an instance whose first copy has not ended, or that is gone.
@@ -318,7 +350,7 @@ func (h *handler) setAppMeta(name, key, value string) error {
 
 // drop deletes the old primary, or a copy that did not get to its place.
 func (g *upgradeGuard) drop(inst *postgres.Instance) error {
-	return g.h.dropIf(func(inst *postgres.Instance) error {
+	err := g.h.dropIf(func(inst *postgres.Instance) error {
 		return untilKnown(lostDataWait, func() error {
 			if g.previous == "" || inst.ID != g.previous {
 				return g.h.refuseLastCopy(inst)
@@ -333,6 +365,10 @@ func (g *upgradeGuard) drop(inst *postgres.Instance) error {
 			return nil
 		})
 	})(inst)
+	if err != nil {
+		g.h.noteAgainLocked(inst)
+	}
+	return err
 }
 
 // hasDataOf tells whether primary still has the data of retired, which an upgrade put aside.

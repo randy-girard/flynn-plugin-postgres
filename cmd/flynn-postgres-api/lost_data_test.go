@@ -863,3 +863,145 @@ func TestAnUpgradeMarksUnderTheLock(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// notesOf has the last note that was written on each app. Each needs the lock.
+func (r *promoteRig) notesOf() map[string]string {
+	other, notes := r.otherProcess(), map[string]string{}
+	r.h.client = marksSeen{r.h.client, func(app *ct.App, key string) {
+		if key != copyMeta {
+			return
+		}
+		if lock, err := other.locks.Acquire(app.Name); err == nil {
+			lock.Release()
+			r.t.Errorf("the note of %s is written without the lock", app.Name)
+		}
+		notes[app.Name] = app.Meta[copyMeta]
+	}}
+	return notes
+}
+
+// writesDuringCopies makes the primary write while a new follower copies it.
+func (r *promoteRig) writesDuringCopies() {
+	started := map[string]bool{}
+	r.onRestart = func(app string, rel *ct.Release) {
+		if from := r.ctl.serving(rel.Env["FLYNN_POSTGRES_LEADER"]); from != "" && rel.Env["FLYNN_POSTGRES_ROLE"] == "follower" && !started[app] {
+			started[app] = true
+			src := r.node(from)
+			r.mu.Lock()
+			src.wal += 4000
+			r.mu.Unlock()
+		}
+		r.copies(app, rel)
+	}
+}
+
+// comesBackOlder is the primary on an older volume of the same database, and the copy app does
+// not run any more. The reaper has to keep the copy.
+func (r *promoteRig) comesBackOlder(leader, app string) {
+	r.t.Helper()
+	n := r.node(leader)
+	r.mu.Lock()
+	n.unreadable, n.wal = false, n.wal-1000
+	r.mu.Unlock()
+	r.crashes(app)
+	if err := r.h.keepOrphan(app); !errors.Is(err, errLastCopy) {
+		r.t.Errorf("%s: %v", app, err)
+	}
+}
+
+// The first note has the position at which the copy began. A long copy has more when it ends.
+func TestTheNoteOfALongCopyIsWrittenAgain(t *testing.T) {
+	t.Run("when it is complete", func(t *testing.T) {
+		rig, ctl, leader, fol := brokenFollowerRig(t)
+		ctl.failDeploy = nil
+		rig.writesDuringCopies()
+		rig.notesOf()
+		// Nobody knows then whether the old follower may go.
+		failed := rig.failsOnce(fol.App, func() bool { return len(ctl.newApps()) == 1 })
+		if err := rig.h.recreateFollower(nil, fol, leader); !errors.Is(err, errDataUnknown) || !failed.Load() || len(ctl.deleted) != 0 {
+			t.Fatalf("fixture: %v, deleted %v", err, ctl.deleted)
+		}
+		rig.comesBackOlder(leader.App, ctl.newApps()[0])
+	})
+	t.Run("when the primary is lost at its end", func(t *testing.T) {
+		was, every := primaryAway, copyLook
+		primaryAway, copyLook = 50*time.Millisecond, 5*time.Millisecond
+		t.Cleanup(func() { primaryAway, copyLook = was, every })
+		rig, ctl, leader, fol := brokenFollowerRig(t)
+		ctl.failDeploy = nil
+		rig.writesDuringCopies()
+		rig.notesOf()
+		// It has all the data, and never streams.
+		rig.store.SetLiveProgress(func(*postgres.Instance) (*postgres.ReplicaProgress, error) {
+			rig.node(leader.App).unreadable = true
+			return &postgres.ReplicaProgress{Phase: postgres.PhaseStarting}, nil
+		})
+		if err := rig.h.recreateFollower(nil, fol, leader); err == nil || len(ctl.newApps()) != 1 || len(ctl.deleted) != 0 {
+			t.Fatalf("fixture: %v, made %v, deleted %v", err, ctl.newApps(), ctl.deleted)
+		}
+		rig.comesBackOlder(leader.App, ctl.newApps()[0])
+	})
+	t.Run("when the primary comes back older at its end", func(t *testing.T) {
+		rig, ctl, leader, fol := brokenFollowerRig(t)
+		ctl.failDeploy = nil
+		rig.writesDuringCopies()
+		rig.notesOf()
+		rig.store.SetLiveProgress(func(*postgres.Instance) (*postgres.ReplicaProgress, error) {
+			rig.node(leader.App).wal = 8000
+			return &postgres.ReplicaProgress{Phase: postgres.PhaseFailed, Error: "it has more than its primary"}, nil
+		})
+		if err := rig.h.recreateFollower(nil, fol, leader); err == nil || len(ctl.newApps()) != 1 || len(ctl.deleted) != 0 {
+			t.Fatalf("fixture: %v, made %v, deleted %v", err, ctl.newApps(), ctl.deleted)
+		}
+		rig.comesBackOlder(leader.App, ctl.newApps()[0])
+	})
+	t.Run("when an upgrade ends before the switch", func(t *testing.T) {
+		rig, leader, _ := lostRig(t)
+		rig.writesDuringCopies()
+		rig.notesOf()
+		opts, copied := rig.h.imageRefreshOptions(leader), ""
+		opts.Switch = func(fol, leader *postgres.Instance) error {
+			copied = fol.App
+			rig.node(leader.App).unreadable = true
+			return errors.New("no switch")
+		}
+		if task, err := rig.upgrades(leader, opts); err != nil || task.Status != postgres.TaskFailed || copied == "" {
+			t.Fatalf("fixture: %+v %v", task, err)
+		}
+		rig.comesBackOlder(leader.App, copied)
+	})
+	t.Run("but not one that does not count any more", func(t *testing.T) {
+		rig, leader, _ := lostRig(t)
+		notes := rig.notesOf()
+		opts, copied := rig.h.imageRefreshOptions(leader), ""
+		opts.Switch = func(fol, leader *postgres.Instance) error {
+			copied = fol.App
+			rel, err := rig.ctl.GetAppRelease(copied)
+			must(t, err)
+			rel.ID = ""
+			must(t, errors.Join(rig.ctl.CreateRelease(copied, rel), rig.ctl.SetAppRelease(copied, rel.ID)))
+			rig.node(leader.App).unreadable = true
+			return errors.New("a failover gave it another primary")
+		}
+		if task, err := rig.upgrades(leader, opts); err != nil || task.Status != postgres.TaskFailed || copied == "" {
+			t.Fatalf("fixture: %+v %v", task, err)
+		}
+		if len(notes) != 0 {
+			t.Errorf("notes %v", notes)
+		}
+	})
+}
+
+// Another process can end one of these copies, or lose the primary, at any time after that.
+func TestEachCopyOfAnUpgradeIsNotedWhenItIsComplete(t *testing.T) {
+	rig, leader, fol := lostRig(t)
+	rig.writesDuringCopies()
+	notes := rig.notesOf()
+	task, err := rig.upgrades(leader, rig.h.imageRefreshOptions(leader))
+	if err != nil || task.Status != postgres.TaskDone {
+		t.Fatalf("%+v %v", task, err)
+	}
+	if len(notes) != 2 {
+		t.Errorf("notes %v, of %s and its follower %s", notes, leader.App, fol.App)
+	}
+}

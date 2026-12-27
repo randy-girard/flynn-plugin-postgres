@@ -508,6 +508,7 @@ func (h *handler) finishCopy(t *workTask, nf, primary *postgres.Instance) error 
 		if lost := t.mayChange(); lost != nil {
 			err = lost
 		} else if err == nil {
+			h.noteAgainLocked(nf)
 			return nil
 		} else if looked {
 			if err = h.answers(primary); err == nil {
@@ -541,6 +542,7 @@ func (h *handler) answers(inst *postgres.Instance) error {
 // with it.
 func (h *handler) dropCopy(nf, primary *postgres.Instance, cause error) error {
 	if err := h.answers(primary); err != nil {
+		h.noteAgainLocked(nf)
 		return fmt.Errorf("%w (%s stays, and the next try goes on with it: the primary %s does not answer: %w)", cause, nf.App, primary.App, err)
 	}
 	h.dropReplacement(nf)
@@ -553,6 +555,7 @@ func (h *handler) dropReplacement(nf *postgres.Instance) {
 	h.replacing.Delete(nf.App)
 	err := h.dropIf(h.refuseLastCopy)(nf)
 	if errors.Is(err, errLastCopy) || errors.Is(err, errDataUnknown) {
+		h.noteAgainLocked(nf)
 		return
 	}
 	h.store.Forget(nf.ID)

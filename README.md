@@ -473,8 +473,9 @@ copy, run `pg:promote --force <follower>`. To give it up, remove the follower an
 one.
 
 The copy that an upgrade or a replacement makes need not run for this. Its app has a note
-(meta `flynn-postgres-copy`) of what the primary had when the copy began, and of what the
-copy had just before the switch. So when the new image crashes, the copy is deleted if the
+(meta `flynn-postgres-copy`) of what the primary had when the copy began. When the copy is
+complete, before the switch, and when it stays after a failure, the note gets what the copy
+itself has. So when the new image crashes, the copy is deleted if the
 primary still has that data, and the next upgrade is not refused. The note counts only for
 the first release of the copy. A copy without a note that counts, for example one that an
 older plugin made or one that got another primary, stays while it cannot be read. When the

@@ -172,6 +172,7 @@ func (h *handler) replaceLocked(old, nf *postgres.Instance) error {
 			return err
 		}
 	}
+	h.noteAgain(nf) // It is complete, and the rest can fail.
 	primary, err := h.store.Get(nf.LeaderID)
 	if err != nil {
 		return fmt.Errorf("the primary %s of %s: %w", nf.LeaderID, nf.App, err)
