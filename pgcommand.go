@@ -353,8 +353,10 @@ type DumpExtension struct {
 	Name string
 	// SQL creates its schema, if that is in the dump, and the extension.
 	SQL []string
-	// schema is in the dump.
-	schema string
+	// Schema is where the source has it.
+	Schema string
+	// ownSchema is whether the dump has an entry for the schema.
+	ownSchema bool
 }
 
 // sqlIdent is a name in the SQL of a dump. One without quotes is in small letters.
@@ -377,9 +379,8 @@ func DumpExtensions(toc, script string) []DumpExtension {
 		if m == nil {
 			continue
 		}
-		ext := DumpExtension{Name: sqlName(m[1])}
-		if schema := sqlName(m[2]); schemas[schema] {
-			ext.schema = schema
+		ext := DumpExtension{Name: sqlName(m[1]), Schema: sqlName(m[2])}
+		if ext.ownSchema = schemas[ext.Schema]; ext.ownSchema {
 			ext.SQL = append(ext.SQL, "CREATE SCHEMA IF NOT EXISTS "+m[2])
 		}
 		ext.SQL = append(ext.SQL, sql)
@@ -413,7 +414,7 @@ func RestoreTOCList(toc string, exts []DumpExtension) string {
 			if tocDescribes(line, "EXTENSION - ") || tocDescribes(line, "COMMENT - EXTENSION ") {
 				continue
 			}
-			if name, ok := tocSchema(line); ok && slices.ContainsFunc(exts, func(e DumpExtension) bool { return e.schema == name }) {
+			if name, ok := tocSchema(line); ok && slices.ContainsFunc(exts, func(e DumpExtension) bool { return e.ownSchema && e.Schema == name }) {
 				continue
 			}
 		}

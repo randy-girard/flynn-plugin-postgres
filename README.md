@@ -857,6 +857,11 @@ commands of `flynn pg`.
   of a schema, a subscription, or a policy for a named user. Drop what the app does
   not need, or export with `--skip-databases` and have an administrator copy the
   database.
+- The main database of a new instance has the extensions `pgcrypto` and `uuid-ossp` in
+  `public`, and an app can neither move nor drop them there. The export fails when that
+  database has one of them in another schema, or a function of its own in `public` with
+  the name and arguments of one of theirs. Create the extension in `public`, or rename
+  the function.
 - A database keeps its encoding, collation and settings (`ALTER DATABASE ... SET`).
   The main database of a new instance exists before the import, so it keeps the
   collation that it has: the import warns when the source had another one, and

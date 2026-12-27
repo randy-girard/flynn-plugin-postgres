@@ -350,6 +350,62 @@ func TestServerImportSaysThatTheCollationIsAnother(t *testing.T) {
 	}
 }
 
+// The main database of a new resource has pgcrypto and uuid-ossp in public, and only an
+// administrator can move them.
+func TestServerExportKnowsTheExtensionsOfANewResource(t *testing.T) {
+	s, dstServer := startServer(t), startServer(t)
+	src, dst := s.Resource("src"), dstServer.Resource("dst")
+	inExtensions := []string{"CREATE SCHEMA extensions", "CREATE EXTENSION pgcrypto SCHEMA extensions",
+		"CREATE TABLE tokens (token bytea DEFAULT extensions.gen_random_bytes(8))"}
+	pgtest.Exec(t, src, append([]string{"CREATE DATABASE other", "DROP SCHEMA public CASCADE", "CREATE SCHEMA public"}, inExtensions...)...)
+	pgtest.Exec(t, inDatabase(src, "other"), inExtensions...)
+	err := runAppCopy(context.Background(), "export", src, nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "CREATE EXTENSION pgcrypto SCHEMA public") || !strings.HasPrefix(err.Error(), "db_src: ") {
+		t.Errorf("pgcrypto in another schema: %v", err)
+	}
+	// A dump of an older plugin.
+	var old bytes.Buffer
+	if err := (&appDump{}).DumpDatabase(context.Background(), src, "db_src", &old); err != nil {
+		t.Fatal(err)
+	}
+	err = (&appDump{}).RestoreDatabase(context.Background(), dst, "db_dst", &old)
+	if err == nil || !strings.Contains(err.Error(), "the extension pgcrypto is in the schema public here, and the dump has it in extensions") {
+		t.Errorf("import of pgcrypto in another schema: %v", err)
+	}
+	pgtest.Exec(t, dst, "DROP SCHEMA extensions CASCADE")
+
+	// What the error says.
+	pgtest.Exec(t, src, "DROP EXTENSION pgcrypto CASCADE", "CREATE EXTENSION pgcrypto SCHEMA public", "ALTER TABLE tokens ALTER token SET DEFAULT gen_random_bytes(8)",
+		"CREATE EXTENSION citext SCHEMA extensions")
+	if err := copyResource(t, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	const where = "SELECT string_agg(extname || '=' || nspname, ',' ORDER BY extname) FROM pg_extension e JOIN pg_namespace n ON n.oid = extnamespace WHERE extname IN ('citext', 'pgcrypto')"
+	if got := pgtest.Exec(t, dst, where); got != "citext=extensions,pgcrypto=public" {
+		t.Error(got)
+	}
+	if got := pgtest.Exec(t, inDatabase(dst, "other"), where, "INSERT INTO tokens DEFAULT VALUES", "SELECT length(token) FROM tokens"); got != "pgcrypto=extensions\n8" {
+		t.Error(got)
+	}
+
+	// A function with the name of one of theirs.
+	pgtest.Exec(t, src, "DROP EXTENSION pgcrypto CASCADE", "CREATE FUNCTION digest(a text, b text) RETURNS text LANGUAGE sql AS 'SELECT a'",
+		"CREATE FUNCTION digest(a text) RETURNS text LANGUAGE sql AS 'SELECT a'")
+	err = runAppCopy(context.Background(), "export", src, nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "function digest(text,text)") || strings.Contains(err.Error(), "digest(text),") {
+		t.Errorf("a function of its own: %v", err)
+	}
+	pgtest.Exec(t, src, "DROP FUNCTION digest(text, text)")
+	if err := runAppCopy(context.Background(), "export", src, nil, io.Discard); err != nil {
+		t.Error(err)
+	}
+	have := s.Admin("db_src", "DROP EXTENSION IF EXISTS pgcrypto", `CREATE EXTENSION pgcrypto`, `CREATE EXTENSION "uuid-ossp"`,
+		"SELECT string_agg(quote_literal(p.proname || '(' || oidvectortypes(p.proargtypes) || ')'), ', ' ORDER BY p.proname || '(' || oidvectortypes(p.proargtypes) || ')' COLLATE \"C\") FROM pg_proc p JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e' JOIN pg_extension e ON e.oid = d.refobjid WHERE extname IN ('pgcrypto', 'uuid-ossp')")
+	if have != instanceFunctions {
+		t.Errorf("the extensions have\n%s\nand not\n%s", have, instanceFunctions)
+	}
+}
+
 // An extension that a new resource has in another schema than the source.
 func TestServerImportNamesTheExtensionThatIsMissing(t *testing.T) {
 	s, dstServer := startServer(t), startServer(t)

@@ -63,6 +63,35 @@ UNION ALL SELECT format('the policy %s on %s for the user %s, who is not in a ne
 WHERE r.rolname !~ '^pg_'
 ORDER BY 1`
 
+// notInMainSQL names what the main database of a new resource could not load: it has
+// pgcrypto and uuid-ossp in public, and the login of an app can neither move nor drop
+// them. No other database has them at first.
+const notInMainSQL = `SELECT format('the extension %s in the schema %s, and a new resource has it in public. Drop it and create it there (CREATE EXTENSION %I SCHEMA public)', e.extname, n.nspname, e.extname)
+FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname IN ('pgcrypto', 'uuid-ossp') AND n.nspname <> 'public'
+UNION ALL SELECT format('the function %s, and a new resource has the one of the extension pgcrypto or uuid-ossp', p.oid::regprocedure) FROM pg_proc p
+WHERE p.pronamespace = to_regnamespace('public') AND p.proname || '(' || oidvectortypes(p.proargtypes) || ')' IN (` + instanceFunctions + `)
+AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+ORDER BY 1`
+
+// instanceFunctions are those of pgcrypto and uuid-ossp.
+const instanceFunctions = `'armor(bytea)', 'armor(bytea, text[], text[])', 'crypt(text, text)', 'dearmor(text)', ` +
+	`'decrypt(bytea, bytea, text)', 'decrypt_iv(bytea, bytea, bytea, text)', 'digest(bytea, text)', ` +
+	`'digest(text, text)', 'encrypt(bytea, bytea, text)', 'encrypt_iv(bytea, bytea, bytea, text)', ` +
+	`'gen_random_bytes(integer)', 'gen_random_uuid()', 'gen_salt(text)', 'gen_salt(text, integer)', ` +
+	`'hmac(bytea, bytea, text)', 'hmac(text, text, text)', 'pgp_armor_headers(text)', ` +
+	`'pgp_key_id(bytea)', 'pgp_pub_decrypt(bytea, bytea)', 'pgp_pub_decrypt(bytea, bytea, text)', ` +
+	`'pgp_pub_decrypt(bytea, bytea, text, text)', 'pgp_pub_decrypt_bytea(bytea, bytea)', ` +
+	`'pgp_pub_decrypt_bytea(bytea, bytea, text)', 'pgp_pub_decrypt_bytea(bytea, bytea, text, text)', ` +
+	`'pgp_pub_encrypt(text, bytea)', 'pgp_pub_encrypt(text, bytea, text)', ` +
+	`'pgp_pub_encrypt_bytea(bytea, bytea)', 'pgp_pub_encrypt_bytea(bytea, bytea, text)', ` +
+	`'pgp_sym_decrypt(bytea, text)', 'pgp_sym_decrypt(bytea, text, text)', ` +
+	`'pgp_sym_decrypt_bytea(bytea, text)', 'pgp_sym_decrypt_bytea(bytea, text, text)', ` +
+	`'pgp_sym_encrypt(text, text)', 'pgp_sym_encrypt(text, text, text)', ` +
+	`'pgp_sym_encrypt_bytea(bytea, text)', 'pgp_sym_encrypt_bytea(bytea, text, text)', ` +
+	`'uuid_generate_v1()', 'uuid_generate_v1mc()', 'uuid_generate_v3(uuid, text)', 'uuid_generate_v4()', ` +
+	`'uuid_generate_v5(uuid, text)', 'uuid_nil()', 'uuid_ns_dns()', 'uuid_ns_oid()', 'uuid_ns_url()', ` +
+	`'uuid_ns_x500()'`
+
 // leftOutSQL names what belongs to the instance and not to a database, so no dump has
 // it. The ro_ logins are those of the followers.
 const leftOutSQL = `SELECT 'the users ' || string_agg(rolname, ', ' ORDER BY rolname) || ' and what they may do' FROM pg_roles
@@ -93,9 +122,11 @@ func runAppCopy(ctx context.Context, verb, connURL string, in io.Reader, out io.
 		Policy:  postgres.BackupPolicy,
 		ConnURL: connURL,
 		Main:    main,
-		Check:   func(ctx context.Context, database string) error { return canExport(ctx, connURL, database) },
-		Ready:   func(ctx context.Context) error { return waitForInstance(ctx, connURL, main) },
-		Empty:   func(ctx context.Context, database string) error { return databaseIsEmpty(ctx, connURL, database) },
+		Check: func(ctx context.Context, database string) error {
+			return canExport(ctx, connURL, database, database == main)
+		},
+		Ready: func(ctx context.Context) error { return waitForInstance(ctx, connURL, main) },
+		Empty: func(ctx context.Context, database string) error { return databaseIsEmpty(ctx, connURL, database) },
 	}
 	if verb == "import" {
 		if err := s.Import(ctx, in); err != nil {
@@ -141,11 +172,19 @@ func noFreeConnection(err error) bool {
 		strings.Contains(err.Error(), "too many clients already") || strings.Contains(err.Error(), "remaining connection slots are reserved"))
 }
 
-// canExport is an error if a new resource could not load database.
-func canExport(ctx context.Context, connURL, database string) error {
+// canExport is an error if a new resource could not load database. main is whether it is
+// the one in the URL of the app.
+func canExport(ctx context.Context, connURL, database string, main bool) error {
 	found, err := queryRows(ctx, connURL, database, notExportedSQL)
 	if err != nil {
 		return err
+	}
+	if main {
+		more, err := queryRows(ctx, connURL, database, notInMainSQL)
+		if err != nil {
+			return err
+		}
+		found = append(found, more...)
 	}
 	if len(found) > 0 {
 		return fmt.Errorf("a new resource could not load it: it has %s. Drop what you do not need", strings.Join(found, "; "))

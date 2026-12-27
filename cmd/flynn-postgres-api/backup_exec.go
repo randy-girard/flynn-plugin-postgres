@@ -153,6 +153,14 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive, owner str
 			missing = append(missing, fmt.Sprintf("the extension %s could not be created: %s", ext.Name, err))
 		}
 	}
+	elsewhere, err := movedExtensions(ctx, connURL, database, exts)
+	if err != nil {
+		return err
+	}
+	if owner != "" && len(elsewhere) > 0 {
+		return fmt.Errorf("%s. The login of an app cannot move it. Create it in that schema in the source, and export again", strings.Join(elsewhere, "; "))
+	}
+	missing = append(missing, elsewhere...)
 	if err := load(ctx, connURL, database, archive, listPath); err != nil {
 		if len(missing) > 0 {
 			return fmt.Errorf("%w\n%s", err, strings.Join(missing, "\n"))
@@ -187,6 +195,29 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive, owner str
 		warn("grant the followers' logins after a restore: " + readersErr.Error())
 	}
 	return nil
+}
+
+const extensionSchemasSQL = `SELECT unnest(ARRAY[e.extname, n.nspname]) FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace`
+
+// movedExtensions says which of exts the database has in another schema than the dump:
+// what names one with its schema then does not work.
+func movedExtensions(ctx context.Context, connURL, database string, exts []postgres.DumpExtension) ([]string, error) {
+	if len(exts) == 0 {
+		return nil, nil
+	}
+	rows, err := queryRows(ctx, connURL, database, extensionSchemasSQL)
+	if err != nil {
+		return nil, err
+	}
+	var moved []string
+	for i := 0; i+1 < len(rows); i += 2 {
+		for _, ext := range exts {
+			if ext.Name == rows[i] && ext.Schema != rows[i+1] {
+				moved = append(moved, fmt.Sprintf("the extension %s is in the schema %s here, and the dump has it in %s", ext.Name, rows[i+1], ext.Schema))
+			}
+		}
+	}
+	return moved, nil
 }
 
 // dumpExtensions reads the extensions of a dump with the table of contents toc.
