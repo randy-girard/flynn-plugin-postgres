@@ -7,6 +7,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // instanceVolumeSize is the data volume size for a new instance: the
@@ -38,25 +39,8 @@ func instanceVolumeSize(c any, inst *postgres.Instance, leaderApp string) (int64
 	}
 	if g, ok := c.(releaser); ok {
 		if rel, err := g.GetAppRelease(leaderApp); err == nil && rel != nil {
-			if lead := releaseVolumeSize(rel); lead > size {
-				return lead, nil
-			}
+			return pluginkit.FollowerVolume(size, rel), nil
 		}
 	}
 	return size, nil
-}
-
-// releaseVolumeSize is the first sized volume in rel.
-func releaseVolumeSize(rel *ct.Release) int64 {
-	if rel == nil {
-		return 0
-	}
-	for _, p := range rel.Processes {
-		for _, v := range p.Volumes {
-			if v.Size > 0 {
-				return v.Size
-			}
-		}
-	}
-	return 0
 }

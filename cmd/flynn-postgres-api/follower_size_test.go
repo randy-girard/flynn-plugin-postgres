@@ -2,12 +2,16 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	postgres "github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/host/resource"
+	"github.com/randy-girard/flynn/host/volume"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // size is the CPU, the memory and the volume of an instance.
@@ -42,7 +46,7 @@ func (r *promoteRig) followerSize(t *testing.T) (app string, s size) {
 		}
 		app = a.Name
 		s.cpu, s.memory = sizeOf(t, r, app)
-		s.disk = releaseVolumeSize(rel)
+		s.disk = pluginkit.FollowerVolume(0, rel)
 	}
 	return app, s
 }
@@ -104,6 +108,58 @@ func TestAFollowerThatIsMadeAgainKeepsItsSize(t *testing.T) {
 				t.Errorf("its runtime is %s", got)
 			}
 		})
+	}
+}
+
+// customSizes is a cluster that lets a request name any disk.
+type customSizes struct{ pluginkit.ReleaseGetter }
+
+func (customSizes) ListDBRuntimes() (*dbruntime.Catalog, error) {
+	return &dbruntime.Catalog{AllowCustomSizes: true}, nil
+}
+
+// A release that says no size has a volume of the host default. A follower has room for
+// the data on it.
+func TestAFollowerHasRoomForAVolumeOfTheDefaultSize(t *testing.T) {
+	const gib = 1 << 30
+	rig, _, lead, fol := overlapRig(t, false)
+	rig.h.client = &builtinCtl{promoteCtl: rig.ctl, rig: rig}
+	rig.store.SetLiveProgress(nil) // a copy is complete when its job has started
+	rig.onRestart = func(app string, rel *ct.Release) { rig.copies(app, rel) }
+	rig.resize(lead.App, size{700, 3 * gib, 0})
+	rig.resize(fol.App, size{300, gib, 10 * gib})
+	must(t, rig.h.recreateFollower(nil, fol, lead))
+	if _, got := rig.followerSize(t); got != (size{300, gib, volume.DefaultSize}) {
+		t.Errorf("the new follower has %+v", got)
+	}
+	first := &postgres.Instance{App: "postgresql-first-11111", Role: postgres.RoleFollower, Disk: 10 * gib}
+	if got, err := instanceVolumeSize(customSizes{rig.h.client}, first, lead.App); err != nil || got != volume.DefaultSize {
+		t.Errorf("a first follower has %d: %v", got, err)
+	}
+}
+
+// An upgrade that cannot read the size of a follower leaves it as it is.
+func TestAnUpgradeLeavesAFollowerOfUnknownSize(t *testing.T) {
+	rig, _, lead, fol := overlapRig(t, false)
+	rig.h.client = &builtinCtl{promoteCtl: rig.ctl, rig: rig}
+	rig.store.SetLiveProgress(nil)
+	rig.onRestart = func(app string, rel *ct.Release) { rig.copies(app, rel) }
+	opts := rig.h.upgradeOptions(postgres.ModeLogical, "")
+	opts.OwnSize = func(old, _ *postgres.Instance) (*pluginkit.OwnSize, error) {
+		return nil, fmt.Errorf("the size of %s: %w", old.App, errCtl)
+	}
+	rig.resize(fol.App, size{700, 3 << 30, 20 << 30})
+	before, err := rig.ctl.GetAppRelease(fol.App)
+	must(t, err)
+	task, err := rig.h.startUpgrade(lead.ID, opts)
+	must(t, err)
+	upgradeEnds(t, rig.store, task.ID)
+	if got, _ := rig.store.GetTask(task.ID); got.Status != postgres.TaskFailed || !strings.Contains(got.Error, "the size of "+fol.App) {
+		t.Errorf("%s %q", got.Status, got.Error)
+	}
+	app, _ := rig.followerSize(t)
+	if rel, err := rig.ctl.GetAppRelease(app); err != nil || app != fol.App || rel.ID != before.ID {
+		t.Errorf("%s follows with another release: %v", app, err)
 	}
 }
 
