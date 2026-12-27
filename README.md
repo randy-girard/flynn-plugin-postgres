@@ -490,7 +490,8 @@ server does not start any more. So:
 2. To use the copy, run `pg:promote --force <follower>`. It restarts the follower. Then
    compare it with the dump. The follower does not have what the primary wrote since it
    came back.
-3. To give the changes up, remove the follower and add a new one.
+3. To give the changes up, remove the follower and add a new one. That deletes the dump too:
+   it belongs to the resource of the follower.
 
 The plugin does not restart a follower with this note. `pg:maintenance` and an update of the
 plugin leave it on its image and say so, `pg:upgrade` is refused, and a promote or a failover
