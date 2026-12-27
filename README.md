@@ -423,6 +423,10 @@ process knows the task. If it restarts, the command fails and the task is gone; 
 below what happens to the switch. If only another process becomes the leader, the
 command fails too (403), but the task goes on.
 
+The Followers page of the dashboard shows a running upgrade, and why the last one
+failed. Each API process knows only its own upgrades, so after a failure the page
+can be without the reason; the log of the instance always has it (P15 to P17).
+
 ### When a switch stops in the middle
 
 An upgrade, promote, failover or unfollow stores what it is about to do on the

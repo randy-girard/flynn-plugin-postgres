@@ -213,7 +213,7 @@ func TestMaintenanceSaysThatASwapRuns(t *testing.T) {
 	rig, ctl, leader, fol := newOldRig(t, "img-before")
 	maintain(t, rig.h, fol.App)
 	ctl.resources = ctl.resources[:1]
-	if tasks, skipped, _ := maintain(t, rig.h, leader.App); tasks != 0 || !strings.Contains(skipped, leader.App+": "+fol.App+", which was made to take its place, is still there. The plugin removes it 30 minutes after it was made, unless something uses it. Run maintenance again then") {
+	if tasks, skipped, _ := maintain(t, rig.h, leader.App); tasks != 0 || !strings.Contains(skipped, leader.App+": "+fol.App+", which was made to take its place, is still there. The plugin removes it 30 minutes after it was made, unless something uses it. Then try again") {
 		t.Errorf("a copy: %d tasks, skipped %q", tasks, skipped)
 	}
 	// Another process took the swap after the look at the locks.

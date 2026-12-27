@@ -937,7 +937,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) (done plug
 			continue
 		}
 		markImageSwap(swapping, inst)
-		failed(inst.App, h.startImageSwap(inst))
+		failed(inst.App, h.startImageSwap(inst, h.imageRefreshOptions(inst)))
 	}
 	for _, inst := range h.imageRefreshCandidates() {
 		if inst == nil || inst.Role != postgres.RoleFollower || !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
@@ -980,7 +980,7 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) (done plug
 // startImageSwap starts the upgrade that makes a new primary on the plugin's
 // image in the place of inst, which goes on meanwhile. Nothing else may be done to
 // its followers then, and not when it cannot start: another change is running.
-func (h *handler) startImageSwap(inst *postgres.Instance) error {
+func (h *handler) startImageSwap(inst *postgres.Instance, opts postgres.UpgradeOptions) error {
 	if h.locks != nil {
 		held, err := h.locks.Held()
 		if err != nil {
@@ -995,7 +995,7 @@ func (h *handler) startImageSwap(inst *postgres.Instance) error {
 		return err
 	}
 	if left != "" {
-		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it. Run maintenance again then", left, int(orphanFollowerGrace.Minutes()))
+		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it. Then try again", left, int(orphanFollowerGrace.Minutes()))
 	}
 	claimed := false
 	if err := h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }); err != nil {
@@ -1005,7 +1005,7 @@ func (h *handler) startImageSwap(inst *postgres.Instance) error {
 		return errors.New("another API process is making a new primary for it")
 	}
 	h.emitTopology(postgres.CodeSwapStarted, inst, inst.App, "", "reason=image-refresh action=create-replica")
-	task, err := h.startUpgrade(inst.ID, h.imageRefreshOptions(inst))
+	task, err := h.startUpgrade(inst.ID, opts)
 	if err == nil {
 		h.watchUpgradeTask(inst.App, task.ID)
 		return nil

@@ -1069,13 +1069,14 @@ func (h *handler) dashReplication(w http.ResponseWriter, r *http.Request, sess *
 	insts := h.instancesFor(sess)
 	var b strings.Builder
 	b.WriteString(notice)
+	b.WriteString(h.failedUpgrades(insts))
 	b.WriteString(`<div class="tab-toolbar is-spread"><p class="hint">A follower is a separate read-only resource on another node. Wait until lag is zero, then promote it or unfollow.</p>`)
 	b.WriteString(`<div class="tab-toolbar-actions">`)
 	if followable := h.dashFollowablePrimaries(insts); len(followable) > 0 {
 		b.WriteString(pluginui.AddLink("Add follower", "replication/new"))
 	}
 	if primaries := dashWritablePrimaries(insts); len(primaries) > 0 {
-		b.WriteString(primaryActionForms(instanceRef(primaries[0]), h.store))
+		b.WriteString(h.primaryActions(instanceRef(primaries[0])))
 	}
 	b.WriteString(`</div></div>`)
 	if mode, err := h.currentAvailability(); err == nil && mode == postgres.AvailabilitySystem {
@@ -1402,10 +1403,27 @@ func (h *handler) dashReplicationResult(r *http.Request, sess *dashui.Session) (
 		}
 		return "Follower lag is zero.", nil
 	}
-	if _, err := h.startUpgrade(id, h.imageRefreshOptions(nil)); err != nil {
+	if err := h.dashUpgrade(id); err != nil {
 		return "", err
 	}
-	return "Upgrade started. A follower on the current plugin image is promoted, attachments are rewritten, and the old primary is removed.", nil
+	return "Upgrade started. A follower on the current plugin image is promoted, and attachments are rewritten. The old instance stays, stopped, for 7 days.", nil
+}
+
+// dashUpgrade is pg:upgrade of the primary id, with the checks and the log of a
+// maintenance.
+func (h *handler) dashUpgrade(id string) error {
+	if !h.live() {
+		_, err := h.startUpgrade(id, h.upgradeOptions(postgres.ModeStreaming, ""))
+		return err
+	}
+	inst, err := h.refreshInstance(id)
+	if err != nil {
+		return err
+	}
+	if isReplica(inst) {
+		return postgres.ErrNotPrimary
+	}
+	return h.startImageSwap(inst, h.upgradeOptions(postgres.ModeStreaming, inst.Runtime))
 }
 
 func (h *handler) dashFollow(sess *dashui.Session, leader, runtime string, autoFailover bool) error {
@@ -1513,7 +1531,7 @@ func (h *handler) replicationView(inst *postgres.Instance) replicationView {
 		v.Actions = followerActionForms(ref, v.AutoFailover)
 		return v
 	}
-	v.Actions = primaryActionForms(ref, h.store)
+	v.Actions = h.primaryActions(ref)
 	return v
 }
 
@@ -1525,6 +1543,27 @@ func instanceRef(inst *postgres.Instance) string {
 		return inst.App
 	}
 	return inst.ID
+}
+
+// failedUpgrades tells which of the primaries insts was not upgraded, and why. Each
+// API process knows its own upgrades; the log of the instance has all of them.
+func (h *handler) failedUpgrades(insts []*postgres.Instance) string {
+	var b strings.Builder
+	for _, inst := range dashWritablePrimaries(insts) {
+		if task := h.store.LatestUpgrade(instanceRef(inst)); task != nil && task.Status == postgres.TaskFailed {
+			b.WriteString(pluginui.Failed("The upgrade of "+inst.App, task.StartedAt, task.Error))
+		}
+	}
+	return b.String()
+}
+
+func (h *handler) primaryActions(ref string) string {
+	if h.locks != nil && !h.upgradeInProgress(ref) {
+		if held, err := h.locks.Held(); err == nil && held["upgrade/"+ref] {
+			return `<span class="pill">upgrading</span>` // Another API process does it.
+		}
+	}
+	return primaryActionForms(ref, h.store)
 }
 
 func primaryActionForms(ref string, store *postgres.Store) string {
