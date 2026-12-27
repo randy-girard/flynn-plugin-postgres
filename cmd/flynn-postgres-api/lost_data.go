@@ -570,33 +570,38 @@ func (h *handler) noteHadMore(sw *dbSwitch, note map[string]string) {
 			others[fol.App] = fol
 		}
 	}
-	type position struct {
+	type look struct {
 		app string
-		at  int64
+		at  followerWAL
+		all bool
+		err error
 	}
-	got := make(chan position, len(others))
+	got := make(chan look, len(others))
 	end, poll := time.Now().Add(othersWait), manualPoll
 	for _, fol := range others {
 		go func() {
-			for ; time.Now().Before(end); time.Sleep(poll) {
-				if received, replayed, ok := readReceived(fol); ok {
-					got <- position{fol.App, max(received, replayed)}
+			for {
+				at, all, err := readApplied(postgres.ProbeURL(fol.MaintenanceURL(), ""))
+				if err == nil || !time.Now().Before(end) {
+					got <- look{fol.App, at, all, err}
 					return
 				}
+				time.Sleep(poll)
 			}
-			got <- position{fol.App, -1}
 		}()
 	}
 	late := time.After(2 * othersWait)
 	for range len(others) {
 		select {
 		case p := <-got:
-			if p.at < 0 {
+			if p.err != nil {
 				continue
 			}
 			delete(others, p.app)
-			if p.at > sw.applied || sw.ahead != nil {
-				note[noteHadMorePrefix+p.app] = fmt.Sprintf("%d %d", sw.applied, p.at)
+			// A longer part of a record that sw.fol has a part of is not more.
+			more := p.at.received > sw.applied.received && !(p.all && p.at.replayed <= sw.applied.replayed)
+			if more || sw.ahead != nil {
+				note[noteHadMorePrefix+p.app] = fmt.Sprintf("%d %d", sw.applied.replayed, p.at.received)
 			}
 			continue
 		case <-late:
@@ -606,14 +611,6 @@ func (h *handler) noteHadMore(sw *dbSwitch, note map[string]string) {
 	for app := range others {
 		h.logSwitch("a follower did not answer, so it is not known whether it has more than the one that is promoted", "app", app, "promoted", sw.fol.App)
 	}
-}
-
-func readReceived(fol *postgres.Instance) (received, replayed int64, ok bool) {
-	out, err := runSQL(postgres.ProbeURL(fol.MaintenanceURL(), ""), sqlReceiveReplay)
-	if err != nil {
-		return 0, 0, false
-	}
-	return parseTwoInts(out)
 }
 
 // ownData is why nothing here may restart fol as a follower, "" when it may: fol has data that

@@ -28,7 +28,11 @@ var (
 )
 
 const (
-	sqlReceiveReplay = `SELECT COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '0/0'),0), COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'),0)`
+	// sqlReceiveReplay is how far a standby has received and replayed WAL, and whether it waits
+	// for more while nobody sends any. The startup process has these two wait events only when
+	// it has replayed every complete record: a query, a pause, a delay or a slow disk that hold
+	// up the replay have others. A role without pg_monitor does not see them, and gets 0.
+	sqlReceiveReplay = `SELECT COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '0/0'),0), COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'),0), (EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type = 'startup' AND wait_event IN ('RecoveryWalStream', 'RecoveryRetrieveRetryInterval')) AND NOT EXISTS (SELECT 1 FROM pg_stat_wal_receiver))::int`
 	// sqlReceivers counts the connections of a standby to its primary: 1 or 0. One
 	// that it cannot make does not count.
 	sqlReceivers = `SELECT count(*) FROM pg_stat_wal_receiver`
@@ -605,31 +609,60 @@ func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, ahead error, 
 	}
 }
 
+// followerWAL is how far a follower is. received is never less than replayed.
+type followerWAL struct {
+	received, replayed int64
+	// waits is the third value of sqlReceiveReplay.
+	waits bool
+}
+
+func readFollowerWAL(connURL string) (at followerWAL, err error) {
+	out, err := runSQL(connURL, sqlReceiveReplay)
+	if err != nil {
+		return at, fmt.Errorf("not answering: %w", err)
+	}
+	received, replayed, ok := parseTwoInts(out)
+	if !ok {
+		return at, errors.New("unreadable receive/replay position")
+	}
+	return followerWAL{max(received, replayed), replayed, strings.HasSuffix(firstSQLLine(out), "|1")}, nil
+}
+
+// readApplied tells how far a follower is that receives nothing more, and whether it has
+// replayed all. When its primary was killed, what it received can end in a part of a record.
+// Postgres never replays that, and drops it at the promote. Two looks have to find the follower
+// at the same place, and waiting.
+func readApplied(connURL string) (at followerWAL, all bool, err error) {
+	at, err = readFollowerWAL(connURL)
+	if err == nil && at.replayed < at.received && at.waits {
+		first := at
+		time.Sleep(manualPoll)
+		at, err = readFollowerWAL(connURL)
+		all = at == first
+	}
+	return at, err == nil && (all || at.replayed == at.received), err
+}
+
 // waitApplied waits until a follower whose primary was just stopped has
-// replayed everything it received (and, when known, the primary's last
-// read position), and returns how far that is. A stopping primary sends its remaining WAL first.
-func (h *handler) waitApplied(fol *postgres.Instance, target int64, haveTarget bool) (int64, error) {
+// replayed everything it received (and received, when known, the primary's last
+// read position), and returns how far it is. A stopping primary sends its remaining WAL first.
+func (h *handler) waitApplied(fol *postgres.Instance, target int64, haveTarget bool) (followerWAL, error) {
 	deadline := time.Now().Add(manualCatchupTimeout)
 	last := ""
 	for {
-		out, err := runSQL(fol.MaintenanceURL(), sqlReceiveReplay)
-		if err != nil {
-			last = "not answering: " + err.Error()
-		} else {
-			recv, replay, ok := parseTwoInts(out)
-			switch {
-			case !ok:
-				last = "unreadable receive/replay position"
-			case replay < recv:
-				last = fmt.Sprintf("replayed %d of %d received bytes", replay, recv)
-			case haveTarget && replay < target:
-				last = fmt.Sprintf("replayed %d of the primary's %d", replay, target)
-			default:
-				return replay, nil
-			}
+		at, all, err := readApplied(fol.MaintenanceURL())
+		switch {
+		case err != nil:
+			last = err.Error()
+		case !all:
+			last = fmt.Sprintf("replayed %d of %d received bytes", at.replayed, at.received)
+		case haveTarget && at.received < target:
+			last = fmt.Sprintf("replayed %d of the primary's %d", at.replayed, target)
+		default:
+			return at, nil
 		}
 		if time.Now().After(deadline) {
-			return 0, fmt.Errorf("follower %s did not apply the stopped primary's last WAL within %s: %s", fol.App, manualCatchupTimeout, last)
+			return followerWAL{}, fmt.Errorf("follower %s did not apply the stopped primary's last WAL within %s: %s", fol.App, manualCatchupTimeout, last)
 		}
 		time.Sleep(manualPoll)
 	}

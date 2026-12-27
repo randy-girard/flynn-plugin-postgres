@@ -37,6 +37,7 @@ type pgNode struct {
 	wal        int64 // pg_current_wal_lsn on a primary
 	replay     int64 // pg_last_wal_replay_lsn on a standby
 	received   int64 // pg_last_wal_receive_lsn, when that is more
+	torn       bool  // received ends in a part of a record, which is never replayed
 	unreadable bool  // SQL fails (unreachable)
 	// stuck keeps the node in recovery whatever role the release says.
 	stuck bool
@@ -701,7 +702,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 		if app == "" || byName && rig.node(app).unnamed {
 			return "", errors.New("no such host")
 		}
-		n, receives := rig.node(app), (query == sqlReceivers || query == sqlFollower) && rig.receives(app)
+		n, receives := rig.node(app), (query == sqlReceivers || query == sqlFollower || query == sqlReceiveReplay) && rig.receives(app)
 		rig.mu.Lock()
 		defer rig.mu.Unlock()
 		if !n.up || n.unreadable {
@@ -751,7 +752,11 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 			return "0", nil
 		case sqlReceiveReplay:
 			rig.ops = append(rig.ops, "sql "+app+" receive")
-			return strconv.FormatInt(max(n.received, n.replay), 10) + "|" + strconv.FormatInt(n.replay, 10), nil
+			waits := 0
+			if (n.torn || n.received <= n.replay) && !receives {
+				waits = 1
+			}
+			return fmt.Sprintf("%d|%d|%d", max(n.received, n.replay), n.replay, waits), nil
 		case sqlWriteProbe:
 			rig.ops = append(rig.ops, "sql "+app+" probe")
 			if n.recovery {

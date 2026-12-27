@@ -250,6 +250,16 @@ must have replayed one of these positions:
   to about 4 minutes: apps can still reach the primary in that time, and the API
   processes cannot.
 
+Before the follower starts as the primary it has to replay all WAL that it received. When the
+primary was killed, that can end in a part of a record, for example during a bulk load. Postgres
+never replays such a part, and drops it at the promote. The plugin goes on when the replay stands
+still at the same place in two looks a second apart, the follower receives nothing, and its
+startup process waits for more WAL (`wait_event` `RecoveryWalStream` or
+`RecoveryRetrieveRetryInterval`). A replay that is slow, paused, delayed or held up by a query has
+another wait event: the promote waits for it for up to 20 seconds, and is refused then. The
+database role needs `pg_monitor` for this. The plugin gives it to each new database. One from
+before October 2026 can lack it: such a promote is refused there.
+
 The watch compares its clock with the one of the controller's database. When that one is
 more than 5 seconds behind and the API process that watches has just restarted, the stored
 position can look newer than the end of the primary and does not count. Nothing is promoted
@@ -516,8 +526,9 @@ one, and what only it had is lost with the failover. Our promote does not begin 
 timeline, so postgres would let such a follower connect. After a restart it would follow with
 a mix of the data of both. So the plugin compares the followers while no primary runs, after
 the old one stopped and before the new one starts. It takes what a follower has received, also
-when it has not replayed that yet. It asks all followers at the same time, for 4 seconds at
-most. The comparison is stored with the switch, so another API process that finishes the
+when it has not replayed that yet. A part of a record at the end is not more, when the promoted
+one has a part of that record too. The plugin asks all followers at the same time, for 4 seconds
+at most. The comparison is stored with the switch, so another API process that finishes the
 promote has it too.
 
 The release of a follower that had more says so: `FLYNN_POSTGRES_HAD_MORE` has the position of

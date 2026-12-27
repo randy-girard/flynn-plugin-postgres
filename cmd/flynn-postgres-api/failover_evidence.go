@@ -671,15 +671,11 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 		// (wal_receiver_timeout).
 		return true, "still connected to the primary, so that can run"
 	}
-	out, err := runSQL(fol.MaintenanceURL(), sqlReceiveReplay)
+	at, all, err := readApplied(fol.MaintenanceURL())
 	if err != nil {
-		return true, "follower not answering"
+		return true, "follower not answering" // The watch logs each reason once.
 	}
-	recv, replay, ok := parseTwoInts(out)
-	if !ok {
-		return true, "unreadable receive/replay position"
-	}
-	if replay >= target {
+	if at.replayed >= target || all && at.received >= target {
 		// Nobody knows then which writes of the primary it has.
 		if why, err := h.ownData(fol); err != nil {
 			return true, "the controller does not tell whether it has data that its primary lacked"
@@ -688,7 +684,7 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 		}
 		return false, ""
 	}
-	if recv > replay {
+	if !all {
 		return true, "still applying received WAL"
 	}
 	return true, "behind the primary's last sighting"

@@ -276,7 +276,7 @@ func TestSlowFollowersDoNotHoldUpAPromote(t *testing.T) {
 		}
 		return run(connURL, query)
 	}
-	sw := &dbSwitch{fol: two, leader: r.leader, applied: 4000}
+	sw := &dbSwitch{fol: two, leader: r.leader, applied: followerWAL{received: 4000, replayed: 4000}}
 	note := map[string]string{}
 	begin := time.Now()
 	r.h.noteHadMore(sw, note)

@@ -100,8 +100,8 @@ type dbSwitch struct {
 	// target is a WAL position that fol must have replayed.
 	target     int64
 	haveTarget bool
-	// applied is how far fol has replayed when the primary is stopped.
-	applied int64
+	// applied is how far fol is when the primary is stopped and fol has replayed all.
+	applied followerWAL
 	// note is that of the stored switch.
 	note map[string]string
 	// ahead is why fol and leader have different data, nil when they have not. onlyCopy is
@@ -669,6 +669,11 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 	}
 	var err error
 	sw.applied, err = h.waitApplied(sw.fol, sw.target, sw.haveTarget)
+	if err == nil {
+		// The primary can have been seen inside a record that fol has only a part of. As a
+		// primary fol writes from before that record.
+		sw.target = min(sw.target, sw.applied.replayed)
+	}
 	if err == nil || !sw.force {
 		return err
 	}
