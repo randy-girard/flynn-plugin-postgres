@@ -152,9 +152,8 @@ if [[ -n "${copy_again}" || ! -s /data/PG_VERSION && -n "${primary_url}" ]]; the
 elif [[ ! -s /data/PG_VERSION ]]; then
   as_postgres "${PG_BIN}/initdb" -D /data --auth-local=trust --auth-host=md5
   # A restore runs in one transaction and locks every table in it. The
-  # default (64) is enough for about 700 tables. Set here only: a follower
-  # copies the file, and postgres refuses to run a follower whose value is
-  # lower than its primary's.
+  # default (64) is enough for about 700 tables. apply_lock_limit is for the
+  # instances that were made before.
   echo "max_locks_per_transaction = 1024" >> /data/postgresql.conf
 fi
 
@@ -249,6 +248,36 @@ elif [[ "${role}" == "follower" ]]; then
   touch /data/standby.signal
   chown postgres:postgres /data/standby.signal
 fi
+
+# apply_lock_limit sets max_locks_per_transaction in the file $1. $2 is not empty for a
+# follower. $3 is the value that the data was written with. postgres does not replay on a
+# follower with less than that. So a follower gets 1024 before its primary does, in a line
+# of its own: when it is promoted, the other followers can still have less. A primary gets
+# FLYNN_POSTGRES_MAX_LOCKS, which the API sets when all its followers have that much.
+apply_lock_limit() {
+  local conf="$1" follower="$2" own want val tmp
+  tmp="$(mktemp)"
+  grep -Ev '^max_locks_per_transaction = [0-9]+ # follower$' "${conf}" > "${tmp}" || true
+  own="$(sed -nE 's/^[[:space:]]*max_locks_per_transaction[[:space:]]*=?[[:space:]]*([0-9]+).*/\1/p' "${tmp}" | tail -1)"
+  own="${own:-64}"
+  want="${own}"
+  for val in "$3" "$([[ -n "${follower}" ]] && echo 1024 || echo "${FLYNN_POSTGRES_MAX_LOCKS:-}")"; do
+    if [[ "${val}" =~ ^[1-9][0-9]{0,6}$ ]] && (( val > want )); then
+      want="${val}"
+    fi
+  done
+  if (( want > own )); then
+    echo "max_locks_per_transaction = ${want}${follower:+ # follower}" >> "${tmp}"
+  fi
+  # cat keeps the file's owner and mode (postgres, 0600).
+  cat "${tmp}" > "${conf}"
+  rm -f "${tmp}"
+}
+standby=""
+if [[ -f /data/standby.signal ]]; then
+  standby=yes
+fi
+apply_lock_limit "${conf}" "${standby}" "$(as_postgres "${PG_BIN}/pg_controldata" -D /data | sed -n 's/^max_locks_per_xact setting: *//p')"
 
 if [[ "${role}" != "follower" && ! -f /data/standby.signal && ! -f /data/.flynn-bootstrapped ]]; then
   user="${POSTGRES_USER:?POSTGRES_USER is required}"

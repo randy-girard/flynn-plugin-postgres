@@ -33,7 +33,7 @@ func (r *promoteRig) copies(app string, rel *ct.Release) {
 	if from := r.ctl.serving(rel.Env["FLYNN_POSTGRES_LEADER"]); from != "" && rel.Env["FLYNN_POSTGRES_ROLE"] == "follower" {
 		src, n := r.node(from), r.node(app)
 		r.mu.Lock()
-		n.system, n.replay = src.system, src.wal
+		n.system, n.replay, n.dataLocks = src.system, src.wal, src.dataLocks
 		r.mu.Unlock()
 	}
 }

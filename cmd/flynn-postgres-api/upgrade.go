@@ -109,6 +109,11 @@ func (h *handler) upgradeOptions(mode postgres.ReplicationMode, runtime string) 
 		Replaceable:  h.replaceable,
 		OwnSize:      h.ownSize,
 		AfterReplace: h.afterReplace(),
+		Replaced: func(primary *postgres.Instance) {
+			if err := h.raiseLocks(primary); err != nil {
+				h.logSwitch("upgrade", "app", primary.App, "err", err) // It is upgraded and serves.
+			}
+		},
 	}
 }
 

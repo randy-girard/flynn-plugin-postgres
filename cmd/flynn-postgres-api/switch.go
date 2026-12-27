@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -121,6 +122,8 @@ type dbSwitch struct {
 	onlyCopy, stopped bool
 	// force goes on without the proof that fol has every write, and unproved is whether it did.
 	force, unproved bool
+	// locks is whether the other followers of leader have postgres.MaxLocks.
+	locks bool
 	// crashing are the jobs of a leader in a crash loop from right before it was
 	// stopped.
 	crashing []*ct.Job
@@ -570,7 +573,7 @@ func (h *handler) ensureRecords(leader *postgres.Instance, check func() error) (
 		return release, nil
 	}
 	// Maintenance adds what it lacks; a promote does not wait for that.
-	if err := h.restartOnImage(leader, pluginkit.Backfill{Engine: dbruntime.EnginePostgres}, check); err != nil {
+	if err := h.restartOnImage(leader, pluginkit.Backfill{Engine: dbruntime.EnginePostgres}, false, check); err != nil {
 		return "", fmt.Errorf("primary %s does not record a clean stop, and its restart on the current image failed: %w", leader.App, err)
 	}
 	if _, release, ok, err = h.recordOf(leader.App); err == nil && !ok {
@@ -580,8 +583,8 @@ func (h *handler) ensureRecords(leader *postgres.Instance, check func() error) (
 }
 
 // restartOnImage restarts a primary on the current image, with the same data and
-// with what it lacks (fill).
-func (h *handler) restartOnImage(inst *postgres.Instance, fill pluginkit.Backfill, check func() error) error {
+// with what it lacks (fill). locks: its followers have postgres.MaxLocks, so it gets them.
+func (h *handler) restartOnImage(inst *postgres.Instance, fill pluginkit.Backfill, locks bool, check func() error) error {
 	image := controllerArtifactID(h.rolloutImageID())
 	if image == "" {
 		return errors.New("the id of the plugin image is not known")
@@ -596,6 +599,9 @@ func (h *handler) restartOnImage(inst *postgres.Instance, fill pluginkit.Backfil
 		rel.ArtifactIDs = []string{image}
 		rel.Env["ENGINE_VERSION"] = postgres.EngineVersion()
 		rel.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
+		if locks {
+			rel.Env[postgres.EnvMaxLocks] = strconv.Itoa(postgres.MaxLocks)
+		}
 		stampInstanceMetricsPort(rel.Env)
 		fill.Apply(rel)
 		next = rel
@@ -665,6 +671,9 @@ func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 		sw.promoted.App, sw.promoted.ServiceHost, sw.promoted.TLSCA = id.App, id.ServiceHost, id.TLSCA
 		rel.Env = isolatedRoleEnv(sw.promoted, rel.Env, nil)
 		delete(rel.Env, envReseed)
+		if sw.locks {
+			rel.Env[postgres.EnvMaxLocks] = strconv.Itoa(postgres.MaxLocks)
+		}
 		next = rel
 		return nil
 	}

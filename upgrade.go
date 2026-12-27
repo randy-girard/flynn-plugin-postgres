@@ -73,6 +73,8 @@ type UpgradeOptions struct {
 	// the upgrade drops nf, except with ErrKeepCopy. It has the errors of
 	// Replaceable too: the copy takes long, and the roles can change meanwhile.
 	AfterReplace func(old, nf *Instance) error
+	// Replaced runs at the end, when the followers were replaced or stay as they are.
+	Replaced func(primary *Instance)
 	// DropPrevious deletes the old primary after the new one is serving and
 	// attachments have been rewritten. Image refresh uses this. An engine
 	// upgrade leaves the old app, stopped and renamed <name>-retired1, for the
@@ -449,6 +451,12 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 			}
 		}
 		res.Dropped = append(res.Dropped, previous.App)
+	}
+	if opts.Replaced != nil {
+		if now := s.Known(newPrimary.ID); now != nil {
+			newPrimary = now // Its name is that of the old primary.
+		}
+		opts.Replaced(newPrimary)
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("%s is upgraded and serves, but: %w", newPrimary.App, errors.Join(errs...))

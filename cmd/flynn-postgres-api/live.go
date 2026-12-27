@@ -553,6 +553,9 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	if inst.NextPassword != "" {
 		env[postgres.EnvNextPassword] = inst.NextPassword
 	}
+	if inst.Role != postgres.RolePrimary {
+		delete(env, postgres.EnvMaxLocks) // The others can have less when it is promoted.
+	}
 	if inst.Role != postgres.RoleFollower {
 		delete(env, postgres.EnvHadMore)
 	} else if inst.HadMore != "" {
@@ -1289,7 +1292,7 @@ func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
 	if role := postgres.Role(rel.Env["FLYNN_POSTGRES_ROLE"]); role == postgres.RoleFollower || role == postgres.RoleDeposed {
 		return nil // Another instance was promoted in its place, so it stays stopped.
 	}
-	return h.restartOnImage(inst, fill, check)
+	return h.restartOnImage(inst, fill, false, check)
 }
 
 // refreshInstanceImage is refreshIsolatedPluginImage of a follower, with the engine

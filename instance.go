@@ -75,6 +75,14 @@ const EnvNextPassword = "FLYNN_POSTGRES_NEXT_PASSWORD"
 // them is lost with the promote, and the follower gets a new copy.
 const EnvHadMore = "FLYNN_POSTGRES_HAD_MORE"
 
+// MaxLocks is the max_locks_per_transaction that an instance gets, and EnvMaxLocks asks
+// start.sh for it on a primary whose data has less. A follower gets it at each start, and
+// has to have it first: with less than its primary it stops replaying (DATA-80).
+const (
+	MaxLocks    = 1024
+	EnvMaxLocks = "FLYNN_POSTGRES_MAX_LOCKS"
+)
+
 // User is a role that exists only in one instance's state.
 type User struct {
 	Name     string `json:"name"`

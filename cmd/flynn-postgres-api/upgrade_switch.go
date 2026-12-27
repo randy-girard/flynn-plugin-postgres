@@ -60,6 +60,7 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance, before ...func()
 		sw.promoted.ReplicaPending = leader.ReplicaPending
 		// Apps and followers may still use the name of an earlier primary.
 		sw.promoted.ServiceAlias = leader.ServiceAlias
+		sw.locks = h.followersLackLocks(leader) == nil // Else raiseLocks does it later.
 		ad, err := h.switchAdoption(sw)
 		if err != nil {
 			return err

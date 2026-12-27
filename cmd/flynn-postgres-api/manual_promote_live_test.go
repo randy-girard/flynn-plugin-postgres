@@ -58,6 +58,9 @@ type pgNode struct {
 	unnamed bool
 	// system is the identifier of its data. initdb gives another one.
 	system string
+	// locks is its max_locks_per_transaction, 0 for the default of 64, and dataLocks what
+	// its data has as a primary.
+	locks, dataLocks int
 }
 
 // shutdownWAL is what a primary writes while it shuts down.
@@ -122,6 +125,13 @@ func (r *promoteRig) start(app string, rel *ct.Release) {
 		if !node.recovery && node.wal < node.replay {
 			// A promoted standby writes from where it replayed.
 			node.wal = node.replay
+		}
+	}
+	if records { // apply_lock_limit in start.sh
+		want, _ := strconv.Atoi(rel.Env[postgres.EnvMaxLocks])
+		if node.locks = max(node.dataLocks, postgres.MaxLocks); role != "follower" {
+			node.dataLocks = max(node.dataLocks, want)
+			node.locks = node.dataLocks
 		}
 	}
 	up, open := node.up, node.recovery == (role == "follower")
@@ -746,6 +756,8 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 				written, recovery = 0, 1
 			}
 			return fmt.Sprintf("id%s|%d|%d|%d|%d", n.system, recovery, replayed, written, 1000+n.starts), nil
+		case sqlMaxLocks:
+			return strconv.Itoa(max(n.locks, 64)), nil
 		case sqlReceivers:
 			if receives {
 				return "1", nil

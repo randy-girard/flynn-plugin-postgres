@@ -848,10 +848,19 @@ the API log. An error then leaves the database half restored, and says so:
 - An instance that has not run `pg:maintenance` since the plugin has this check:
   it does not report its free space.
 - A database with more tables than one transaction can lock. An instance made by
-  an older plugin locks about 700 tables; `start.sh` sets
-  `max_locks_per_transaction = 1024` for new ones, which is enough for more than
-  4000. Followers copy the setting. It does not change on an instance that has
-  data, because its followers would stop until they have it too.
+  an older plugin locks about 700 tables, and a new one
+  (`max_locks_per_transaction = 1024`) more than 4000. An old one gets the higher
+  value with `pg:maintenance` or `pg:upgrade`, see below.
+
+A follower with a lower `max_locks_per_transaction` than its primary stops replaying. So
+the followers get 1024 first: each one that starts on the current image has it. The primary
+gets it when all its followers have it: in the switch of an upgrade when they already do, else
+in one more restart at the end. Its clients lose their connections in that restart. When a
+follower was not replaced, or does not answer, the primary stays as it is, and the next
+`pg:maintenance` tries again. Its answer says why it could not, and the log of the plugin
+says it for an upgrade. A follower
+that is promoted before that runs with the old value, because the other followers can still
+have that one. The plugin does not restart a primary for this by itself.
 
 A restore (dashboard file or `pg:restore`) skips the dump's `EXTENSION` entries
 and their comments. Every instance database gets `uuid-ossp`, `pgcrypto` and

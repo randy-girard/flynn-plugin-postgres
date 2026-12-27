@@ -607,14 +607,49 @@ func TestStartScriptAppliesMemorySettings(t *testing.T) {
 	}
 }
 
-// Only a new primary gets the higher lock limit. A follower copies the file of
-// its primary, and postgres stops a follower with a lower value than that.
-func TestStartScriptRaisesTheLockLimitOnlyAtInit(t *testing.T) {
+// postgres does not replay on a follower whose max_locks_per_transaction is lower than the
+// value its primary has, or had when it wrote the WAL (DATA-80). So a follower always gets
+// 1024, and a primary only what its data had before, or what the plugin asks for once all
+// its followers have it.
+func TestStartScriptSetsTheLockLimit(t *testing.T) {
 	src := string(mustRead(t, "start.sh"))
-	i, j := strings.Index(src, `initdb" -D /data`), strings.Index(src, "conf=/data/postgresql.conf")
-	const line = `echo "max_locks_per_transaction = 1024" >> /data/postgresql.conf`
-	if strings.Count(src, "echo \"max_locks_per_transaction") != 1 || i < 0 || j < i || !strings.Contains(src[i:j], line+"\nfi\n") {
-		t.Fatal("start.sh must set max_locks_per_transaction after initdb, and nowhere else")
+	fn := startFunction(t, "apply_lock_limit")
+	call, start := strings.Index(src, "\napply_lock_limit \"${conf}\""), strings.Index(src, `pg_ctl" -D /data -w start`)
+	if signal := strings.Index(src, "touch /data/standby.signal"); call < signal || call > start {
+		t.Fatal("start.sh must call apply_lock_limit when it knows the role, and before the first start")
+	}
+	const old, raised = "max_locks_per_transaction = 1024\n", "max_locks_per_transaction = 1024 # follower\n"
+	for what, tc := range map[string]struct {
+		conf, follower, recorded, env, want string
+	}{
+		"an old primary":                       {conf: "a = 1\n", recorded: "64", want: "a = 1\n"},
+		"the comment of initdb":                {conf: "#max_locks_per_transaction = 64\t\t# min 10\n", want: "#max_locks_per_transaction = 64\t\t# min 10\n"},
+		"a new primary":                        {conf: old, recorded: "64", want: old},
+		"a primary with ready followers":       {conf: "a = 1\n", recorded: "64", env: "1024", want: "a = 1\n" + old},
+		"and again":                            {conf: "a = 1\n" + old, recorded: "1024", env: "1024", want: "a = 1\n" + old},
+		"not a number":                         {conf: "a = 1\n", recorded: "x", env: "1024; b", want: "a = 1\n"},
+		"a follower of an old primary":         {conf: "a = 1\n", follower: "yes", recorded: "64", want: "a = 1\n" + raised},
+		"and again as a follower":              {conf: "a = 1\n" + raised, follower: "yes", recorded: "64", want: "a = 1\n" + raised},
+		"a follower does not take the env":     {conf: "a = 1\n", follower: "yes", env: "2048", want: "a = 1\n" + raised},
+		"a follower of a new primary":          {conf: old, follower: "yes", recorded: "1024", want: old},
+		"a follower of one with more":          {conf: old, follower: "yes", recorded: "2048", want: old + "max_locks_per_transaction = 2048 # follower\n"},
+		"its promote, the others have 64":      {conf: "a = 1\n" + raised, recorded: "64", want: "a = 1\n"},
+		"its promote after the primary has it": {conf: "a = 1\n" + raised, recorded: "1024", want: "a = 1\n" + old},
+		"its promote by an upgrade":            {conf: "a = 1\n" + raised, recorded: "64", env: "1024", want: "a = 1\n" + old},
+		"a file without a last newline":        {conf: "a = 1", follower: "yes", want: "a = 1\n" + raised},
+	} {
+		path := filepath.Join(t.TempDir(), "postgresql.conf")
+		if err := os.WriteFile(path, []byte(tc.conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+fn+"\napply_lock_limit \"$@\"", "bash", path, tc.follower, tc.recorded)
+		cmd.Env = append(os.Environ(), "FLYNN_POSTGRES_MAX_LOCKS="+tc.env)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", what, err, out)
+		}
+		if got := string(mustRead(t, path)); got != tc.want {
+			t.Errorf("%s: got\n%s\nwant\n%s", what, got, tc.want)
+		}
 	}
 }
 

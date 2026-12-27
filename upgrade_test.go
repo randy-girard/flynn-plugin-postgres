@@ -732,3 +732,36 @@ func TestUpgradeKeepsAReplacementThatStays(t *testing.T) {
 		}
 	}
 }
+
+// Replaced comes when the followers were replaced, also when one of them could not be.
+func TestUpgradeCallsReplacedAfterItsFollowers(t *testing.T) {
+	for _, fails := range []string{"", "a replacement"} {
+		s := NewStore()
+		leader, _, err := s.Provision(ProvisionRequest{App: "shop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Provision(ProvisionRequest{App: "shop", Follow: leader.ID}); err != nil {
+			t.Fatal(err)
+		}
+		var steps []string
+		step := func(what string) error {
+			if steps = append(steps, what); what == fails {
+				return errors.New(what)
+			}
+			return nil
+		}
+		_, err = s.Upgrade(context.Background(), leader.ID, UpgradeOptions{
+			AfterReplace: func(_, _ *Instance) error { return step("a replacement") },
+			Replaced: func(primary *Instance) {
+				if primary.Role != RolePrimary || primary.ID == leader.ID {
+					t.Errorf("Replaced gets %+v", primary)
+				}
+				_ = step("the hook")
+			},
+		})
+		if !slices.Equal(steps, []string{"a replacement", "the hook"}) || (err == nil) != (fails == "") {
+			t.Errorf("%q fails: %v, %v", fails, steps, err)
+		}
+	}
+}
