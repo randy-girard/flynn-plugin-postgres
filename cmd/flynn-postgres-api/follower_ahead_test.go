@@ -132,19 +132,63 @@ func TestTheNoteOfAFollowerThatHadMoreGoesWhenItFollows(t *testing.T) {
 	}
 }
 
+// promotedOver is a rig after the promote of two in the place of the primary. r.fol had more
+// than two, and follows it now. Our promote begins no new timeline.
+func promotedOver(t *testing.T, breaks func(r *cutOffRig)) *cutOffRig {
+	r := newCutOffRig(t)
+	r.onRestart = nil
+	two := r.addFollower(r.leader, false)
+	r.node(two.App).replay, r.node(r.fol.App).replay = 4000, 4500
+	killPrimary(r.promoteRig, r.leader)
+	if breaks != nil {
+		breaks(r)
+	}
+	if _, err := r.h.promoteFollower(two.ID, promoteOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	r.node(r.fol.App).unreadable = false
+	r.leader = mustGet(t, r.store, two.ID)
+	r.onRestart = func(app string, _ *ct.Release) { r.node(app).replay = r.node(r.leader.App).wal }
+	return r
+}
+
 // A follower that had more than the one that was promoted lost it with the failover.
 func TestAFollowerThatHadMoreThanThePromotedOneIsReplaced(t *testing.T) {
-	r := olderVolume(t)
-	r.node(r.leader.App).promoted = 1
-	r.watch(followerCutOff + 2*autoFailoverTick)
-	r.stays("the primary did not pass it yet")
-	if note := r.note(); note != "" {
-		t.Errorf("note %q", note)
+	for name, tc := range map[string]struct {
+		breaks    func(r *cutOffRig)
+		connected bool
+	}{
+		"cut off":                              {},
+		"connected until it is passed":         {connected: true},
+		"no answer at the time of the promote": {breaks: func(r *cutOffRig) { r.node(r.fol.App).unreadable = true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := promotedOver(t, tc.breaks)
+			r.node(r.fol.App).severed = !tc.connected
+			r.watch(followerCutOff + 2*autoFailoverTick)
+			r.stays("the primary did not pass it yet")
+			if note := r.note(); note != "" {
+				t.Errorf("note %q", note)
+			}
+			r.node(r.leader.App).wal, r.node(r.fol.App).severed = 5000, true
+			r.watch(3 * followerCutOff)
+			if len(r.ctl.created) != 1 {
+				t.Errorf("created %v, want one replacement", r.ctl.created)
+			}
+		})
 	}
-	r.node(r.leader.App).wal = 5000
-	r.watch(3 * followerCutOff)
-	if len(r.ctl.created) != 1 {
-		t.Errorf("created %v, want one replacement", r.ctl.created)
+}
+
+// It followed the promoted one, and that one came back on an older volume later.
+func TestAFollowerOfAPromotedOneIsNotedLater(t *testing.T) {
+	r := promotedOver(t, nil)
+	fol := r.node(r.fol.App)
+	fol.severed, fol.replay, r.node(r.leader.App).wal = false, 6000, 6000
+	r.watch(3 * autoFailoverTick)
+	fol.connects, r.node(r.leader.App).wal = 1, 5000
+	r.watch(autoFailoverTick)
+	if r.note() == "" {
+		t.Error("no note")
 	}
 }
 

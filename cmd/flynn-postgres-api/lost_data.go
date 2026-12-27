@@ -463,11 +463,39 @@ func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, s
 	if now.has(had) || now.timeline > had.timeline {
 		return &had, true
 	}
+	if before, err := h.beforeRepoint(fol, had); before || err != nil {
+		return &had, false
+	}
 	ahead, err := h.wasAhead(fol, had)
 	if err == nil && !ahead {
 		h.setAhead(fol, had.system)
 	}
 	return &had, ahead
+}
+
+const repointedUnknown = "unknown"
+
+// repointedAt is EnvRepointedAt for fol, which still runs with its last primary. What it has
+// received it replays before it asks the next one.
+func (h *handler) repointedAt(fol *postgres.Instance) string {
+	if out, err := runSQL(postgres.ProbeURL(fol.MaintenanceURL(), ""), sqlReceiveReplay); err == nil {
+		if received, replayed, ok := parseTwoInts(out); ok {
+			return strconv.FormatInt(max(received, replayed), 10)
+		}
+	}
+	return repointedUnknown
+}
+
+// beforeRepoint tells whether fol has the data had since before a promote pointed it to its
+// primary. When its position then is unknown it is true.
+func (h *handler) beforeRepoint(fol *postgres.Instance, had serverData) (bool, error) {
+	rel, err := h.releaseOf(fol.App)
+	if err != nil || rel == nil || rel.Env[postgres.EnvRepointedAt] == "" {
+		return false, err
+	}
+	at := rel.Env[postgres.EnvRepointedAt]
+	n, err := strconv.ParseInt(at, 10, 64)
+	return err != nil || had.replayed <= n, nil
 }
 
 // setAhead does nothing when another change has the lock of fol, or when the controller does

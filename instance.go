@@ -70,6 +70,11 @@ const (
 // has it.
 const EnvNextPassword = "FLYNN_POSTGRES_NEXT_PASSWORD"
 
+// EnvRepointedAt is, in the release of a follower, the WAL position that it had when a promote
+// or a failover pointed it to another primary, or "unknown". What it had more than that one
+// is lost with the promote.
+const EnvRepointedAt = "FLYNN_POSTGRES_REPOINTED_AT"
+
 // User is a role that exists only in one instance's state.
 type User struct {
 	Name     string `json:"name"`
@@ -127,6 +132,8 @@ type Instance struct {
 	ReaderPassword string
 	// NextPassword goes into the instance's release as EnvNextPassword.
 	NextPassword string `json:"-"`
+	// RepointedAt goes into the instance's release as EnvRepointedAt.
+	RepointedAt string `json:"-"`
 	// Starting is set while this process creates the instance's app. Until
 	// then a missing app does not mean that the instance was deleted.
 	Starting bool `json:"-"`

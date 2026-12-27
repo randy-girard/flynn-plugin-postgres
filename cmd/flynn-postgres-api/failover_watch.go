@@ -476,7 +476,11 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
 	if err != nil || before == nil {
 		return err
 	}
-	if err := h.stampIsolatedRole(fol); err != nil {
+	next := *fol
+	if leader, err := h.store.Get(fol.LeaderID); err == nil && leader.App != before.Env["FLYNN_POSTGRES_LEADER"] && leader.ID != before.Env["FLYNN_POSTGRES_LEADER"] {
+		next.RepointedAt = h.repointedAt(fol)
+	}
+	if err := h.stampIsolatedRole(&next); err != nil {
 		return err
 	}
 	after, err := h.releaseOf(fol.App)
