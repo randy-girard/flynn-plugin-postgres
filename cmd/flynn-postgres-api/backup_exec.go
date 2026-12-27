@@ -290,6 +290,10 @@ var runPGStatements = func(ctx context.Context, cmd postgres.PGCommand) (string,
 	return execPG(ctx, cmd, nil, io.Discard)
 }
 
+// waitDelay is how long the output of a command may take after its end. Tests
+// shorten it.
+var waitDelay = 5 * time.Second
+
 // execPG runs cmd and returns its stderr without the password.
 func execPG(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout io.Writer) (string, error) {
 	if len(cmd.Args) == 0 {
@@ -311,7 +315,11 @@ func execPG(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout
 		limit := fmt.Sprintf("-c statement_timeout=%d", max(time.Until(end).Milliseconds(), 1))
 		c.Env = append(c.Env, "PGOPTIONS="+strings.TrimSpace(os.Getenv("PGOPTIONS")+" "+limit))
 	}
-	c.WaitDelay = 5 * time.Second
+	// The reader of a dump can be slower than that. It ends the copy itself: a job
+	// whose client is gone is stopped, and a request or an upload closes its end.
+	if cmd.Args[0] != "pg_dump" {
+		c.WaitDelay = waitDelay
+	}
 	c.Stdin = stdin
 	c.Stdout = stdout
 	var stderr bytes.Buffer

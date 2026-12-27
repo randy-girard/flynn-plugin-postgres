@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 )
@@ -137,6 +138,39 @@ func TestRunSQLRedactsPasswordInErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), "failed") {
 		t.Errorf("error lost psql output: %v", err)
 	}
+}
+
+// EDGE-82: a client that read the dump slowly had more than waitDelay to go when
+// pg_dump had ended, and the export of a whole database failed at its last bytes.
+func TestPgDumpWaitsForItsReader(t *testing.T) {
+	dir := t.TempDir()
+	tool := "#!/bin/sh\nexec head -c 200000 /dev/zero\n"
+	for _, name := range []string{"pg_dump", "psql"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(tool), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	was := waitDelay
+	waitDelay = 10 * time.Millisecond
+	t.Cleanup(func() { waitDelay = was })
+	var w slowWriter
+	if err := (execDump{}).DumpDatabase(context.Background(), argvURL("appdb"), "appdb", &w); err != nil || w.n != 200000 {
+		t.Errorf("%d bytes, %v", w.n, err)
+	}
+	// Any other command ends in time.
+	cmd := postgres.PGCommand{Args: []string{"psql"}}
+	if _, err := execPG(context.Background(), cmd, nil, &w); err == nil {
+		t.Error("psql has no limit")
+	}
+}
+
+type slowWriter struct{ n int }
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(100 * time.Millisecond)
+	w.n += len(p)
+	return len(p), nil
 }
 
 // fakeRestoreTools: pg_restore -l prints an instance dump TOC; a real restore
