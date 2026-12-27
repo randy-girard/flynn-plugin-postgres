@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -1137,6 +1138,10 @@ func (h *handler) endImageSwap(app string) {
 	}
 }
 
+// swapWatches counts the watches that watchUpgradeTask started. They end up to a
+// second after their task, and a test waits for them.
+var swapWatches sync.WaitGroup
+
 func (h *handler) watchUpgradeTask(app, taskID string) {
 	if h == nil || h.store == nil || strings.TrimSpace(taskID) == "" {
 		return
@@ -1148,7 +1153,9 @@ func (h *handler) watchUpgradeTask(app, taskID string) {
 	if h.store != nil {
 		src, _ = h.store.Get(app)
 	}
+	swapWatches.Add(1)
 	go func() {
+		defer swapWatches.Done()
 		defer h.endImageSwap(app)
 		for {
 			task, err := h.store.GetTask(taskID)

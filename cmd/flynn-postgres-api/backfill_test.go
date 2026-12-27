@@ -48,6 +48,7 @@ func maintain(t *testing.T, h *handler, apps ...string) (tasks int, skipped, not
 	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusAccepted {
 		t.Fatalf("%d %s (%v)", rec.Code, rec.Body, err)
 	}
+	t.Cleanup(swapWatches.Wait) // They post what became of a task.
 	return len(res.Tasks), strings.Join(res.Skipped, "\n"), strings.Join(res.Scrubbed, "\n")
 }
 
