@@ -116,7 +116,13 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
 	}
 	if releaseIsPrimary(rel) {
-		return h.promoteAgain(fol, rel, opts, check)
+		res, err := h.promoteAgain(fol, rel, opts, check)
+		if err == nil && !opts.PrimaryDown {
+			var moved []postgres.Attachment
+			moved, err = h.movePassedOver(opts.Task, res.Promoted)
+			res.Rewritten, err = append(res.Rewritten, moved...), h.incomplete(fol.App, err)
+		}
+		return res, err
 	}
 	fol = h.refreshFrom(fol, rel)
 	if fol.Role != postgres.RoleFollower || strings.TrimSpace(fol.LeaderID) == "" {

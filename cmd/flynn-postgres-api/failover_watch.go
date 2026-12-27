@@ -368,6 +368,7 @@ func (h *handler) startFailoverWork(term *failoverTerm) {
 	if h.reapDue(&h.lastFence) {
 		h.work.start(term.ctx, h.checks, []string{"fence"}, h.fenceRetired)
 	}
+	h.work.start(term.ctx, h.checks, []string{"left apps"}, h.moveLeftApps)
 }
 
 // startFollowerChecks replaces the followers that left recovery. The failover

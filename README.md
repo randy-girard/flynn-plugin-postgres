@@ -207,7 +207,12 @@ discoverd name instead of step 5, so `DATABASE_URL`
 restarted against it, and a replacement replica is created. The resource that had
 the old primary, and its `FLYNN_POSTGRES`, then name the promoted instance, so
 `pg:info`, a backup and the dashboard find the one that serves, also after more
-failovers. When a follower is
+failovers. The apps of an auto-failover follower's own resource use the name of that
+follower. When it was promoted and a second failover replaces it, nobody serves that
+name. Within about a minute the watch moves these apps to the name that the new primary
+serves, which deploys them. An app whose deploy fails is tried again after 10 minutes,
+then after twice as long each time, up to once a day. `pg:promote <primary>` tries at
+once. When a follower is
 replaced, only the apps attached to that follower move to the replacement,
 never apps on a name its primary serves. The retired old
 primary stays stopped with its volume (role `deposed`). It goes with its own
