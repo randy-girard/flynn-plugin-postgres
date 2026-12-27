@@ -553,8 +553,10 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	if inst.NextPassword != "" {
 		env[postgres.EnvNextPassword] = inst.NextPassword
 	}
-	if inst.RepointedAt != "" {
-		env[postgres.EnvRepointedAt] = inst.RepointedAt
+	if inst.Role != postgres.RoleFollower {
+		delete(env, postgres.EnvHadMore)
+	} else if inst.HadMore != "" {
+		env[postgres.EnvHadMore] = inst.HadMore
 	}
 	return env
 }

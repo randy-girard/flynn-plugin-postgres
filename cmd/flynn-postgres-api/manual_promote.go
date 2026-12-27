@@ -59,6 +59,8 @@ type promoteOptions struct {
 	// Settling finishes the promote of a job that is gone. It is tried again, so
 	// it does not wait for a primary that does not answer.
 	Settling bool
+	// Note is that of the switch: which other followers had more (noteHadMore).
+	Note map[string]string
 }
 
 // promoteFollower is pg:promote, the API and the dashboard (DATA-03). A
@@ -179,7 +181,6 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		return nil, fmt.Errorf("promote refused: %w", err)
 	}
 	sw := &dbSwitch{kind: switchPromote, check: check, fol: fol, leader: leader, force: opts.Force}
-	var ahead error
 	failover := fol.AutoFailover || fol.PlatformReplica
 	if opts.PrimaryDown {
 		sw.kind = switchFailover
@@ -201,8 +202,23 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if err := h.refuseRunsOn(leader, fol); err != nil {
 			return nil, fmt.Errorf("promote refused: %w", err)
 		}
-		if ahead = h.onlyCopy(leader, fol); ahead != nil && !opts.Force {
-			return nil, fmt.Errorf("promote refused: each of the two can lack writes of the other. %w. Nothing was changed", ahead)
+		var why string
+		sw.ahead, err = h.onlyCopy(leader, fol)
+		if sw.onlyCopy = sw.ahead != nil; err == nil && !sw.onlyCopy {
+			if why, err = h.ownData(fol); why != "" {
+				sw.ahead = fmt.Errorf("%s: %s", fol.App, why)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("promote refused: read whether %s has data of its own: %w; nothing was changed", fol.App, err)
+		}
+		if sw.ahead != nil && !opts.Force {
+			return nil, fmt.Errorf("promote refused: each of the two can lack writes of the other. %w. Nothing was changed", sw.ahead)
+		}
+		if sw.onlyCopy {
+			// A promote that failed left it so.
+			ids, err := h.releasesInUse(fol.App)
+			sw.stopped = err == nil && len(ids) == 0
 		}
 		if opts.Force {
 			// The primary may hang, so it is not restarted first. Without its
@@ -211,9 +227,11 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		} else if sw.leaderRelease, err = h.ensureRecords(leader, check); err != nil {
 			return nil, fmt.Errorf("promote refused: %w. Pass --force to promote without the proof that %s has every write", err, fol.App)
 		}
-		sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, ahead, opts.Force, manualCatchupTimeout)
-		if err != nil {
-			return nil, err
+		if !sw.stopped {
+			sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, sw.ahead, opts.Force, manualCatchupTimeout)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	// From here on the promote is finished or undone, also without the lease:
@@ -241,10 +259,13 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	}
 	res, err := record(fol.ID)
 	if err == nil {
-		if ahead != nil {
+		if sw.onlyCopy {
 			res.Warning = fmt.Sprintf("%s had data that %s lacked, and the restart of the promote can have destroyed a part of them. Compare it with the dump that you made before", fol.App, leader.App)
+		} else if sw.ahead != nil {
+			res.Warning = fmt.Sprintf("%s did not follow %s, so it can lack what was written since %s was promoted. %s is stopped, and its volume keeps that", fol.App, leader.App, leader.App, leader.App)
 		}
 		h.emitPromoted(res, opts)
+		opts.Note = sw.note
 		err = h.recordPromotion(res, opts)
 	}
 	if err == nil {
@@ -275,6 +296,9 @@ func (h *handler) runSwitch(sw *dbSwitch) (kept, err error) {
 		return fmt.Errorf("%s of %s: %w", sw.kind, fol.App, err), nil
 	case errors.Is(err, pluginkit.ErrUnsettled):
 		return nil, fmt.Errorf("%s of %s failed: %w; the plugin finishes or undoes it as soon as it can", sw.kind, fol.App, err)
+	}
+	if ids, uerr := h.releasesInUse(fol.App); sw.onlyCopy && uerr == nil && len(ids) == 0 {
+		return nil, fmt.Errorf("%s of %s failed: %w; %s is the primary again. %s is stopped, because it can have the only copy of changes and a start as a follower can destroy them. Its volume keeps them. To use them, run pg:promote --force %s again", sw.kind, fol.App, err, from.App, fol.App, fol.App)
 	}
 	return nil, fmt.Errorf("%s of %s failed: %w; rolled back: %s is %s again", sw.kind, fol.App, err, fol.App, was)
 }
@@ -317,7 +341,7 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, opts promoteOptio
 		step("mark "+res.PreviousLeader.App+" as retired", h.stampIsolatedRole(res.PreviousLeader))
 		step("name it in the resource whose name it serves", h.nameServingPrimary(res))
 		h.logSync(res.PreviousLeader)
-		step("restart the other followers", h.retargetFollowerJobs(res.Promoted))
+		step("restart the other followers", h.retargetFollowerJobs(res.Promoted, opts.Note))
 		_ = h.ensureAutoFailoverReplica(nil, res.Promoted)
 	}
 	if opts.PrimaryDown {
@@ -420,6 +444,11 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 			}
 		}
 		return h.finishCopyLogin(now)
+	}
+	if noted, err := h.noted(before); err != nil {
+		return nil, fmt.Errorf("unfollow refused: %w; nothing was changed", err)
+	} else if noted {
+		return nil, fmt.Errorf("unfollow refused: it can have the only copy of changes. %s. Nothing was changed", h.useOrGiveUp(before))
 	}
 	next := *before
 	next.Role = postgres.RoleStandalone
@@ -532,7 +561,7 @@ func (h *handler) seeFinished(inst *postgres.Instance) (*postgres.Instance, erro
 
 // followerCaughtUp reads the primary's WAL position and waits until the
 // follower is a standby that has replayed it. With force it does not wait for a position that
-// the follower can never get to: ahead is onlyCopy.
+// the follower can never get to: ahead is why it has data of its own.
 func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, ahead error, force bool, timeout time.Duration) (int64, bool, error) {
 	target, ok := readPrimaryWAL(leader.MaintenanceURL())
 	why := "primary unreadable"
@@ -578,8 +607,8 @@ func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, ahead error, 
 
 // waitApplied waits until a follower whose primary was just stopped has
 // replayed everything it received (and, when known, the primary's last
-// read position). A stopping primary sends its remaining WAL first.
-func (h *handler) waitApplied(fol *postgres.Instance, target int64, haveTarget bool) error {
+// read position), and returns how far that is. A stopping primary sends its remaining WAL first.
+func (h *handler) waitApplied(fol *postgres.Instance, target int64, haveTarget bool) (int64, error) {
 	deadline := time.Now().Add(manualCatchupTimeout)
 	last := ""
 	for {
@@ -596,11 +625,11 @@ func (h *handler) waitApplied(fol *postgres.Instance, target int64, haveTarget b
 			case haveTarget && replay < target:
 				last = fmt.Sprintf("replayed %d of the primary's %d", replay, target)
 			default:
-				return nil
+				return replay, nil
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("follower %s did not apply the stopped primary's last WAL within %s: %s", fol.App, manualCatchupTimeout, last)
+			return 0, fmt.Errorf("follower %s did not apply the stopped primary's last WAL within %s: %s", fol.App, manualCatchupTimeout, last)
 		}
 		time.Sleep(manualPoll)
 	}

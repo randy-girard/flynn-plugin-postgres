@@ -682,19 +682,19 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 	origSQL, origWait := runSQL, waitInstanceReady
 	origCatch, origVerify, origPoll := manualCatchupTimeout, manualVerifyTimeout, manualPoll
 	origStop, origRecord, origBack := stopRecordWait, recordTimeout, settleBackWait
-	origLost, origRead := lostDataWait, upgradeReadWait
+	origLost, origRead, origOthers := lostDataWait, upgradeReadWait, othersWait
 	t.Cleanup(func() {
 		readerDrops.Wait()
 		runSQL, waitInstanceReady = origSQL, origWait
 		manualCatchupTimeout, manualVerifyTimeout, manualPoll = origCatch, origVerify, origPoll
 		stopRecordWait, recordTimeout, settleBackWait = origStop, origRecord, origBack
-		lostDataWait, upgradeReadWait = origLost, origRead
+		lostDataWait, upgradeReadWait, othersWait = origLost, origRead, origOthers
 	})
 	manualCatchupTimeout = 150 * time.Millisecond
 	manualVerifyTimeout = 150 * time.Millisecond
 	manualPoll = 10 * time.Millisecond
 	stopRecordWait, recordTimeout, settleBackWait = 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond
-	lostDataWait, upgradeReadWait = 50*time.Millisecond, 20*time.Millisecond
+	lostDataWait, upgradeReadWait, othersWait = 50*time.Millisecond, 20*time.Millisecond, 100*time.Millisecond
 	waitInstanceReady = func(string, time.Duration) error { return nil }
 	runSQL = func(connURL, query string) (string, error) {
 		app, byName := rig.at(connURL)

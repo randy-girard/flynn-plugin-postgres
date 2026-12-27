@@ -573,7 +573,7 @@ func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance)
 	err = h.startCopy(nf)
 	if cur := h.store.Known(nf.ID); err == nil && cur != nil && cur.LeaderID != nf.LeaderID {
 		// A failover changed the primary before nf had a release to change.
-		err = h.retargetFollowerJob(cur)
+		err = h.retargetFollowerJob(cur, "")
 	}
 	if err == nil {
 		err = h.markReplacement(nf, old)
@@ -680,7 +680,10 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead str
 		h.cut.over(fol.App)
 		return
 	}
-	if recovering && receiver != "" {
+	// One that had more than the promoted follower connects after a start of its job, and has a
+	// mix of the data then. It counts as cut off.
+	mixes := fol.HadMore != "" && ahead == ""
+	if recovering && receiver != "" && !mixes {
 		h.lookAtConnected(fol, receiver, ahead)
 		return
 	}
@@ -701,6 +704,9 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead str
 		if has == nil {
 			h.cut.over(fol.App)
 			return
+		}
+		if mixes {
+			has.replayed = 0 // It can replay the WAL of its primary, and still counts.
 		}
 		if h.cut.see(fol.App, has.replayed, h.now()) < followerCutOff {
 			return

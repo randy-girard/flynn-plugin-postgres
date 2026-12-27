@@ -444,18 +444,14 @@ func (h *handler) fenceOneRetired(t *workTask, inst *postgres.Instance) error {
 
 // retargetFollowerJobs restamps each user follower of primary and restarts
 // its job when the release changed, or when an earlier try left it without a
-// job on that release.
-func (h *handler) retargetFollowerJobs(primary *postgres.Instance) error {
+// job on that release. One that had more than primary (noteHadMore, in note) does not start.
+func (h *handler) retargetFollowerJobs(primary *postgres.Instance, note map[string]string) error {
 	if h == nil || h.store == nil || primary == nil {
 		return nil
 	}
 	var errs []string
-	for _, id := range primary.Followers {
-		fol, err := h.store.Get(id)
-		if err != nil || fol == nil || fol.Role != postgres.RoleFollower || fol.PlatformReplica {
-			continue
-		}
-		if err := h.retargetFollowerJob(fol); err != nil && !isNotFound(err) {
+	for _, fol := range h.userFollowers(primary) {
+		if err := h.retargetFollowerJob(fol, note[noteHadMorePrefix+fol.App]); err != nil && !isNotFound(err) {
 			errs = append(errs, fol.App+": "+err.Error())
 			if h.log != nil {
 				h.log.Error("retarget follower", "app", fol.App, "err", err)
@@ -468,7 +464,20 @@ func (h *handler) retargetFollowerJobs(primary *postgres.Instance) error {
 	return nil
 }
 
-func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
+// userFollowers are the followers of primary without the replica of the platform.
+func (h *handler) userFollowers(primary *postgres.Instance) []*postgres.Instance {
+	var all []*postgres.Instance
+	for _, id := range primary.Followers {
+		if fol, err := h.store.Get(id); err == nil && fol.Role == postgres.RoleFollower && !fol.PlatformReplica {
+			all = append(all, fol)
+		}
+	}
+	return all
+}
+
+// retargetFollowerJob is retargetFollowerJobs for fol. hadMore goes into its release as
+// EnvHadMore. Once it had more it has data of its own, whatever its next primaries have.
+func (h *handler) retargetFollowerJob(fol *postgres.Instance, hadMore string) error {
 	if h.client == nil {
 		return nil
 	}
@@ -477,10 +486,7 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
 		return err
 	}
 	next := *fol
-	// Once it had more it has data of its own, whatever its next primaries have.
-	if leader, err := h.store.Get(fol.LeaderID); err == nil && leader.App != before.Env["FLYNN_POSTGRES_LEADER"] && leader.ID != before.Env["FLYNN_POSTGRES_LEADER"] && !strings.HasSuffix(before.Env[postgres.EnvRepointedAt], repointedAhead) {
-		next.RepointedAt = repointedAt(fol, leader)
-	}
+	next.HadMore = firstNonEmptyLocal(hadMore, before.Env[postgres.EnvHadMore])
 	if err := h.stampIsolatedRole(&next); err != nil {
 		return err
 	}

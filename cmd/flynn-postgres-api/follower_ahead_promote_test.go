@@ -245,7 +245,7 @@ func TestAMessageAboutWhatIsNoResourceIsForAClusterAdmin(t *testing.T) {
 		t.Error(err)
 	}
 	r.node(r.leader.App).unreadable = true
-	if err := r.h.onlyCopy(r.leader, r.fol); !errors.Is(err, errLastCopy) {
-		t.Errorf("the primary does not answer: %v", err)
+	if why, err := r.h.onlyCopy(r.leader, r.fol); err != nil || !errors.Is(why, errLastCopy) {
+		t.Errorf("the primary does not answer: %v %v", why, err)
 	}
 }

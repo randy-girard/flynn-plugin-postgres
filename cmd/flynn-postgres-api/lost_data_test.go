@@ -689,7 +689,7 @@ func (r *promoteRig) failsOver(leader *postgres.Instance) {
 	r.node(leader.App).unreadable = true
 	for _, name := range r.store.FollowerApps(next.ID) {
 		// Who starts a follower looks at its primary again once it has a release.
-		if err := r.h.retargetFollowerJob(r.store.Known(name)); err != nil && !isNotFound(err) {
+		if err := r.h.retargetFollowerJob(r.store.Known(name), ""); err != nil && !isNotFound(err) {
 			r.t.Fatal(err)
 		}
 	}

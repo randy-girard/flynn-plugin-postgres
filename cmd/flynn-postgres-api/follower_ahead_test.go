@@ -149,34 +149,52 @@ func promotedOver(t *testing.T, breaks func(r *cutOffRig)) *cutOffRig {
 	}
 	r.node(r.fol.App).unreadable = false
 	r.leader = mustGet(t, r.store, two.ID)
+	r.h.adoptFailoverTargets(r.ctl) // Each tick of the watch does this.
 	r.onRestart = func(app string, _ *ct.Release) { r.node(app).replay = r.node(r.leader.App).wal }
 	return r
 }
 
-// A follower that had more than the one that was promoted lost it with the failover.
+// A follower that had more than the one that was promoted lost it with the failover. It is
+// replaced, also when the primary writes nothing and does not pass it.
 func TestAFollowerThatHadMoreThanThePromotedOneIsReplaced(t *testing.T) {
+	for _, connected := range []bool{false, true} {
+		r := promotedOver(t, nil)
+		r.node(r.fol.App).severed = !connected
+		r.watch(followerCutOff - autoFailoverTick)
+		r.stays("cut off for less than 10 minutes")
+		if note := r.note(); note != "" {
+			t.Errorf("connected %v: note %q", connected, note)
+		}
+		r.watch(3 * autoFailoverTick)
+		if len(r.ctl.created) != 1 {
+			t.Errorf("connected %v: created %v, want one replacement", connected, r.ctl.created)
+		}
+	}
+}
+
+// Only what the failover gave up does not count. Here the new primary lost more later.
+func TestAFollowerThatHadMoreCanGetTheOnlyCopyLater(t *testing.T) {
 	for name, tc := range map[string]struct {
-		breaks    func(r *cutOffRig)
-		connected bool
+		system      string
+		wal, replay int64
 	}{
-		"cut off":                              {},
-		"connected until it is passed":         {connected: true},
-		"no answer at the time of the promote": {breaks: func(r *cutOffRig) { r.node(r.fol.App).unreadable = true }},
+		"the primary is on an older volume":                       {"", 3000, 4500},
+		"the primary is on an empty volume":                       {"-new", 9000, 4500},
+		"the follower followed, and the primary is on an old one": {"", 5000, 6000},
 	} {
-		t.Run(name, func(t *testing.T) {
-			r := promotedOver(t, tc.breaks)
-			r.node(r.fol.App).severed = !tc.connected
-			r.watch(followerCutOff + 2*autoFailoverTick)
-			r.stays("the primary did not pass it yet")
-			if note := r.note(); note != "" {
-				t.Errorf("note %q", note)
-			}
-			r.node(r.leader.App).wal, r.node(r.fol.App).severed = 5000, true
-			r.watch(3 * followerCutOff)
-			if len(r.ctl.created) != 1 {
-				t.Errorf("created %v, want one replacement", r.ctl.created)
-			}
-		})
+		r := promotedOver(t, nil)
+		leader := r.node(r.leader.App)
+		leader.system, leader.wal, r.node(r.fol.App).replay = tc.system, tc.wal, tc.replay
+		if err := r.h.lostData(r.leader, r.fol); !errors.Is(err, errLastCopy) {
+			t.Errorf("%s: %v", name, err)
+		}
+		r.watch(3 * followerCutOff)
+		r.stays(name)
+	}
+	r := promotedOver(t, nil)
+	r.h.getRelease = func(string) (*ct.Release, error) { return nil, errors.New("503") }
+	if err := r.h.lostData(r.leader, r.fol); !errors.Is(err, errDataUnknown) {
+		t.Errorf("its release cannot be read: %v", err)
 	}
 }
 
@@ -188,19 +206,19 @@ func TestAFollowerThatHadMoreThanThePromotedOneIsNotRestarted(t *testing.T) {
 		starts bool
 	}{
 		"it had more": {},
-		"it still replays what it received": {breaks: func(r *cutOffRig) {
-			fol, run := r.node(r.fol.App), runSQL
-			fol.replay, fol.received = 3900, 4500
-			runSQL = func(connURL, query string) (string, error) {
-				out, err := run(connURL, query)
-				if query == sqlReceiveReplay && fol.replay < 4500 {
-					fol.replay += 50
-				}
-				return out, err
-			}
+		"a query holds up its replay": {breaks: func(r *cutOffRig) {
+			r.node(r.fol.App).replay, r.node(r.fol.App).received = 3900, 4100
 		}},
-		"it received a part of a record": {starts: true, breaks: func(r *cutOffRig) {
-			r.node(r.fol.App).replay, r.node(r.fol.App).received = 4000, 4100
+		"it answers a moment later": {breaks: func(r *cutOffRig) {
+			run, n := runSQL, 0
+			runSQL = func(connURL, query string) (string, error) {
+				if query == sqlReceiveReplay && appFromURL(connURL) == r.fol.App {
+					if n++; n < 3 {
+						return "", errors.New("FATAL:  too many connections for role")
+					}
+				}
+				return run(connURL, query)
+			}
 		}},
 		"it has the same": {starts: true, breaks: func(r *cutOffRig) { r.node(r.fol.App).replay = 4000 }},
 		"it has less":     {starts: true, breaks: func(r *cutOffRig) { r.node(r.fol.App).replay = 3000 }},
@@ -248,21 +266,8 @@ func TestAFollowerThatHadMoreIsNotRestartedAtTheNextPromote(t *testing.T) {
 	if ops := r.opsWith("scale " + r.fol.App); len(ops) != 0 {
 		t.Errorf("started again: %v", ops)
 	}
-	if env := r.ctl.currentRelease(t, r.fol.App).Env; env["FLYNN_POSTGRES_LEADER"] != three.App || env[postgres.EnvRepointedAt] != "4500 ahead" {
-		t.Errorf("its release: leader %s, %q", env["FLYNN_POSTGRES_LEADER"], env[postgres.EnvRepointedAt])
-	}
-}
-
-// The new primary started again since its promote, and does not tell how far it was then. Its
-// followers are no reason for a copy.
-func TestAPrimaryThatStartedAgainSaysNothingAboutItsPromote(t *testing.T) {
-	r := promotedOver(t, nil)
-	if !hasMoreThan(r.fol, r.leader) {
-		t.Fatal("it has 4500, and the primary had 4000")
-	}
-	r.node(r.leader.App).replay = 0
-	if hasMoreThan(r.fol, r.leader) {
-		t.Error("the position is not known")
+	if env := r.ctl.currentRelease(t, r.fol.App).Env; env["FLYNN_POSTGRES_LEADER"] != three.App || env[postgres.EnvHadMore] != "4000 4500" {
+		t.Errorf("its release: leader %s, %q", env["FLYNN_POSTGRES_LEADER"], env[postgres.EnvHadMore])
 	}
 }
 

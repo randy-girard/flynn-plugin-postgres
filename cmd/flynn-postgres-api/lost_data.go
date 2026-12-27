@@ -96,7 +96,11 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 	if err != nil {
 		return fmt.Errorf("%w, so %s stays: read %s: %w", errDataUnknown, old.App, primary.App, err)
 	}
-	if now.has(had) {
+	has, err := h.hasAllOf(now, had, old)
+	if err != nil {
+		return fmt.Errorf("%w, so %s stays: read its release: %w", errDataUnknown, old.App, err)
+	}
+	if has {
 		ahead, err := h.wasAhead(old, had)
 		if err != nil {
 			return fmt.Errorf("%w, so %s stays: read its note: %w", errDataUnknown, old.App, err)
@@ -129,17 +133,17 @@ func (h *handler) noResource(fol *postgres.Instance) bool {
 	return err == nil && matchPostgresResource(list, fol.App) == nil
 }
 
-// onlyCopy is lostData when that is errLastCopy, and nil otherwise. A primary that cannot be
-// read says nothing about a follower with a note.
-func (h *handler) onlyCopy(primary, fol *postgres.Instance) error {
-	err := h.lostData(primary, fol)
-	if errors.Is(err, errLastCopy) {
-		return err
+// onlyCopy is why fol can have the only copy of changes, nil when it has not. A primary that
+// cannot be read says nothing about a follower with a note.
+func (h *handler) onlyCopy(primary, fol *postgres.Instance) (why, err error) {
+	if why = h.lostData(primary, fol); errors.Is(why, errLastCopy) {
+		return why, nil
 	}
-	if noted, nerr := h.noted(fol); nerr == nil && noted {
-		return fmt.Errorf("%w: primary %s lacked changes that %s has. %s", errLastCopy, primary.App, fol.App, h.useOrGiveUp(fol))
+	noted, err := h.noted(fol)
+	if err != nil || !noted {
+		return nil, err
 	}
-	return nil
+	return fmt.Errorf("%w: primary %s lacked changes that %s has. %s", errLastCopy, primary.App, fol.App, h.useOrGiveUp(fol)), nil
 }
 
 // copyMeta is on the app of a copy that an upgrade or a replacement makes: its first release,
@@ -501,9 +505,8 @@ func (h *handler) noted(fol *postgres.Instance) (bool, error) {
 	return err == nil && app.Meta[aheadMeta] != "", err
 }
 
-// noteAhead notes that fol has more than primary. fol can be connected: postgres sends a WAL
-// segment from its start, also when fol is further in it. One that has more than the follower
-// that was promoted lost it with the failover, and gets no note. has is what fol has, nil when
+// noteAhead notes that fol has more than primary (hasAllOf). fol can be connected: postgres sends
+// a WAL segment from its start, also when fol is further in it. has is what fol has, nil when
 // fol cannot be read or primary does not run. sure is whether this need not be asked again
 // while the two stay connected.
 func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, sure bool) {
@@ -519,11 +522,8 @@ func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, s
 	if err != nil {
 		return &had, false
 	}
-	if now.has(had) {
-		return &had, true
-	}
-	if before, err := h.beforeRepoint(fol, had); before || err != nil {
-		return &had, false
+	if has, err := h.hasAllOf(now, had, fol); has || err != nil {
+		return &had, has
 	}
 	ahead, err := h.wasAhead(fol, had)
 	if err == nil && !ahead {
@@ -532,23 +532,80 @@ func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, s
 	return &had, ahead
 }
 
-const (
-	repointedUnknown = "unknown"
-	repointedAhead   = " ahead"
-)
+// hasAllOf tells whether now, the data of a primary, have all of had, those of its follower fol.
+// What a failover gave up does not count: fol had more than the follower that was promoted, and
+// has replayed nothing since.
+func (h *handler) hasAllOf(now, had serverData, fol *postgres.Instance) (bool, error) {
+	if now.has(had) || fol.Role != postgres.RoleFollower {
+		return now.has(had), nil
+	}
+	rel, err := h.releaseOf(fol.App)
+	if err != nil || rel == nil {
+		return false, err
+	}
+	var promoted, at int64
+	if n, _ := fmt.Sscan(rel.Env[postgres.EnvHadMore], &promoted, &at); n == 2 && had.replayed <= at {
+		had.replayed = promoted
+	}
+	return now.has(had), nil
+}
 
-// repointedAt is EnvRepointedAt for fol, which still runs with its last primary, when primary
-// was promoted. What it has received it replays before it asks the next one.
-func repointedAt(fol, primary *postgres.Instance) string {
-	received, replayed, ok := readReceived(fol)
-	if !ok {
-		return repointedUnknown
+// othersWait is how long a promote asks the other followers, and twice that is the longest that
+// it waits for them. Tests shorten it.
+var othersWait = 2 * time.Second
+
+// noteHadMore writes into note, that of the switch sw, which other followers of the old primary
+// have more than sw.fol. No primary runs now. The new one can take the name of the old one, and
+// then they follow it before its promote is recorded: later nobody can tell. What a follower has
+// received it replays, so that counts. When sw.fol has other data than its primary, so has each of
+// them. One that does not answer is treated as if it had not more.
+func (h *handler) noteHadMore(sw *dbSwitch, note map[string]string) {
+	leader := h.store.Known(sw.leader.ID)
+	if leader == nil {
+		return
 	}
-	at := strconv.FormatInt(max(received, replayed), 10)
-	if hasMoreThan(fol, primary) {
-		at += repointedAhead
+	others := map[string]*postgres.Instance{}
+	for _, fol := range h.userFollowers(leader) {
+		if fol.App != sw.fol.App {
+			others[fol.App] = fol
+		}
 	}
-	return at
+	type position struct {
+		app string
+		at  int64
+	}
+	got := make(chan position, len(others))
+	end, poll := time.Now().Add(othersWait), manualPoll
+	for _, fol := range others {
+		go func() {
+			for ; time.Now().Before(end); time.Sleep(poll) {
+				if received, replayed, ok := readReceived(fol); ok {
+					got <- position{fol.App, max(received, replayed)}
+					return
+				}
+			}
+			got <- position{fol.App, -1}
+		}()
+	}
+	late := time.After(2 * othersWait)
+	for range len(others) {
+		select {
+		case p := <-got:
+			if p.at < 0 {
+				continue
+			}
+			delete(others, p.app)
+			if p.at > sw.applied || sw.ahead != nil {
+				note[noteHadMorePrefix+p.app] = fmt.Sprintf("%d %d", sw.applied, p.at)
+			}
+			continue
+		case <-late:
+		}
+		break
+	}
+	for app := range others {
+		h.logSwitch("a follower did not answer, so it is not known whether it has more than the one that is promoted", "app", app, "promoted", sw.fol.App)
+	}
 }
 
 func readReceived(fol *postgres.Instance) (received, replayed int64, ok bool) {
@@ -557,28 +614,6 @@ func readReceived(fol *postgres.Instance) (received, replayed int64, ok bool) {
 		return 0, 0, false
 	}
 	return parseTwoInts(out)
-}
-
-// hasMoreThan tells whether fol has replayed more than primary had when that was promoted.
-// The first start of primary after that replays what it has, and it tells how far that is. A
-// later start does not tell, and the answer is false then. fol can still replay what it
-// received. The end of that can be a part of a record, which is no data.
-func hasMoreThan(fol, primary *postgres.Instance) bool {
-	from, err := readPrimaryData(primary)
-	if err != nil || from.replayed == 0 {
-		return false
-	}
-	deadline := time.Now().Add(manualCatchupTimeout)
-	for last := int64(-1); ; time.Sleep(manualPoll) {
-		received, replayed, ok := readReceived(fol)
-		if !ok || received <= from.replayed && replayed <= from.replayed || replayed == last {
-			return false
-		}
-		if replayed > from.replayed || time.Now().After(deadline) {
-			return true
-		}
-		last = replayed
-	}
 }
 
 // ownData is why nothing here may restart fol as a follower, "" when it may: fol has data that
@@ -594,22 +629,10 @@ func (h *handler) ownData(fol *postgres.Instance) (string, error) {
 		return "it can have the only copy of changes. " + h.useOrGiveUp(fol), nil
 	}
 	rel, err := h.releaseOf(fol.App)
-	if err != nil || rel == nil || !strings.HasSuffix(rel.Env[postgres.EnvRepointedAt], repointedAhead) {
+	if err != nil || rel == nil || rel.Env[postgres.EnvHadMore] == "" {
 		return "", err
 	}
-	return "it had more than the follower that was promoted, so it gets a new copy of the data when it has been cut off for " + followerCutOff.String(), nil
-}
-
-// beforeRepoint tells whether fol has the data had since before a promote pointed it to its
-// primary. When its position then is unknown it is true.
-func (h *handler) beforeRepoint(fol *postgres.Instance, had serverData) (bool, error) {
-	rel, err := h.releaseOf(fol.App)
-	if err != nil || rel == nil || rel.Env[postgres.EnvRepointedAt] == "" {
-		return false, err
-	}
-	at := rel.Env[postgres.EnvRepointedAt]
-	n, err := strconv.ParseInt(strings.TrimSuffix(at, repointedAhead), 10, 64)
-	return err != nil || had.replayed <= n, nil
+	return "it had more than the follower that was promoted, so a new copy of the data replaces it after " + followerCutOff.String(), nil
 }
 
 // setAhead does nothing when another change has the lock of fol, or when the controller does

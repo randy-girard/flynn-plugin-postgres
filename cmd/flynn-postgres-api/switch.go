@@ -47,6 +47,11 @@ const (
 	// noteRecords is "true" when the image of the new primary keeps an
 	// InstanceRecord. Older ones do not.
 	noteRecords = "records"
+	// noteOnlyCopy is "true" when the new primary can have the only copy of changes.
+	noteOnlyCopy = "only-copy"
+	// noteHadMorePrefix is before the app of another follower that had more than the new
+	// primary, with EnvHadMore for it.
+	noteHadMorePrefix = "had-more/"
 	// noteRan is "false" when the new primary never started.
 	noteRan = "ran"
 	// noteKept is "true" once it is decided that the new primary stays.
@@ -95,6 +100,14 @@ type dbSwitch struct {
 	// target is a WAL position that fol must have replayed.
 	target     int64
 	haveTarget bool
+	// applied is how far fol has replayed when the primary is stopped.
+	applied int64
+	// note is that of the stored switch.
+	note map[string]string
+	// ahead is why fol and leader have different data, nil when they have not. onlyCopy is
+	// whether nobody else has those of fol, and stopped whether it does not run.
+	ahead             error
+	onlyCopy, stopped bool
 	// force goes on without the proof that fol has every write.
 	force bool
 	// crashing are the jobs of a leader in a crash loop from right before it was
@@ -577,18 +590,25 @@ func (h *handler) settleAdoption(check func() error) pluginkit.Adoption {
 
 func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 	ad := h.settleAdoption(sw.check)
-	_, _, records, err := h.recordOf(sw.fol.App)
+	rec, _, records, err := h.recordOf(sw.fol.App)
 	if err != nil {
 		return ad, fmt.Errorf("%w; nothing was changed", err)
 	}
 	ad.Note = map[string]string{noteKind: sw.kind}
-	if records {
+	if records = records || sw.stopped && rec.Release != ""; records {
 		ad.Note[noteRecords] = "true"
 	}
+	if sw.onlyCopy {
+		ad.Note[noteOnlyCopy] = "true"
+	}
+	sw.note = ad.Note
 	if sw.leader != nil {
 		ad.Stopped = func() error {
 			if err := h.proveComplete(sw); err != nil {
 				return err
+			}
+			if sw.kind != switchUpgrade { // That copies them again.
+				h.noteHadMore(sw, ad.Note)
 			}
 			// Its data is old from now on. Deposed refuses to start.
 			deposed := *sw.leader
@@ -625,6 +645,9 @@ func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 // it replayed past it. Without that record the primary was killed, and what it
 // had not sent is only in its own volume.
 func (h *handler) proveComplete(sw *dbSwitch) error {
+	if sw.stopped {
+		return nil // Its user has decided, and it cannot be asked.
+	}
 	// The watch decided on a failover with what it knows of the dead primary.
 	if sw.kind != switchFailover {
 		end, err := h.stoppedAt(sw.leader.App, sw.leaderRelease)
@@ -644,12 +667,14 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 			return err
 		}
 	}
-	err := h.waitApplied(sw.fol, sw.target, sw.haveTarget)
+	var err error
+	sw.applied, err = h.waitApplied(sw.fol, sw.target, sw.haveTarget)
 	if err == nil || !sw.force {
 		return err
 	}
-	if err := h.waitApplied(sw.fol, 0, false); err != nil {
-		return err
+	var lacks error
+	if sw.applied, lacks = h.waitApplied(sw.fol, 0, false); lacks != nil {
+		return lacks
 	}
 	h.logSwitch("FORCED PROMOTE: the follower lacks writes of the primary, they are lost", "primary", sw.leader.App, "follower", sw.fol.App, "err", err)
 	return nil
@@ -781,8 +806,12 @@ const envReseed = "FLYNN_POSTGRES_RESEED"
 
 // releaseBack is Adoption.Back. A replica that has started as a primary wrote
 // WAL of its own on the same timeline. Replication from the old primary would
-// go on over it, with wrong data.
+// go on over it, with wrong data. So it gets a new copy, but not when it can have the only copy
+// of changes: then it stays stopped.
 func (h *handler) releaseBack(s *pluginkit.Switch) (string, error) {
+	if s.Note[noteOnlyCopy] == "true" {
+		return "", nil
+	}
 	if s.Next == "" || s.Note[noteRecords] != "true" || s.Note[noteRan] == "false" || s.Note[noteKind] == switchRestart {
 		return s.New.Release, nil
 	}
@@ -794,6 +823,7 @@ func (h *handler) releaseBack(s *pluginkit.Switch) (string, error) {
 	next.ID = ""
 	next.Env = cloneEnv(rel.Env)
 	next.Env[envReseed] = s.Next
+	delete(next.Env, postgres.EnvHadMore)
 	if err := h.client.CreateRelease(s.New.App, &next); err != nil {
 		return "", err
 	}
@@ -1029,7 +1059,7 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 	} else {
 		fol.Role = postgres.RoleFollower // so that this process reports the promotion
 	}
-	_, err = h.finishPromote(fol, rel, all, old, promoteOptions{PrimaryDown: kind == switchFailover, Settling: true})
+	_, err = h.finishPromote(fol, rel, all, old, promoteOptions{PrimaryDown: kind == switchFailover, Settling: true, Note: s.Note})
 	return err
 }
 

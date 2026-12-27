@@ -70,10 +70,10 @@ const (
 // has it.
 const EnvNextPassword = "FLYNN_POSTGRES_NEXT_PASSWORD"
 
-// EnvRepointedAt is, in the release of a follower, the WAL position that it had when a promote
-// or a failover pointed it to another primary, or "unknown". What it had more than that one
-// is lost with the promote, and " ahead" after the position says that there was more.
-const EnvRepointedAt = "FLYNN_POSTGRES_REPOINTED_AT"
+// EnvHadMore is in the release of a follower that had more than the follower that a promote or a
+// failover made its primary: the WAL position of that one then, and its own. What is between
+// them is lost with the promote, and the follower gets a new copy.
+const EnvHadMore = "FLYNN_POSTGRES_HAD_MORE"
 
 // User is a role that exists only in one instance's state.
 type User struct {
@@ -132,8 +132,8 @@ type Instance struct {
 	ReaderPassword string
 	// NextPassword goes into the instance's release as EnvNextPassword.
 	NextPassword string `json:"-"`
-	// RepointedAt goes into the instance's release as EnvRepointedAt.
-	RepointedAt string `json:"-"`
+	// HadMore is EnvHadMore in the instance's release.
+	HadMore string `json:"-"`
 	// Starting is set while this process creates the instance's app. Until
 	// then a missing app does not mean that the instance was deleted.
 	Starting bool `json:"-"`
@@ -808,6 +808,7 @@ func (s *Store) Refresh(live *Instance) *Instance {
 	inst.ReadOnly = live.ReadOnly
 	inst.AutoFailover = live.AutoFailover
 	inst.PlatformReplica = live.PlatformReplica
+	inst.HadMore = live.HadMore
 	inst.ServiceAlias = ""
 	if live.Role == RolePrimary {
 		// A retired primary keeps the name in its release, for the promote that
@@ -1603,6 +1604,7 @@ func InstanceFromEnv(id, app string, env map[string]string) *Instance {
 		inst.LeaderID = firstNonEmpty(env["FLYNN_POSTGRES_LEADER"], inst.LeaderID)
 		inst.AutoFailover = envBool(env[EnvAutoFailover])
 		inst.PlatformReplica = envBool(env[EnvPlatformReplica])
+		inst.HadMore = strings.TrimSpace(env[EnvHadMore])
 	}
 	inst.PlatformReplica = inst.PlatformReplica || envBool(env[EnvPlatformReplica])
 	inst.ServiceAlias = strings.TrimSpace(env[EnvServiceAlias])

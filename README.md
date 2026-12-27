@@ -434,7 +434,8 @@ destroyed.
 then records it; if the check fails it stays a follower. The upstream keeps
 running, and the copy no longer receives its writes. Then the copy's app role
 gets its own password, and the resource hands out that login. If that part
-fails the command says so; run `pg:unfollow` again to finish it.
+fails the command says so; run `pg:unfollow` again to finish it. A follower with changes that
+its primary lacks is refused ("A primary that lost its data").
 
 There is no in-place resize or upgrade. `flynn pg:upgrade` (and dashboard
 Upgrade) copies the primary, switches to the copy, then recreates each
@@ -489,14 +490,17 @@ server does not start any more. So:
    follower that `pg:dump` accepts. `pg:restore` refuses it as any other follower.
 2. To use the copy, run `pg:promote --force <follower>`. It restarts the follower. Then
    compare it with the dump. The follower does not have what the primary wrote since it
-   came back.
+   came back. The other followers of that primary get a new copy. When the promote fails, the
+   old primary runs again and the follower stays stopped: as a follower it would lose the
+   changes. Its volume keeps them. Run the command again to use them.
 3. To give the changes up, remove the follower and add a new one. That deletes the dump too:
    it belongs to the resource of the follower.
 
 The plugin does not restart a follower with this note. `pg:maintenance` and an update of the
-plugin leave it on its image and say so, `pg:upgrade` is refused, and a promote or a failover
-to another follower records the new primary but does not restart it. A reboot or a loss of its
-host, a crash of its server, `pg:unfollow`, and a deploy or a scale of its app do restart it.
+plugin leave it on its image and say so, `pg:upgrade` and `pg:unfollow` are refused, and a
+promote or a failover to another follower records the new primary but does not restart it. A
+reboot or a loss of its host, a crash of its server, and a deploy or a scale of its app do
+restart it.
 When it replays the WAL of the primary after such a restart, it can have a mix of the data of
 both. The note stays then, no failover goes to it, and the page does not say that the primary
 is protected: remove it and add a new one. A follower that starts on a new, empty volume
@@ -510,12 +514,21 @@ give it up: `flynn -a <replica> apps:destroy`. The plugin makes a new one.
 A failover or a promote is another case. A second follower can have more than the promoted
 one, and what only it had is lost with the failover. Our promote does not begin a new
 timeline, so postgres would let such a follower connect. After a restart it would follow with
-a mix of the data of both. So the plugin compares the two before it restarts a follower for a
-new primary. One that had more keeps running as it is, and gets a new copy of the data after
-it was cut off for 10 minutes and the new primary has written more than it has. The release of
-each follower says how far it was at the promote (`FLYNN_POSTGRES_REPOINTED_AT`, with `ahead`
-when it had more), and what it had up to there gives no note. The plugin does not see it when
-the follower did not answer at the promote, or when it starts again before it is replaced.
+a mix of the data of both. So the plugin compares the followers while no primary runs, after
+the old one stopped and before the new one starts. It takes what a follower has received, also
+when it has not replayed that yet. It asks all followers at the same time, for 4 seconds at
+most. The comparison is stored with the switch, so another API process that finishes the
+promote has it too.
+
+The release of a follower that had more says so: `FLYNN_POSTGRES_HAD_MORE` has the position of
+the promoted follower and its own. The plugin does not restart it, no failover goes to it, and
+`pg:promote` refuses it without `--force`. After 10 minutes a new copy of the data replaces it,
+also when it is connected and when the primary writes nothing. What it had more counts as given
+up. When the new primary loses other data later, the follower stays as described above.
+
+A follower that did not answer in that time starts again for the new primary, and the plugin
+writes that to its log. When it had more, it can follow with a mix of the data. When the plugin
+still sees it ahead of the primary, it gets the note above, and you decide.
 
 `pg:upgrade` and `pg:maintenance` are refused for a primary with an empty volume and for one
 that lacks changes of a follower, and nothing is changed. They are also refused while the
@@ -635,7 +648,7 @@ is a fallback.
 | `flynn pg:follow [--runtime <name>] [--auto-failover]` | Create a streaming read-only follower |
 | `flynn pg:wait` | Print live copy progress and block until follower lag is zero |
 | `flynn pg:promote [--force] <follower>` | Switchover: refuse unless the follower has the primary's position, stop and retire the primary, restart the follower as the primary, verify it accepts a write, then move the primary's apps to it (`--force`: the primary cannot be read, or lacks changes that the follower has; unreceived writes are lost) |
-| `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL |
+| `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL. Refused for a follower with changes that its primary lacks: use `pg:promote --force` |
 | `flynn pg:upgrade` | Follow, wait with live progress, promote, then recreate followers |
 | `flynn pg:dump` | When remote object storage is configured, write each logical database there and print the timestamp. While the cluster blobstore is still the built-in store, the dashboard Backup tab downloads and restores a file instead. Pass the instance name when the app has more than one Postgres resource. A follower is refused, except one that has [changes that its primary lost](#a-primary-that-lost-its-data) |
 | `flynn pg:backups [<resource>]` | List backup timestamps. Pass the instance name when the app has more than one Postgres resource |
