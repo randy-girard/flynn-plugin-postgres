@@ -112,3 +112,22 @@ func TestAForcedPromoteSaysWhatCanBeMissing(t *testing.T) {
 		}
 	}
 }
+
+// Without a controller nobody shows that the caller is a cluster admin.
+func TestForceDoesNotPromoteThePlatformsReplicaWithoutAController(t *testing.T) {
+	h := newHandler(postgres.NewStore())
+	leader, _, err := h.store.Provision(postgres.ProvisionRequest{App: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fol, _, err := h.store.ProvisionTrusted(postgres.ProvisionRequest{Follow: leader.ID, PlatformReplica: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.promoteFollower(fol.ID, promoteOptions{Force: true}); err == nil || !strings.Contains(err.Error(), "managed by the cluster") {
+		t.Errorf("got %v", err)
+	}
+	if got := h.store.Known(fol.ID); got.Role != postgres.RoleFollower {
+		t.Errorf("it is %s", got.Role)
+	}
+}
