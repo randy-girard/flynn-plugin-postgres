@@ -88,12 +88,14 @@ func (f *fakePG) run(_ context.Context, cmd postgres.PGCommand, stdin io.Reader,
 		b, err := io.ReadAll(stdin)
 		f.restored[database()] = string(b)
 		return err
-	case strings.Contains(args, listBackupDatabasesSQL):
-		_, err := io.WriteString(stdout, strings.Join(f.databases, "\n")+"\n")
+	case cmd.Args[0] == "pg_restore" && slices.Contains(cmd.Args, "-f"):
+		return os.WriteFile(cmd.Args[slices.Index(cmd.Args, "-f")+1], nil, 0600)
+	case strings.Contains(args, appDatabasesSQL):
+		_, err := io.WriteString(stdout, strings.Join(f.databases, "\x00")+"\x00")
 		return err
 	case strings.Contains(args, databaseContentSQL):
 		if f.full[database()] {
-			_, err := io.WriteString(stdout, "public.orders\n")
+			_, err := io.WriteString(stdout, "public.orders\x00")
 			return err
 		}
 	}
@@ -123,7 +125,7 @@ func TestExportAndImportOfAResource(t *testing.T) {
 		t.Errorf("restored %v", f.restored)
 	}
 	for _, args := range f.ran {
-		if strings.HasPrefix(args, "pg_restore") && strings.Contains(args, "--dbname") && (!strings.Contains(args, "--no-owner --no-privileges") || !strings.Contains(args, " -L ")) {
+		if strings.HasPrefix(args, "pg_restore") && strings.Contains(args, "--dbname") && (!strings.Contains(args, "--no-owner --no-privileges") || !strings.Contains(args, " -L ") || strings.Contains(args, "--single-transaction")) {
 			t.Errorf("%s", args)
 		}
 	}
@@ -146,6 +148,35 @@ func TestImportNeedsAnEmptyResource(t *testing.T) {
 		}
 		if slices.ContainsFunc(f.ran, func(a string) bool { return strings.Contains(a, "CREATE DATABASE") }) {
 			t.Errorf("%s has a table, and a database was made: %v", tc.full, f.ran)
+		}
+	}
+}
+
+// A server that refuses something during an import fails it, and nothing is loaded
+// into the database that it was about.
+func TestImportFailsWithTheServer(t *testing.T) {
+	raw := exportFrom(t, "analytics", "maindb")
+	for _, tc := range []struct {
+		refuses  string
+		restored int
+	}{
+		{appDatabasesSQL, 0},
+		{databaseContentSQL, 0},
+		{`CREATE DATABASE "analytics"`, 1},
+		{"REVOKE CONNECT", 0},
+		{"pg_restore --create -l", 0},
+		{postgres.DatabaseOptionsSQL, 0},
+	} {
+		f := withFakePG(t, "maindb")
+		f.fail = func(args string) error {
+			if strings.Contains(args, tc.refuses) {
+				return errors.New("exit status 1: ERROR:  out of luck")
+			}
+			return nil
+		}
+		err := runAppCopy(context.Background(), "import", appCopyURL, bytes.NewReader(raw), io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "out of luck") || len(f.restored) != tc.restored {
+			t.Errorf("%s fails: error %v, restored %v", tc.refuses, err, f.restored)
 		}
 	}
 }
@@ -195,6 +226,18 @@ func TestImportWaitsForTheInstance(t *testing.T) {
 // The login is refused by the server: a follower's ro_ login without access to
 // a database, or a table of another role.
 func TestExportFailsForWhatTheLoginCannotRead(t *testing.T) {
+	for _, sql := range []string{leftOutSQL, notExportedSQL, appDatabasesSQL} {
+		f := withFakePG(t, "maindb")
+		f.fail = func(args string) error {
+			if strings.Contains(args, sql) {
+				return errors.New("exit status 1: ERROR:  out of luck")
+			}
+			return nil
+		}
+		if err := runAppCopy(context.Background(), "export", appCopyURL, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "out of luck") {
+			t.Errorf("%s fails: %v", sql, err)
+		}
+	}
 	f := withFakePG(t, "maindb", "secrets")
 	f.fail = func(args string) error {
 		if strings.HasPrefix(args, "pg_dump") && strings.Contains(args, "/secrets") {

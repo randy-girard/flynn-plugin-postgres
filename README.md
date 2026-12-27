@@ -847,11 +847,26 @@ commands of `flynn pg`.
 - The database in the URL is loaded into the one in the new URL. The others keep
   their names. The export fails for a database whose name is not letters, digits
   and underscores.
+- The export also fails, before it writes anything, for what the login of a new
+  resource could not load. It names what it found: an extension that only an
+  administrator can create or that keeps its own data in tables (TimescaleDB), a
+  function in a language such as C, an event trigger, a publication of all tables or
+  of a schema, a subscription, or a policy for a named user. Drop what the app does
+  not need, or export with `--skip-databases` and have an administrator copy the
+  database.
+- A database keeps its encoding, collation and settings (`ALTER DATABASE ... SET`).
+  The main database of a new instance exists before the import, so it keeps the
+  collation that it has: the import warns when the source had another one, and
+  indexes and `ORDER BY` can then differ. It also warns about a setting that only an
+  administrator can make.
 - The import waits up to 10 minutes for the new instance. It refuses a database
-  that has a table, a type, a function or a schema of its own, and checks all of them
-  before it loads the first.
-- Users and their passwords are not in the export. The app's login owns everything
-  in the copy, and a `GRANT` to a user that is not there is skipped.
+  that has a table, a type, a function, a large object or a schema of its own, and
+  checks all of them before it loads the first.
+- Users, their passwords and their settings are not in the export, which warns when
+  there are any. The app's login owns everything in the copy, and a `GRANT` to a user
+  that is not there is skipped.
+- The import job writes the dump of a database to its `/data` volume before it loads
+  it. That volume has 20 GiB, so a database whose dump is larger cannot be imported.
 - The new instance has the default runtime. An app job cannot read the free disk
   space of the instance, so an import that is too large fills the volume, and
   postgres stops. Then delete the new app and its resource.

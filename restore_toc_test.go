@@ -74,6 +74,30 @@ func TestDumpExtensionsKeepTheirSchema(t *testing.T) {
 	}
 }
 
+func TestReadDumpDatabase(t *testing.T) {
+	toc := instanceDumpTOC + "3483; 1262 16384 DATABASE - db_src app\n3484; 0 0 DATABASE PROPERTIES - db_src app\n3485; 0 0 COMMENT - DATABASE db_src app\n3486; 0 0 ACL - DATABASE db_src app\n"
+	if got := DatabaseTOCList(toc); strings.Count(got, "\n") != 3 || strings.Contains(got, "ACL") {
+		t.Errorf("entries %q", got)
+	}
+	d := ReadDumpDatabase("SET statement_timeout = 0;\nCREATE DATABASE db_src WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'C';\n\n" +
+		"ALTER DATABASE db_src OWNER TO app;\n\n\\connect db_src\n\nSET statement_timeout = 0;\n" +
+		"COMMENT ON DATABASE db_src IS 'a;\nb''s';\nALTER DATABASE db_src CONNECTION LIMIT = 7;\nALTER DATABASE db_src IS_TEMPLATE = true;\n" +
+		"ALTER DATABASE db_src SET default_transaction_read_only TO 'on';\nALTER DATABASE db_src SET search_path TO 'app', 'public';\n" +
+		"ALTER ROLE app IN DATABASE db_src SET work_mem TO '8MB';\nALTER ROLE \"An alyst\" IN DATABASE db_src SET work_mem TO '9MB';\nALTER ROLE \"An alyst\" IN DATABASE db_src SET jit TO 'off';\n" +
+		"ALTER DATABASE db_src RENAME TO other;\nDROP DATABASE db_src;\n")
+	if d.Options != "ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'C'" || !slices.Equal(d.Users, []string{"An alyst"}) {
+		t.Errorf("%+v", d)
+	}
+	before, after := d.Settings("New")
+	if want := []string{"COMMENT ON DATABASE \"New\" IS 'a;\nb''s'", `ALTER DATABASE "New" CONNECTION LIMIT = 7`, `ALTER DATABASE "New" IS_TEMPLATE = true`,
+		`ALTER DATABASE "New" SET search_path TO 'app', 'public'`, `ALTER ROLE CURRENT_USER IN DATABASE "New" SET work_mem TO '8MB'`}; !slices.Equal(before, want) {
+		t.Errorf("before %q", before)
+	}
+	if want := []string{`ALTER DATABASE "New" SET default_transaction_read_only TO 'on'`}; !slices.Equal(after, want) {
+		t.Errorf("after %q", after)
+	}
+}
+
 func TestPgRestoreListCommandNeedsNoConnection(t *testing.T) {
 	cmd := PgRestoreListCommand("/tmp/x/dump")
 	if strings.Join(cmd.Args, " ") != "pg_restore -l /tmp/x/dump" || cmd.Password != "" {

@@ -21,6 +21,11 @@ import (
 // write: a follower's login only reads, and a database that the login cannot
 // open fails the export.
 
+// appDatabasesSQL lists every database apart from the three of postgres itself,
+// with a zero byte after each: a name can have a line break. One that takes no
+// connections and a template are databases of the tenant like any other.
+const appDatabasesSQL = `SELECT datname FROM pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1') ORDER BY datname`
+
 // databaseContentSQL names one thing that is in a database and that no extension
 // put there. A new database has the schema public and extensions.
 const databaseContentSQL = `SELECT name FROM (
@@ -28,13 +33,51 @@ SELECT 'pg_class'::regclass AS class, c.oid, n.nspname || '.' || c.relname AS na
 UNION ALL SELECT 'pg_proc'::regclass, p.oid, n.nspname || '.' || p.proname, n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 UNION ALL SELECT 'pg_type'::regclass, t.oid, n.nspname || '.' || t.typname, n.nspname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typtype IN ('d', 'e', 'r')
 UNION ALL SELECT 'pg_namespace'::regclass, n.oid, 'schema ' || n.nspname, n.nspname FROM pg_namespace n WHERE n.nspname <> 'public'
+UNION ALL SELECT 'pg_largeobject'::regclass, l.oid, 'large object ' || l.oid, '' FROM pg_largeobject_metadata l
 ) o
 WHERE nspname <> 'information_schema' AND nspname !~ '^pg_'
 AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = o.class AND d.objid = o.oid AND d.deptype = 'e')
 ORDER BY name LIMIT 1`
 
+// notExportedSQL names what a new resource could not load with the login of its app,
+// and a subscription, which pg_dump leaves out. Every database of an instance has
+// pg_stat_statements, which an administrator put there. The dump of an extension with
+// tables of its own, such as timescaledb, writes to them.
+const notExportedSQL = `WITH own AS (SELECT classid, objid FROM pg_depend WHERE deptype = 'e')
+SELECT format('the extension %s, which only an administrator can create', e.extname) FROM pg_extension e
+WHERE e.extname <> 'pg_stat_statements' AND NOT EXISTS (SELECT 1 FROM pg_available_extensions a JOIN pg_available_extension_versions v ON v.name = a.name AND v.version = a.default_version
+	WHERE a.name = e.extname AND (v.trusted OR NOT v.superuser))
+UNION ALL SELECT DISTINCT format('the extension %s, whose tables only an administrator can load', e.extname) FROM pg_extension e, unnest(e.extconfig) t
+WHERE NOT has_table_privilege(t, 'INSERT')
+UNION ALL SELECT format('the event trigger %s, which only an administrator can create', evtname) FROM pg_event_trigger
+WHERE oid NOT IN (SELECT objid FROM own WHERE classid = 'pg_event_trigger'::regclass)
+UNION ALL SELECT format('the publication %s of all tables or of a schema, which only an administrator can create', pubname) FROM pg_publication
+WHERE puballtables OR oid IN (SELECT pnpubid FROM pg_publication_namespace)
+UNION ALL SELECT format('the subscription %s, which is not in a dump', subname) FROM pg_subscription
+WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+UNION ALL SELECT format('the function %s in the language %s, which only an administrator can create', p.oid::regprocedure, l.lanname) FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+WHERE NOT l.lanpltrusted AND p.pronamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) AND p.oid NOT IN (SELECT objid FROM own WHERE classid = 'pg_proc'::regclass)
+UNION ALL SELECT format('the policy %s on %s for the user %s, who is not in a new resource', p.polname, p.polrelid::regclass, r.rolname) FROM pg_policy p JOIN pg_roles r ON r.oid = ANY (p.polroles)
+WHERE r.rolname !~ '^pg_'
+ORDER BY 1`
+
+// leftOutSQL names what belongs to the instance and not to a database, so no dump has
+// it. The ro_ logins are those of the followers.
+const leftOutSQL = `SELECT 'the users ' || string_agg(rolname, ', ' ORDER BY rolname) || ' and what they may do' FROM pg_roles
+WHERE NOT rolsuper AND rolname <> current_user AND rolname !~ '^(pg_|ro_[0-9a-f]{16}$)' HAVING count(*) > 0
+UNION ALL SELECT 'the settings of the login ' || current_user || ' (ALTER ROLE ... SET): ' || string_agg(split_part(c, '=', 1), ', ' ORDER BY c) || '. An export has those of a database (ALTER DATABASE ... SET)'
+FROM pg_db_role_setting s, unnest(setconfig) c WHERE setdatabase = 0 AND setrole = (SELECT oid FROM pg_roles WHERE rolname = current_user) HAVING count(*) > 0`
+
 // importWait is how long a new instance may take to start. Tests shorten it.
 var importWait = 10 * time.Minute
+
+// appCopyLog gets the warnings of an export or an import. The CLI shows them. Tests
+// replace it.
+var appCopyLog io.Writer = os.Stderr
+
+func warnAppCopy(format string, args ...any) {
+	fmt.Fprintf(appCopyLog, "WARNING: "+format+"\n", args...)
+}
 
 // runAppCopy writes the resource of connURL to out, or loads it from in.
 func runAppCopy(ctx context.Context, verb, connURL string, in io.Reader, out io.Writer) error {
@@ -42,18 +85,55 @@ func runAppCopy(ctx context.Context, verb, connURL string, in io.Reader, out io.
 	if err != nil {
 		return fmt.Errorf("DATABASE_URL: %w", err)
 	}
+	d := &appDump{}
 	s := tenantbackup.Stream{
-		Dump:    appDump{},
+		Dump:    d,
 		Policy:  postgres.BackupPolicy,
 		ConnURL: connURL,
 		Main:    main,
+		Check:   func(ctx context.Context, database string) error { return canExport(ctx, connURL, database) },
 		Ready:   func(ctx context.Context) error { return waitForInstance(ctx, connURL, main) },
 		Empty:   func(ctx context.Context, database string) error { return databaseIsEmpty(ctx, connURL, database) },
 	}
 	if verb == "import" {
-		return s.Import(ctx, in)
+		if err := s.Import(ctx, in); err != nil {
+			return err
+		}
+		return d.finish(ctx, connURL)
+	}
+	left, err := queryRows(ctx, connURL, main, leftOutSQL)
+	if err != nil {
+		return err
+	}
+	for _, what := range left {
+		warnAppCopy("the export does not have %s", what)
 	}
 	return s.Export(ctx, out)
+}
+
+// queryRows returns the rows of a query with one column.
+func queryRows(ctx context.Context, connURL, database, sql string) ([]string, error) {
+	cmd, err := postgres.PsqlStatement(connURL, database, "-X", "-A", "-t", "-0", "-c", sql)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	if err := runPG(ctx, cmd, nil, &out); err != nil {
+		return nil, err
+	}
+	return strings.FieldsFunc(out.String(), func(r rune) bool { return r == 0 }), nil
+}
+
+// canExport is an error if a new resource could not load database.
+func canExport(ctx context.Context, connURL, database string) error {
+	found, err := queryRows(ctx, connURL, database, notExportedSQL)
+	if err != nil {
+		return err
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("a new resource could not load it: it has %s. Drop what you do not need", strings.Join(found, "; "))
+	}
+	return nil
 }
 
 // waitForInstance waits until the login of the app can connect. Before that the
@@ -81,23 +161,19 @@ func waitForInstance(ctx context.Context, connURL, main string) error {
 }
 
 func databaseIsEmpty(ctx context.Context, connURL, database string) error {
-	names, err := execDump{}.ListDatabases(ctx, connURL)
+	names, err := (&appDump{}).ListDatabases(ctx, connURL)
 	if err != nil {
 		return err
 	}
 	if !slices.Contains(names, database) {
 		return nil
 	}
-	cmd, err := postgres.PsqlStatement(connURL, database, "-t", "-A", "-c", databaseContentSQL)
+	found, err := queryRows(ctx, connURL, database, databaseContentSQL)
 	if err != nil {
 		return err
 	}
-	var found bytes.Buffer
-	if err := runPG(ctx, cmd, nil, &found); err != nil {
-		return err
-	}
-	if name := strings.TrimSpace(found.String()); name != "" {
-		return errors.New("it has " + name)
+	if len(found) > 0 {
+		return errors.New("it has " + found[0])
 	}
 	return nil
 }
@@ -105,13 +181,92 @@ func databaseIsEmpty(ctx context.Context, connURL, database string) error {
 // appDump is execDump in a job of the app, for a database that is empty. Such a
 // job reaches the postgres port of the instance and not its free disk space, and
 // there is nothing that a transaction would keep.
-type appDump struct{ execDump }
+type appDump struct {
+	execDump
+	// last are the settings to make when every database is loaded.
+	last []lastSetting
+}
 
-func (appDump) RestoreDatabase(ctx context.Context, connURL, database string, r io.Reader) error {
-	if _, err := ensureDatabase(ctx, connURL, database); err != nil {
+type lastSetting struct{ database, sql string }
+
+func (*appDump) ListDatabases(ctx context.Context, connURL string) ([]string, error) {
+	db, err := connDatabase(connURL)
+	if err != nil {
+		return nil, err
+	}
+	return queryRows(ctx, connURL, db, appDatabasesSQL)
+}
+
+// RestoreDatabase also gives database the encoding, the collation and the settings
+// that it had.
+func (d *appDump) RestoreDatabase(ctx context.Context, connURL, database string, r io.Reader) error {
+	dir, err := os.MkdirTemp("", "flynn-postgres-import-")
+	if err != nil {
 		return err
 	}
-	return restoreArchive(ctx, connURL, database, r, loadData)
+	defer os.RemoveAll(dir)
+	archive, err := archiveFile(dir, r)
+	if err != nil {
+		return err
+	}
+	var toc bytes.Buffer
+	if err := runPG(ctx, postgres.PgRestoreDatabaseListCommand(archive), nil, &toc); err != nil {
+		return err
+	}
+	script, err := dumpScript(ctx, dir, "database", postgres.DatabaseTOCList(toc.String()), func(list, out string) postgres.PGCommand {
+		return postgres.PgRestoreDatabaseCommand(archive, list, out)
+	})
+	if err != nil {
+		return err
+	}
+	had := postgres.ReadDumpDatabase(script)
+	if _, err := ensureDatabase(ctx, connURL, database, had.Options); err != nil {
+		return err
+	}
+	has, err := queryRows(ctx, connURL, database, postgres.DatabaseOptionsSQL)
+	if err != nil {
+		return err
+	}
+	if had.Options != "" && !slices.Contains(has, had.Options) {
+		warnAppCopy("%s: the source had the options %s, and this database was made before with %s. Text can sort in another order", database, had.Options, strings.Join(has, ""))
+	}
+	if len(had.Users) > 0 {
+		warnAppCopy("%s: the settings of the users %s for this database are left out: a new resource does not have these users", database, strings.Join(had.Users, ", "))
+	}
+	before, after := had.Settings(database)
+	for _, sql := range before {
+		if err := makeSetting(ctx, connURL, database, sql); err != nil {
+			return err
+		}
+	}
+	for _, sql := range after {
+		d.last = append(d.last, lastSetting{database, sql})
+	}
+	return restoreFile(ctx, connURL, database, dir, archive, loadData, func(msg string) { warnAppCopy("%s: %s", database, msg) })
+}
+
+func (d *appDump) finish(ctx context.Context, connURL string) error {
+	for _, s := range d.last {
+		if err := makeSetting(ctx, connURL, s.database, s.sql); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// makeSetting warns about a setting that the server refuses: only an administrator
+// can make some.
+func makeSetting(ctx context.Context, connURL, database, sql string) error {
+	cmd, err := postgres.PsqlStatement(connURL, database, "-c", sql)
+	if err != nil {
+		return err
+	}
+	if err := runPG(ctx, cmd, nil, io.Discard); pgConnectionFailed(err) {
+		return err
+	} else if err != nil {
+		warnAppCopy("%s: a setting of the source is left out: %s: %s", database, sql, err)
+	}
+	return nil
 }
 
 func loadData(ctx context.Context, connURL, database, archive, list string) error {

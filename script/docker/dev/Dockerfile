@@ -1,5 +1,6 @@
 # Unit-test / plugin-build image for macOS (Docker Desktop).
-# Postgres behavior tests are an in-memory state machine and do not start a server.
+# Most Postgres tests are an in-memory state machine. Those of internal/pgtest start
+# the postgres of Ubuntu, which has the major version of the instances.
 FROM ubuntu:24.04
 
 ARG GO_VERSION=1.24.12
@@ -14,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sudo \
     python3 \
     squashfs-tools \
+    postgresql-16 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN arch="$(dpkg --print-architecture)" \

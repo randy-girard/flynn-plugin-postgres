@@ -54,15 +54,16 @@ func (execDump) DumpDatabase(ctx context.Context, connURL, database string, w io
 }
 
 func (execDump) RestoreDatabase(ctx context.Context, connURL, database string, r io.Reader) error {
-	created, err := ensureDatabase(ctx, connURL, database)
+	created, err := ensureDatabase(ctx, connURL, database, "")
 	if err == nil {
 		err = restoreArchive(ctx, connURL, database, r, restoreData)
 	}
 	return restoreFailed(database, created, err)
 }
 
-// ensureDatabase creates database unless it exists.
-func ensureDatabase(ctx context.Context, connURL, database string) (created bool, err error) {
+// ensureDatabase creates database unless it exists. options are those of a
+// postgres.DumpDatabase, or empty.
+func ensureDatabase(ctx context.Context, connURL, database, options string) (created bool, err error) {
 	db, err := connDatabase(connURL)
 	if err != nil {
 		return false, err
@@ -71,11 +72,19 @@ func ensureDatabase(ctx context.Context, connURL, database string) (created bool
 	if err != nil {
 		return false, err
 	}
-	create, err := postgres.PsqlStatement(connURL, db, "-c", stmts[0])
+	tries, err := postgres.CreateDatabaseLikeSQL(database, options)
 	if err != nil {
 		return false, err
 	}
-	err = runPG(ctx, create, nil, io.Discard)
+	for _, sql := range tries {
+		create, cmdErr := postgres.PsqlStatement(connURL, db, "-c", sql)
+		if cmdErr != nil {
+			return false, cmdErr
+		}
+		if err = runPG(ctx, create, nil, io.Discard); !postgres.TemplateDiffers(err) {
+			break
+		}
+	}
 	created = err == nil
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
 		return false, err
