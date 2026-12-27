@@ -42,7 +42,8 @@ ORDER BY name LIMIT 1`
 // notExportedSQL names what a new resource could not load with the login of its app,
 // and a subscription, which pg_dump leaves out. Every database of an instance has
 // pg_stat_statements, which an administrator put there. The dump of an extension with
-// tables of its own, such as timescaledb, writes to them.
+// tables of its own, such as timescaledb, writes to them. Postgres makes a function in
+// the language internal for each aggregate and for each range type.
 const notExportedSQL = `WITH own AS (SELECT classid, objid FROM pg_depend WHERE deptype = 'e')
 SELECT format('the extension %s, which only an administrator can create', e.extname) FROM pg_extension e
 WHERE e.extname <> 'pg_stat_statements' AND NOT EXISTS (SELECT 1 FROM pg_available_extensions a JOIN pg_available_extension_versions v ON v.name = a.name AND v.version = a.default_version
@@ -56,7 +57,8 @@ WHERE puballtables OR oid IN (SELECT pnpubid FROM pg_publication_namespace)
 UNION ALL SELECT format('the subscription %s, which is not in a dump', subname) FROM pg_subscription
 WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
 UNION ALL SELECT format('the function %s in the language %s, which only an administrator can create', p.oid::regprocedure, l.lanname) FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
-WHERE NOT l.lanpltrusted AND p.pronamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) AND p.oid NOT IN (SELECT objid FROM own WHERE classid = 'pg_proc'::regclass)
+WHERE NOT l.lanpltrusted AND p.pronamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) AND p.prokind <> 'a'
+AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype IN ('e', 'i'))
 UNION ALL SELECT format('the policy %s on %s for the user %s, who is not in a new resource', p.polname, p.polrelid::regclass, r.rolname) FROM pg_policy p JOIN pg_roles r ON r.oid = ANY (p.polroles)
 WHERE r.rolname !~ '^pg_'
 ORDER BY 1`

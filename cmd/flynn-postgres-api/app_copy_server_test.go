@@ -187,11 +187,17 @@ func TestServerExportRefusesNothingElse(t *testing.T) {
 		"CREATE POLICY readers ON t TO pg_read_all_data USING (true)", "CREATE PUBLICATION p FOR TABLE t", "CREATE EXTENSION citext",
 		"CREATE ROLE other", "GRANT other TO app_src", "GRANT CREATE ON SCHEMA public TO other", "SET ROLE other", "CREATE TABLE of_other (id int)",
 		"INSERT INTO of_other VALUES (1)", "RESET ROLE", "CREATE TABLE of_app (id int)", "GRANT SELECT ON of_app TO other")
+	pgtest.Exec(t, src, "CREATE AGGREGATE total(int) (sfunc = int4pl, stype = int, initcond = '0')",
+		"CREATE TYPE span AS RANGE (subtype = float8, subtype_diff = float8mi)",
+		"CREATE TABLE spans (s span)", "INSERT INTO spans VALUES ('[1,2]'), ('[3,5]')")
 	if err := copyResource(t, src, dst); err != nil {
 		t.Fatal(err)
 	}
 	if got := pgtest.Exec(t, dst, "SELECT count(*) FROM of_other", "SELECT string_agg(polname, ',' ORDER BY polname) FROM pg_policy", "SELECT pubname FROM pg_publication"); got != "1\neveryone,readers\np" {
 		t.Errorf("the copy has %q", got)
+	}
+	if got := pgtest.Exec(t, dst, "SELECT total(upper(s)::int), span(1, 2) @> 1.5::float8 FROM spans"); got != "7|t" {
+		t.Errorf("the aggregate and the range: %q", got)
 	}
 }
 
