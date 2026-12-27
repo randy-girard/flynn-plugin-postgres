@@ -780,8 +780,10 @@ commands of `flynn pg`.
 
 - Both run in a job of the app with the login in the app's URL, and call no route
   of the plugin's API. A database or a table that this login cannot read fails the
-  export with the name of the database. The login of a follower reads only what was
-  granted to it.
+  export with the name of the database. `--skip-databases` then exports the app
+  without the resource.
+- A follower is not exported, because a copy of it would not follow anything. Use
+  `addons:create postgres --follow` in the new app.
 - The database in the URL is loaded into the one in the new URL. The others keep
   their names. The export fails for a database whose name is not letters, digits
   and underscores.
