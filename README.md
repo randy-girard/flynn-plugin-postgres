@@ -388,15 +388,19 @@ working. The old primary goes with its own resource or with the new primary,
 whichever is first. Until then every failover leaves one stopped instance with
 its volume.
 
-An old primary whose name the new one serves stays while an app uses that name.
-The URLs with the name are of the old primary's resource, and the CLI and the
-dashboard take the URLs of a destroyed resource from the app. So the destroy is
-refused with a 409. It names the app, the variables and the new primary, and for
-each variable the `flynn addons:attach` that gives the app the URL of the new
-primary. Run those, then destroy again. The deletion of the app itself is not
-refused: the controller marks the app first (`flynn-controller.deleting`). An
-older controller sets no mark: its first attempt fails with this text, and the
-next one, a few seconds later, goes through.
+An add-on stays while an app would lose the database with it. After a promote or
+a failover the add-ons of the old primary and of the new one lead to one
+instance, and the CLI and the dashboard take the URLs of a destroyed add-on from
+the apps. An app that has both keeps them, unless it still uses the name of the
+old primary. For any other app the destroy is refused with a 409. It names the
+app, the variables and the instance, and the commands that give the app the URL
+of another add-on: `flynn addons:attach`, or `flynn env:set` for a URL that you
+made yourself, for example for another database. Run those, then destroy again.
+When no command helps, the answer says to keep the add-on. The deletion of the
+app itself is not refused: the controller marks the app first
+(`flynn-controller.deleting`). An older controller sets no mark: its first
+attempt fails with this text, and the next one, a few seconds later, goes
+through.
 
 Destroying an instance also deletes the primaries that it retired in promotes,
 the ones that those retired, and what upgrades of any of them put aside

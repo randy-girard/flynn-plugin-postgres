@@ -204,8 +204,8 @@ func TestDestroyAfterAnUpgradeAndPromotesDeletesEveryApp(t *testing.T) {
 		for i, resource := range order {
 			r.deletes.worker(t, 0)
 			r.isUp(t, at.App)
-			if i == len(order)-1 {
-				r.detach()
+			if resource == "res-1" || i == len(order)-1 {
+				r.detach() // The app has only this one.
 			}
 			r.destroy(t, []*handler{r.h, r.two}[i%2], resource)
 		}
@@ -245,10 +245,10 @@ func TestDestroyWithoutTheOldPrimaryKeepsThePromotedOne(t *testing.T) {
 	}
 	r.deletes.worker(t, 0)
 	r.isUp(t, r.fol.App)
+	r.detach()
 	r.destroy(t, r.two, "res-1")
 	r.deletes.worker(t, 0)
 	r.isUp(t, r.fol.App)
-	r.detach()
 	r.destroy(t, r.h, "res-2")
 	r.wantAllGone(t, 1)
 }
@@ -476,6 +476,9 @@ func TestDestroyThatDiesLeavesNothing(t *testing.T) {
 			for at := 1; ; at++ {
 				r := removals(t, false)
 				r.promote(t, r.h, r.fol)
+				if order[0] == "res-1" {
+					r.detach() // The app has only this one.
+				}
 				ctl := &crashCtl{promoteCtl: r.ctl, at: at, after: after}
 				r.h.client = &dyingWorker{ctl, r.deletes}
 				died := crashes(func() {

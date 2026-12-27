@@ -34,6 +34,17 @@ func (r *removalRig) change(id string, f func(row *ct.Resource)) {
 	f(r.ctl.resources[slices.IndexFunc(r.ctl.resources, func(row *ct.Resource) bool { return row.ID == id })])
 }
 
+// attach is what addons:attach does with the app.
+func (r *removalRig) attach(resource, as string) {
+	shop := r.ctl.resource("res-1").Apps[0]
+	r.change(resource, func(row *ct.Resource) {
+		if !slices.Contains(row.Apps, shop) {
+			row.Apps = append(row.Apps, shop)
+		}
+	})
+	maps.Copy(r.shopEnv(), resname.MergeAttachment(r.shopEnv(), r.ctl.resource(resource).Env, as, false))
+}
+
 // failedOver is a database whose follower serves the name of the old primary. Both have
 // a resource with a URL of their own.
 func failedOver(t *testing.T) (r *removalRig, url string) {
@@ -54,6 +65,30 @@ func (r *removalRig) instances() (all []string) {
 }
 
 var attachLine = regexp.MustCompile("`flynn -a shop addons:attach (\\S+) --as (\\S+)`")
+
+// After pg:promote both add-ons are on the promoted instance. The app has only the one of
+// the old primary, and would be without the database.
+func TestAnAppKeepsItsDatabaseAfterAPromote(t *testing.T) {
+	r := removals(t, false)
+	r.change("res-2", func(row *ct.Resource) {
+		row.Env["DATABASE_URL"] = "postgres://ro:p@leader." + r.fol.App + ".discoverd:5432/db"
+	})
+	delete(r.shopEnv(), "FLYNN_POSTGRES") // No attach sets it.
+	r.promote(t, r.h, r.fol)
+	apps := r.instances()
+	rec := r.ask("res-1")
+	line := attachLine.FindStringSubmatch(rec.Body.String())
+	if rec.Code != http.StatusConflict || line == nil || !slices.Equal(r.instances(), apps) || r.marked(t, r.leader.App) {
+		t.Fatalf("%d %s, left %v of %v", rec.Code, rec.Body, r.instances(), apps)
+	}
+	r.attach(line[1], line[2])
+	r.destroy(t, r.h, "res-1")
+	r.deletes.worker(t, 1)
+	r.isUp(t, r.fol.App)
+	if url := r.shopEnv()["DATABASE_URL"]; appFromURL(url) != r.fol.App || url != r.ctl.resource("res-2").Env["DATABASE_URL"] {
+		t.Errorf("the app has %s", url)
+	}
+}
 
 // The app is on the name of the old primary, which the promoted follower serves. The
 // clients take the URLs of a destroyed resource from the app, so it stays until the app
@@ -87,7 +122,7 @@ func TestAnOldPrimaryIsKeptWhileTheAppUsesItsName(t *testing.T) {
 				t.Fatalf("the commands in %s", answer)
 			}
 			for _, line := range lines {
-				maps.Copy(r.shopEnv(), resname.MergeAttachment(r.shopEnv(), r.ctl.resource(line[1]).Env, line[2], false))
+				r.attach(line[1], line[2])
 			}
 			env := r.shopEnv()
 			if appFromURL(env["DATABASE_URL"]) != r.fol.App || env["FLYNN_POSTGRESQL_BLUE_URL"] != env["DATABASE_URL"] {
