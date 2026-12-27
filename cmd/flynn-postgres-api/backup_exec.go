@@ -157,10 +157,19 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive, owner str
 	if err != nil {
 		return err
 	}
-	if owner != "" && len(elsewhere) > 0 {
-		return fmt.Errorf("%s. The login of an app cannot move it. Create it in that schema in the source, and export again", strings.Join(elsewhere, "; "))
+	var wrong []string
+	for _, ext := range elsewhere {
+		// Every database has pg_stat_statements from the administrator, so the source
+		// cannot be changed. The load fails if a view needs it where it was.
+		if owner == "" || ext.name == "pg_stat_statements" {
+			missing = append(missing, ext.where)
+		} else {
+			wrong = append(wrong, ext.where)
+		}
 	}
-	missing = append(missing, elsewhere...)
+	if len(wrong) > 0 {
+		return fmt.Errorf("%s. The login of an app cannot move it. Create it in that schema in the source, and export again", strings.Join(wrong, "; "))
+	}
 	if err := load(ctx, connURL, database, archive, listPath); err != nil {
 		if len(missing) > 0 {
 			return fmt.Errorf("%w\n%s", err, strings.Join(missing, "\n"))
@@ -199,9 +208,11 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive, owner str
 
 const extensionSchemasSQL = `SELECT unnest(ARRAY[e.extname, n.nspname]) FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace`
 
+type movedExtension struct{ name, where string }
+
 // movedExtensions says which of exts the database has in another schema than the dump:
 // what names one with its schema then does not work.
-func movedExtensions(ctx context.Context, connURL, database string, exts []postgres.DumpExtension) ([]string, error) {
+func movedExtensions(ctx context.Context, connURL, database string, exts []postgres.DumpExtension) ([]movedExtension, error) {
 	if len(exts) == 0 {
 		return nil, nil
 	}
@@ -209,11 +220,11 @@ func movedExtensions(ctx context.Context, connURL, database string, exts []postg
 	if err != nil {
 		return nil, err
 	}
-	var moved []string
+	var moved []movedExtension
 	for i := 0; i+1 < len(rows); i += 2 {
 		for _, ext := range exts {
 			if ext.Name == rows[i] && ext.Schema != rows[i+1] {
-				moved = append(moved, fmt.Sprintf("the extension %s is in the schema %s here, and the dump has it in %s", ext.Name, rows[i+1], ext.Schema))
+				moved = append(moved, movedExtension{ext.Name, fmt.Sprintf("the extension %s is in the schema %s here, and the dump has it in %s", ext.Name, rows[i+1], ext.Schema)})
 			}
 		}
 	}

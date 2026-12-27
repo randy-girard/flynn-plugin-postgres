@@ -380,10 +380,17 @@ func TestServerExportKnowsTheExtensionsOfANewResource(t *testing.T) {
 	if err := (&appDump{}).DumpDatabase(context.Background(), src2, "db_src2", &body); err != nil {
 		t.Fatal(err)
 	}
-	err = (&appDump{}).RestoreDatabase(context.Background(), dstServer.Resource("dst2"), "db_dst2", &body)
+	function := body.Bytes()
+	err = (&appDump{}).RestoreDatabase(context.Background(), dstServer.Resource("dst2"), "db_dst2", bytes.NewReader(function))
 	if err == nil || !strings.Contains(err.Error(), "the extension pgcrypto is in the schema public here") {
 		t.Errorf("import of a function that names the schema: %v", err)
 	}
+	// pg:restore puts it in the log and goes on.
+	restored := logRestore(t)
+	if err := (execDump{}).RestoreDatabase(context.Background(), inDatabase(dstServer.Resource("dst3"), "db_dst3"), "db_dst3", bytes.NewReader(function)); err != nil || !strings.Contains(strings.Join(restored(), ""), "the extension pgcrypto is in the schema public here") {
+		t.Errorf("restore of a function that names the schema: %v, log %q", err, restored())
+	}
+	dstServer.Admin("postgres", "DROP DATABASE db_dst3")
 	dstServer.Admin("postgres", "DROP DATABASE db_dst2")
 	s.Admin("postgres", "DROP DATABASE db_src2")
 	var old bytes.Buffer
@@ -442,5 +449,25 @@ func TestServerImportNamesTheExtensionThatIsMissing(t *testing.T) {
 	err := runAppCopy(context.Background(), "import", dst, &b, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "citext") || !strings.Contains(err.Error(), "permission denied to create extension") {
 		t.Errorf("error %v", err)
+	}
+}
+
+// The login cannot move or drop the extensions of the administrator, but they go along
+// with a schema that it renames.
+func TestServerCopyOfARenamedPublicSchema(t *testing.T) {
+	s, dstServer := startServer(t), startServer(t)
+	src, dst := s.Resource("src"), dstServer.Resource("dst")
+	rename := []string{"CREATE TABLE old (id int)", "ALTER SCHEMA public RENAME TO legacy", "CREATE SCHEMA public", "CREATE TABLE new (id int)"}
+	pgtest.Exec(t, src, "CREATE DATABASE other")
+	pgtest.Exec(t, inDatabase(src, "other"), rename...)
+	logged := logAppCopy(t)
+	if err := copyResource(t, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got := pgtest.Exec(t, inDatabase(dst, "other"), "SELECT count(*) FROM legacy.old, public.new"); got != "0" {
+		t.Error(got)
+	}
+	if got := logged.String(); !strings.Contains(got, "WARNING: other: the extension pg_stat_statements ") || strings.Count(got, "WARNING: ") != 1 {
+		t.Errorf("warnings: %q", got)
 	}
 }
