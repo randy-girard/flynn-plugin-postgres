@@ -197,6 +197,19 @@ func TestDestroyByAnIDThatLeadsNowhere(t *testing.T) {
 	}
 }
 
+// The instance is gone, and its resource is left. The resource goes, and its backups with it.
+func TestDestroyOfAResourceWithoutItsInstance(t *testing.T) {
+	r := removals(t, false)
+	if _, err := r.ctl.DeleteApp(r.fol.App); err != nil {
+		t.Fatal(err)
+	}
+	asked := backupRequests(t)
+	rec := call(r.two, http.MethodDelete, "/databases?id="+r.ctl.resource("res-2").ExternalID, "")
+	if !strings.Contains(rec.Body.String(), "not found") || asked.Load() == 0 || r.marked(t, r.leader.App) {
+		t.Errorf("%d %s, asked for the backups %d times, deletes the other one %v", rec.Code, rec.Body, asked.Load(), r.marked(t, r.leader.App))
+	}
+}
+
 func (c *copycatCtl) GetApp(id string) (*ct.App, error) {
 	if c.unread != nil {
 		return nil, c.unread
