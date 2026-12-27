@@ -95,10 +95,8 @@ func DefaultDatabaseName() string {
 
 func (s *Store) uniqueApp() string {
 	return UniquePostgresApp(func(name string) bool {
-		for _, inst := range s.byID {
-			if inst != nil && inst.App == name {
-				return true
-			}
+		if inst, _ := s.known(name); inst != nil {
+			return true
 		}
 		return s.NameTaken != nil && s.NameTaken(name)
 	})

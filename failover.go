@@ -25,7 +25,7 @@ func autoFailoverFollowerLocked(s *Store, leader *Instance) *Instance {
 // ConvertDeposedToFollower turns a fenced old primary into an auto-failover
 // replica of the new primary.
 func (s *Store) ConvertDeposedToFollower(deposedID, primaryID string) (*Instance, error) {
-	s.mu.Lock()
+	s.lockCluster(&deposedID, &primaryID)
 	defer s.mu.Unlock()
 	old := s.lookupLocked(deposedID)
 	primary := s.lookupLocked(primaryID)
@@ -58,7 +58,7 @@ func (s *Store) isTargetOf(ref string, leader *Instance) bool {
 
 // SetReplicaPending records that the primary still needs an auto-failover replica.
 func (s *Store) SetReplicaPending(id string, pending bool) error {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -70,6 +70,9 @@ func (s *Store) SetReplicaPending(id string, pending bool) error {
 
 // NeedsReplica lists primaries that auto-failover promoted and still need a replica.
 func (s *Store) NeedsReplica() []*Instance {
+	for _, ref := range s.followerRefs() {
+		s.load(ref)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*Instance
@@ -176,6 +179,9 @@ func (s *Store) PlatformReplicas() []*Instance {
 
 // MissingPlatformReplica lists primaries that do not have a platform replica.
 func (s *Store) MissingPlatformReplica() []*Instance {
+	for _, ref := range s.followerRefs() {
+		s.load(ref)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*Instance

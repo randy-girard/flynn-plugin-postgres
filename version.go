@@ -49,7 +49,7 @@ func (s *Store) SetEngineVersion(idOrApp, v string) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
+	s.lock(&idOrApp)
 	defer s.mu.Unlock()
 	if inst := s.lookupLocked(idOrApp); inst != nil {
 		inst.EngineVersion = strings.TrimSpace(v)

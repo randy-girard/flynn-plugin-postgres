@@ -181,7 +181,7 @@ func (s *Store) ListTasks() []*Task {
 
 // LatestUpgrade is the newest upgrade task for a primary (id or app name).
 func (s *Store) LatestUpgrade(id string) *Task {
-	s.mu.Lock()
+	s.lock(&id)
 	leader := s.lookupLocked(id)
 	if leader == nil {
 		s.mu.Unlock()
@@ -236,7 +236,7 @@ func (s *Store) setTaskLocked(id, status, errMsg, followerID string) {
 
 // StartUpgrade runs the topology upgrade in the background.
 func (s *Store) StartUpgrade(id string, opts UpgradeOptions) (*Task, error) {
-	s.mu.Lock()
+	s.lock(&id)
 	leader := s.lookupLocked(id)
 	if leader == nil {
 		s.mu.Unlock()
@@ -342,7 +342,7 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.mu.Lock()
+	s.lock(&id)
 	leader := s.lookupLocked(id)
 	if leader == nil {
 		s.mu.Unlock()
@@ -553,6 +553,9 @@ func (s *Store) succeed(previous, next *Instance) {
 // keepFollowers makes the followers that the old primary had those of the new
 // one. Until its copy is ready each stays what it was, also a failover target.
 func (s *Store) keepFollowers(followers []*Instance, from, to *Instance) {
+	for _, old := range followers {
+		s.load(old.ID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, old := range followers {

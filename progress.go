@@ -45,7 +45,7 @@ func (s *Store) SetLiveProgress(fn LiveProgressFunc) {
 
 // Progress is the current copy/catch-up status for a follower (or ready primary).
 func (s *Store) Progress(id string) (ReplicaProgress, error) {
-	s.mu.Lock()
+	s.lock(&id)
 	inst := s.lookupLocked(id)
 	if inst != nil {
 		inst = inst.snapshot()
@@ -75,7 +75,7 @@ func (s *Store) SetBackupProgress(id string, copied, total int64) error {
 	if copied < 0 || total < 0 {
 		return fmt.Errorf("backup progress must be >= 0")
 	}
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {

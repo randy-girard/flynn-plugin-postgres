@@ -297,7 +297,7 @@ func TestInstanceFromEnv(t *testing.T) {
 	}
 }
 
-func TestLookupLockedMergesLoadMissingDuplicateApp(t *testing.T) {
+func TestLoadMissingMergesDuplicateApp(t *testing.T) {
 	s := NewStore()
 	inst, _, err := s.Provision(ProvisionRequest{App: "shop-a", Tenant: "shop-a"})
 	if err != nil {
@@ -314,11 +314,8 @@ func TestLookupLockedMergesLoadMissingDuplicateApp(t *testing.T) {
 			"POSTGRES_DB":       inst.Databases[0].Name,
 		})
 	}
-	s.mu.Lock()
-	got := s.lookupLocked("live-uuid")
-	s.mu.Unlock()
-	if got == nil || got.ID != inst.ID {
-		t.Fatalf("expected provisioned instance, got %+v", got)
+	if got, err := s.Get("live-uuid"); err != nil || got.ID != inst.ID {
+		t.Fatalf("expected provisioned instance, got %+v %v", got, err)
 	}
 	users, err := s.Users(inst.App)
 	if err != nil || len(users) != 1 || users[0].Name != "alice" {

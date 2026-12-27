@@ -243,6 +243,7 @@ type Store struct {
 	// LoadMissing loads a live instance (postgresql-concave-48291) after this
 	// process restarts. Follow looks up by app name; the in-memory map is empty.
 	LoadMissing func(idOrApp string) *Instance
+	forgets     int // how often Forget ran
 	// TenantOwns, when set, is the second opinion on a follow request when
 	// the in-memory leader does not name the requester (an instance adopted
 	// after a restart has no Tenant or Attachments). It must answer from the
@@ -338,12 +339,20 @@ func (s *Store) provision(req ProvisionRequest, trusted bool) (*Instance, map[st
 	if err := EndpointAllowed(s.providerURL); err != nil {
 		return nil, nil, err
 	}
-	s.mu.Lock()
+	if !trusted && strings.TrimSpace(req.Follow) != "" {
+		leader := s.leaderFor(req)
+		if leader == nil {
+			return nil, nil, ErrNotFound
+		}
+		req.Follow = leader.ID // The one that was checked, whatever the name means later.
+	}
+	app := s.uniqueApp()
+	s.lockCluster(&req.Follow, &req.Replaces)
 	defer s.mu.Unlock()
-	return s.provisionLocked(req, trusted)
+	return s.provisionLocked(app, req)
 }
 
-func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, map[string]string, error) {
+func (s *Store) provisionLocked(app string, req ProvisionRequest) (*Instance, map[string]string, error) {
 	s.contacts = append(s.contacts, s.providerURL)
 
 	var leader *Instance
@@ -351,17 +360,6 @@ func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, 
 		leader = s.lookupLocked(req.Follow)
 		if leader == nil {
 			return nil, nil, ErrNotFound
-		}
-		if !trusted {
-			requester := firstNonEmpty(req.Tenant, req.App)
-			if requester == "" {
-				account := strings.TrimSpace(req.OwnerAccount)
-				if account == "" || s.AccountOwns == nil || !s.AccountOwns(leader, account) {
-					return nil, nil, ErrNotFound
-				}
-			} else if !leader.visibleTo(requester) && (s.TenantOwns == nil || !s.TenantOwns(leader, requester)) {
-				return nil, nil, ErrNotFound
-			}
 		}
 		if leader.Role == RoleFollower || leader.ReadOnly {
 			return nil, nil, ErrFollowFollower
@@ -385,7 +383,7 @@ func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, 
 	inst := &Instance{
 		ID:                id,
 		Tenant:            firstNonEmpty(req.Tenant, req.App),
-		App:               s.uniqueApp(),
+		App:               app,
 		Volume:            "vol-" + id,
 		Superuser:         "su_" + id,
 		SuperuserPassword: "supw_" + newID(),
@@ -464,31 +462,133 @@ func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, 
 	return inst.snapshot(), env, nil
 }
 
+// lock takes the lock, with the instances refs in the store. It asks the controller
+// for those that are missing (LoadMissing) before: every other request waits for the
+// lock, and the controller can be slow (NEW-168). The controller also knows an instance
+// by names that the store does not have: such a ref becomes the ID in the store.
+func (s *Store) lock(refs ...*string) { s.lockLoaded(false, refs) }
+
+// lockCluster is lock for refs, for their leaders, and for the followers of them all.
+func (s *Store) lockCluster(refs ...*string) { s.lockLoaded(true, refs) }
+
+func (s *Store) lockLoaded(cluster bool, refs []*string) {
+	ids, leaders := make([]string, len(refs)), make([]string, len(refs))
+	for i, ref := range refs {
+		inst := s.load(*ref)
+		if inst == nil {
+			continue
+		}
+		ids[i] = inst.ID
+		if !cluster {
+			continue
+		}
+		followers := inst.Followers
+		if leader := s.load(inst.LeaderID); leader != nil {
+			leaders[i] = leader.ID
+			followers = append(followers, leader.Followers...)
+		}
+		for _, id := range followers {
+			s.load(id)
+		}
+	}
+	s.mu.Lock()
+	for i, ref := range refs {
+		if ids[i] != "" && s.lookupLocked(*ref) == nil {
+			*ref = ids[i]
+		}
+		if inst := s.lookupLocked(*ref); inst != nil && leaders[i] != "" && s.lookupLocked(inst.LeaderID) == nil {
+			inst.LeaderID = leaders[i]
+		}
+	}
+}
+
+// load returns a copy of the instance ref, nil when there is none. It asks the
+// controller, without the lock, for one that is not in the store, and keeps it.
+func (s *Store) load(ref string) *Instance {
+	ref = strings.TrimSpace(ref)
+	for {
+		inst, forgets := s.known(ref)
+		if inst != nil || ref == "" || s.LoadMissing == nil {
+			return inst
+		}
+		live := s.LoadMissing(ref)
+		if live == nil {
+			return nil
+		}
+		if inst := s.keep(ref, live, forgets); inst != nil {
+			return inst
+		}
+	}
+}
+
+func (s *Store) known(ref string) (inst *Instance, forgets int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inst = s.lookupLocked(ref); inst != nil {
+		inst = inst.snapshot()
+	}
+	return inst, s.forgets
+}
+
+// keep puts the instance live, which the controller has for ref, in the store. Nil
+// when the store forgot one since forgets: it can be this one, and is deleted then.
+func (s *Store) keep(ref string, live *Instance, forgets int) *Instance {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.forgets != forgets {
+		return nil
+	}
+	if inst := s.lookupLocked(ref); inst != nil {
+		return inst.snapshot() // Another request was faster.
+	}
+	if strings.TrimSpace(live.ID) == "" {
+		live.ID = firstNonEmpty(live.App, ref)
+	}
+	if inst := s.lookupLocked(live.App); inst != nil {
+		mergeLiveInstance(inst, live)
+		return inst.snapshot()
+	}
+	s.byID[live.ID] = live
+	return live.snapshot()
+}
+
+// followerRefs is what the primaries in the store call their followers.
+func (s *Store) followerRefs() (refs []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, inst := range s.byID {
+		if inst != nil && inst.Role == RolePrimary {
+			refs = append(refs, inst.Followers...)
+		}
+	}
+	return refs
+}
+
+// leaderFor returns the instance that req follows, nil when there is none or when the
+// tenant of req may not copy it. It asks the controller, so call it without the lock.
+func (s *Store) leaderFor(req ProvisionRequest) *Instance {
+	leader := s.load(req.Follow)
+	if leader == nil {
+		return nil
+	}
+	if requester := firstNonEmpty(req.Tenant, req.App); requester != "" {
+		if leader.visibleTo(requester) || s.TenantOwns != nil && s.TenantOwns(leader, requester) {
+			return leader
+		}
+		return nil
+	}
+	if account := strings.TrimSpace(req.OwnerAccount); account != "" && s.AccountOwns != nil && s.AccountOwns(leader, account) {
+		return leader
+	}
+	return nil
+}
+
 // lookupLocked finds a resource by id or by isolated app name (postgresql-concave-48291).
 func (s *Store) lookupLocked(idOrApp string) *Instance {
-	idOrApp = strings.TrimSpace(idOrApp)
-	if idOrApp == "" {
+	if idOrApp = strings.TrimSpace(idOrApp); idOrApp == "" {
 		return nil
 	}
-	if inst := s.findLocked(idOrApp); inst != nil {
-		return inst
-	}
-	if s.LoadMissing == nil {
-		return nil
-	}
-	inst := s.LoadMissing(idOrApp)
-	if inst == nil {
-		return nil
-	}
-	if strings.TrimSpace(inst.ID) == "" {
-		inst.ID = firstNonEmpty(inst.App, idOrApp)
-	}
-	if existing := s.findLocked(firstNonEmpty(inst.App, inst.ID)); existing != nil {
-		mergeLiveInstance(existing, inst)
-		return existing
-	}
-	s.byID[inst.ID] = inst
-	return inst
+	return s.findLocked(idOrApp)
 }
 
 func (s *Store) findLocked(idOrApp string) *Instance {
@@ -592,7 +692,7 @@ func (s *Store) SyncLiveRole(id string, role Role, leaderID string) {
 
 // Get returns a copy of the instance.
 func (s *Store) Get(id string) (*Instance, error) {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -740,7 +840,7 @@ func (s *Store) linkFollowerLocked(fol *Instance) {
 
 // FollowerApps is the isolated app names still replicating from id (NAME or ID).
 func (s *Store) FollowerApps(id string) []string {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -782,7 +882,7 @@ func (s *Store) FollowerApps(id string) []string {
 // the cluster (the other web job may have deprovisioned them). liveApps is
 // isolated instance names still pointing at this primary.
 func (s *Store) ReconcileFollowers(id string, liveApps []string) {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -869,6 +969,7 @@ func CanDeleteResource(inst *Instance, followerApps []string) error {
 func (s *Store) Forget(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.forgets++
 	inst := s.findLocked(id)
 	if inst == nil {
 		return
@@ -884,7 +985,7 @@ func (s *Store) Forget(id string) {
 
 // Info is pg:info for one resource.
 func (s *Store) Info(id string) (Info, error) {
-	s.mu.Lock()
+	s.lockCluster(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -927,7 +1028,7 @@ func (s *Store) AddDatabase(id, name string) error {
 	if err := ValidDatabaseName(name); err != nil {
 		return err
 	}
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -964,7 +1065,7 @@ func (s *Store) AddUser(id, name, password, database string) error {
 			return err
 		}
 	}
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -989,7 +1090,7 @@ func (s *Store) DropUser(id, name string) error {
 	if err := ValidUserName(name); err != nil {
 		return err
 	}
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -1023,7 +1124,7 @@ func (s *Store) DropUser(id, name string) error {
 
 // Users returns roles stored on this instance. Superuser is not included.
 func (s *Store) Users(id string) ([]User, error) {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -1034,7 +1135,7 @@ func (s *Store) Users(id string) ([]User, error) {
 
 // Databases returns database names stored on this instance.
 func (s *Store) Databases(id string) ([]Database, error) {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -1130,7 +1231,7 @@ func (s *Store) PromoteKeepingService(id string) (*PromoteResult, error) {
 }
 
 func (s *Store) promote(id string, keepService, retire bool) (*PromoteResult, error) {
-	s.mu.Lock()
+	s.lockCluster(&id)
 	defer s.mu.Unlock()
 	fol := s.lookupLocked(id)
 	if fol == nil {
@@ -1184,7 +1285,7 @@ func (s *Store) promote(id string, keepService, retire bool) (*PromoteResult, er
 
 // Unfollow stops replication and leaves a standalone writable copy.
 func (s *Store) Unfollow(id string) (*Instance, error) {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	fol := s.lookupLocked(id)
 	if fol == nil {
@@ -1246,7 +1347,7 @@ func (s *Store) Detach(id, app string) error {
 
 // EnvForApp is the single *_URL injected into app, or an empty map.
 func (s *Store) EnvForApp(id, app string) (map[string]string, error) {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -1729,7 +1830,7 @@ func (s *Store) followerReaderLocked(name string) bool {
 
 // SetAppPassword records the password of the instance's app role.
 func (s *Store) SetAppPassword(id, password string) error {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
@@ -1742,7 +1843,7 @@ func (s *Store) SetAppPassword(id, password string) error {
 // SetReaderLogin records a follower's own read-only login (NEW-52: a
 // follower made before NEW-06 gets one at maintenance). Empty values clear it.
 func (s *Store) SetReaderLogin(id, user, password string) error {
-	s.mu.Lock()
+	s.lock(&id)
 	defer s.mu.Unlock()
 	inst := s.lookupLocked(id)
 	if inst == nil {
