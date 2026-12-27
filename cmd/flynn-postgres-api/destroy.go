@@ -40,6 +40,9 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 			continue
 		}
 		to, err := h.instanceToRemove(app)
+		if errors.Is(err, pluginkit.ErrNoInstance) && d.Instance() != "" && app != d.Instance() {
+			continue // The resource left that name before a tenant took it.
+		}
 		if err != nil && !errors.Is(err, postgres.ErrNotFound) {
 			return false, err
 		}

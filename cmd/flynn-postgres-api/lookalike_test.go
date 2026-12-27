@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
+	"github.com/randy-girard/flynn/pkg/pluginkit/pluginkittest"
 )
 
 // lookalikeCtl has an instance and the app of a tenant that is named and
@@ -261,6 +263,39 @@ func TestDestroyWithoutTheMark(t *testing.T) {
 		}
 		if dropped || len(ctl.wrote()) != 0 {
 			t.Errorf("%s: backups dropped %v, writes %v", name, dropped, ctl.wrote())
+		}
+	}
+}
+
+// movedCtl has a resource that was made on postgresql-evil-33333. A failover moved it to
+// on, the old instance was destroyed, and a tenant took its name.
+type movedCtl struct {
+	*lookalikeCtl
+	on string
+}
+
+func (c *movedCtl) ResourceList(string) ([]*ct.Resource, error) {
+	return []*ct.Resource{{ID: "r", ExternalID: "/databases/postgresql-evil-33333", Env: map[string]string{"FLYNN_POSTGRES": c.on}}}, nil
+}
+
+func TestDestroyOfAMovedResourceWhoseFirstNameIsTaken(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		for on, want := range map[string][]string{
+			"postgresql-plateau-91572": {"metadata of postgresql-plateau-91572", "delete own"},
+			"postgresql-evil-33333":    nil,
+			"":                         nil, // Nothing says where it is.
+		} {
+			ctl := newLookalikeCtl()
+			h := &handler{store: postgres.NewStore(), client: &movedCtl{ctl, on}, imageID: "img"}
+			(&promoteRig{records: &fakerecords.Records{}, discoverd: &pluginkittest.Discoverd{}}).connect(h, "10.0.0.1:3000")
+			if known {
+				h.store.Adopt(&postgres.Instance{ID: "gone", App: "postgresql-evil-33333", Role: postgres.RolePrimary})
+			}
+			w := httptest.NewRecorder()
+			h.deprovision(w, httptest.NewRequest("DELETE", "/databases?id=/databases/postgresql-evil-33333", nil), nil)
+			if wrote := ctl.wrote(); (w.Code == 200) != (want != nil) || !slices.Equal(wrote, want) {
+				t.Errorf("on %q, in the store %v: %d %s, writes %v", on, known, w.Code, w.Body, wrote)
+			}
 		}
 	}
 }

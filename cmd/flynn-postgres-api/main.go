@@ -331,6 +331,13 @@ func (h *handler) deprovision(w http.ResponseWriter, r *http.Request, _ httprout
 		// Its app is gone already. Its login on the leader may not be.
 		inst, err = known, nil
 	}
+	if errors.Is(err, pluginkit.ErrNoInstance) {
+		// After a failover the resource is on another instance, and a tenant can have
+		// taken the name of its first one. destroyResource refuses when it is on that app.
+		if d, derr := h.destroyOf(id); derr == nil && d.Instance() != "" {
+			err = nil
+		}
+	}
 	found := false
 	if err == nil {
 		found, err = h.destroyResource(id, inst)
