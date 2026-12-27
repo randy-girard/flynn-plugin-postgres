@@ -629,6 +629,7 @@ func TestAReplacementInItsPlaceHasNoNote(t *testing.T) {
 			atMove = app.Meta[copyMeta]
 		}
 	}
+	rig.notesOf()
 	if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
 		t.Fatal(err)
 	}

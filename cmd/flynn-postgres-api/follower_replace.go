@@ -293,7 +293,7 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 	}
 	if err == nil {
 		// It goes on, and keeps its release.
-		if err := h.setAppMeta(nf.App, copyMeta, ""); err != nil {
+		if err := h.dropNote(nf); err != nil {
 			return err // The next try goes on from here too.
 		}
 		if err := check(); err != nil {

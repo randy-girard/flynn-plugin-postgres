@@ -169,6 +169,19 @@ func (h *handler) noteAgainLocked(inst *postgres.Instance) {
 	}
 }
 
+// dropNote removes the note of nf, which is to have the place of another instance.
+func (h *handler) dropNote(nf *postgres.Instance) error {
+	if !h.live() {
+		return nil
+	}
+	_, release, err := h.claim(nf.App)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return h.setAppMeta(nf.App, copyMeta, "")
+}
+
 // neverServed is true for an instance whose first copy has not ended, or that is gone.
 func (h *handler) neverServed(app string) bool {
 	jobs, err := h.listAppJobs(app)
