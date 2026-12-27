@@ -728,7 +728,7 @@ fi
 
 // seedStart runs the part of start.sh that fills the data directory, with dir for /data. The
 // primary has the database 77. breaks is more of the script of pg_basebackup, which has written
-// PG_VERSION by then and writes global/pg_control last.
+// PG_VERSION by then. It writes global/pg_control late, and backup_manifest last.
 func seedStart(t *testing.T, dir, role, reseed, breaks string) (string, error) {
 	t.Helper()
 	src := string(mustRead(t, "start.sh"))
@@ -747,16 +747,17 @@ func seedStart(t *testing.T, dir, role, reseed, breaks string) (string, error) {
 [ -z "$(ls -A "$2" 2>/dev/null)" ] || { echo "directory $2 exists but is not empty" >&2; exit 1; }
 mkdir -p "$2/global" "$2/base"; echo 16 > "$2/PG_VERSION"; echo new > "$2/base/1"; echo yes > "$2/.flynn-bootstrapped"
 ` + breaks + `
-echo 77 > "$2/global/pg_control"; echo > "$2/standby.signal"; echo 0 > "${0%/*}/ended"`,
-		"mv": killAt + `exec /bin/mv "$@"`,
-		"rm": killAt + `exec /bin/rm "$@"`,
+echo 77 > "$2/global/pg_control"; echo > "$2/standby.signal"; echo {} > "$2/backup_manifest"; echo 0 > "${0%/*}/ended"`,
+		"find": `[ -z "$FIND_DIES" ] || { /bin/rm -rf "$1/.flynn-copy/base"; kill -9 $PPID; exit 1; }; exec /usr/bin/find "$@"`,
+		"mv":   killAt + `exec /bin/mv "$@"`,
+		"rm":   killAt + `exec /bin/rm "$@"`,
 	} {
 		if err := os.WriteFile(bin+"/"+file, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	cmd := exec.Command("bash", "-c", "set -euo pipefail\nas_postgres() { \"$@\"; }\nchown() { :; }\nsleep() { echo waits; exit 9; }\n"+part)
-	cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "PG_BIN=" + bin, "PRIMARY_AWAY=" + os.Getenv("PRIMARY_AWAY"), "KILL_AT=" + os.Getenv("KILL_AT"), "FLYNN_POSTGRES_ROLE=" + role, "FLYNN_POSTGRES_RESEED=" + reseed, "FLYNN_POSTGRES_PRIMARY_URL=postgres://app@leader.pg-x.discoverd:5432/db_x"}
+	cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "PG_BIN=" + bin, "PRIMARY_AWAY=" + os.Getenv("PRIMARY_AWAY"), "KILL_AT=" + os.Getenv("KILL_AT"), "FIND_DIES=" + os.Getenv("FIND_DIES"), "FLYNN_POSTGRES_ROLE=" + role, "FLYNN_POSTGRES_RESEED=" + reseed, "FLYNN_POSTGRES_PRIMARY_URL=postgres://app@leader.pg-x.discoverd:5432/db_x"}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -838,7 +839,7 @@ func fileIs(dir, name string) string {
 }
 
 // The primary is lost in the event that kills the job, so the copy is the only one. No start
-// may delete it, and one that is known to be whole has to serve.
+// may delete it, and each one has to serve.
 func TestStartScriptKeepsAWholeCopyWhileThePrimaryIsAway(t *testing.T) {
 	for _, reseed := range []string{"", "r1"} {
 		for step := 1; ; step++ {
@@ -862,19 +863,6 @@ func TestStartScriptKeepsAWholeCopyWhileThePrimaryIsAway(t *testing.T) {
 			t.Setenv("PRIMARY_AWAY", "1")
 			for _, role := range []string{"follower", "primary"} {
 				out, err := seedStart(t, dir, role, reseed, "")
-				if fileIs(dir, ".flynn-copy/PG_VERSION") != "" && role == "follower" {
-					// Nobody knows whether it was whole.
-					if err == nil || !strings.Contains(out, "waits") || fileIs(dir, ".flynn-copy/base/1") != "new" {
-						t.Errorf("reseed %q, killed before step %d: %v: %s", reseed, step, err, out)
-					}
-					if step > 1 {
-						t.Errorf("step %d, and it is not known to be whole: %s", step, first)
-					}
-					continue
-				}
-				if fileIs(dir, ".flynn-copy/PG_VERSION") != "" {
-					continue
-				}
 				if err != nil || fileIs(dir, "base/1") != "new" || fileIs(dir, "PG_VERSION") != "16" || fileIs(dir, "global/pg_control") != "77" || fileIs(dir, ".flynn-reseed") != reseed {
 					t.Errorf("reseed %q, killed before step %d, as %s: %v: %s", reseed, step, role, err, out)
 				}
@@ -885,6 +873,35 @@ func TestStartScriptKeepsAWholeCopyWhileThePrimaryIsAway(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// pg_basebackup can be killed after its last file, before start.sh has noted anything.
+func TestStartScriptTakesACopyWithItsManifest(t *testing.T) {
+	copied := []string{".flynn-copy/PG_VERSION", "16", ".flynn-copy/global/pg_control", "77", ".flynn-copy/base/1", "mine", ".flynn-copy/backup_manifest", "{}"}
+	for _, reseed := range []string{"", "r1"} {
+		for _, away := range []string{"", "1"} {
+			dir := t.TempDir()
+			writeFiles(t, dir, copied...)
+			t.Setenv("PRIMARY_AWAY", away)
+			for range 2 {
+				if out, err := seedStart(t, dir, "follower", reseed, ""); err != nil || fileIs(dir, "base/1") != "mine" || fileIs(dir, ".flynn-reseed") != reseed {
+					t.Errorf("reseed %q, away %q: %v, copied for %q: %s", reseed, away, err, fileIs(dir, ".flynn-reseed"), out)
+				}
+			}
+		}
+	}
+	// A job that is killed while it deletes one leaves no manifest.
+	dir := t.TempDir()
+	writeFiles(t, dir, append([]string{"PG_VERSION", "16", "base/1", "half"}, copied...)...)
+	t.Setenv("PRIMARY_AWAY", "")
+	t.Setenv("FIND_DIES", "1")
+	if out, err := seedStart(t, dir, "follower", "", ""); err == nil {
+		t.Fatalf("it was not killed: %s", out)
+	}
+	t.Setenv("FIND_DIES", "")
+	if out, err := seedStart(t, dir, "follower", "", ""); err != nil || fileIs(dir, "base/1") != "new" {
+		t.Errorf("%v, base/1 %q: %s", err, fileIs(dir, "base/1"), out)
 	}
 }
 

@@ -60,10 +60,12 @@ same_database() {
 # copy_primary makes the data directory $2 a copy of the primary at $1, for the
 # value $3 of FLYNN_POSTGRES_RESEED. It deletes what is there, so the primary has
 # to have answered. The job can be killed at any point: .flynn-copy can be a part
-# of a copy, .flynn-copied is a whole one, and PG_VERSION comes last.
+# of a copy until it has a backup_manifest, .flynn-copied is a whole one, and PG_VERSION
+# comes last.
 copy_primary() {
   local dir="$2" copy="$2/.flynn-copy"
-  rm -f "${dir}/PG_VERSION"
+  # First what makes a database, or a copy, look whole.
+  rm -f "${dir}/PG_VERSION" "${copy}/backup_manifest"
   find "${dir}" -mindepth 1 -delete
   follower_basebackup "$1" "${copy}"
   if [[ -n "$3" ]]; then
@@ -102,6 +104,15 @@ primary_url="${FLYNN_POSTGRES_PRIMARY_URL:-${POSTGRES_PRIMARY_URL:-}}"
 reseed="${FLYNN_POSTGRES_RESEED:-}"
 if [[ "${FLYNN_POSTGRES_ROLE:-}" != "follower" || -z "${primary_url}" ]]; then
   reseed=""
+fi
+# pg_basebackup writes backup_manifest when all other files are on the disk. A copy with it is
+# whole, also when the job was killed before this script had renamed it. It never ran, so it
+# is right for each value of FLYNN_POSTGRES_RESEED.
+if [[ ! -s /data/PG_VERSION && ! -e /data/.flynn-copied && -s /data/.flynn-copy/backup_manifest ]]; then
+  if [[ -n "${reseed}" ]]; then
+    echo "${reseed}" > /data/.flynn-copy/.flynn-reseed
+  fi
+  mv /data/.flynn-copy /data/.flynn-copied
 fi
 if [[ ! -s /data/PG_VERSION && -s /data/.flynn-copied/PG_VERSION ]]; then
   echo "the copy of the primary is whole: move it to its place"
