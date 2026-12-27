@@ -666,7 +666,7 @@ func TestRemoveWaitsForAHalfFailover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.h.removeInstance(r.leader, d, nil, false); err == nil || !strings.Contains(err.Error(), "is not finished") || r.marked(t, r.leader.App) || r.marked(t, r.fol.App) {
+	if _, err := r.h.removeInstance(r.leader, d, false); err == nil || !strings.Contains(err.Error(), "is not finished") || r.marked(t, r.leader.App) || r.marked(t, r.fol.App) {
 		t.Fatalf("%v; deletes the old one %v, the new one %v", err, r.marked(t, r.leader.App), r.marked(t, r.fol.App))
 	}
 }

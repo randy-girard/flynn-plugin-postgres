@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
@@ -53,24 +52,19 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 		}
 		targets = append(targets, to)
 	}
-	// Before the first one goes, because the backups go with it.
+	// Before the first one goes: the resource stays with all of them or with none.
 	for _, inst := range targets {
 		if err := h.usedElsewhere(inst, at, d); err != nil {
 			return false, err
 		}
 	}
-	backups := sync.OnceFunc(func() {
-		if h.live() {
-			h.deleteResourceBackups(id, name)
-		}
-	})
 	var kept []*postgres.Instance
 	for _, inst := range targets {
 		if inst == nil {
 			continue
 		}
 		found = true
-		keep, err := h.removeInstance(inst, d, backups, false)
+		keep, err := h.removeInstance(inst, d, false)
 		if err != nil {
 			return true, err
 		}
@@ -81,12 +75,12 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 	// Noted last: when a step before this fails, the controller keeps the
 	// resource, and the instance must stay for it.
 	for _, inst := range kept {
-		if _, err := h.removeInstance(inst, d, backups, true); err != nil {
+		if _, err := h.removeInstance(inst, d, true); err != nil {
 			return true, err
 		}
 	}
-	if found || d.Instance() != "" {
-		backups() // The controller can drop the resource.
+	if h.live() && (found || d.Instance() != "") {
+		h.deleteResourceBackups(id, name) // The controller can drop the resource.
 	}
 	return found, nil
 }
@@ -215,8 +209,8 @@ func (h *handler) keepInstance(inst *postgres.Instance, at pluginkit.Places, d *
 // replica, and the primaries that it replaced. It refuses while another follower
 // needs inst. d is the resource whose destroy takes inst with it, unless another
 // one needs inst (keep); nil for a removal of the replica inst itself. note is
-// for keepInstance. backups drops the resource's backups.
-func (h *handler) removeInstance(inst *postgres.Instance, d *pluginkit.Destroy, backups func(), note bool) (keep bool, err error) {
+// for keepInstance.
+func (h *handler) removeInstance(inst *postgres.Instance, d *pluginkit.Destroy, note bool) (keep bool, err error) {
 	check, release, err := h.claimRemoval(inst)
 	if err != nil {
 		return false, err
@@ -280,9 +274,6 @@ func (h *handler) removeInstance(inst *postgres.Instance, d *pluginkit.Destroy, 
 		if err := h.deleteInstanceApps(append(append(aside, own...), inst.App)...); err != nil {
 			return false, err
 		}
-	}
-	if backups != nil {
-		backups()
 	}
 	for _, name := range own {
 		h.store.Forget(name)

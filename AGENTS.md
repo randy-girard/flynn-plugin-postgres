@@ -24,9 +24,9 @@ that the controller needs. More than one resource can need an instance after a
 promote or failover: a DELETE goes through `destroyResource`, which asks
 `pluginkit.AddOns` whether the instance goes too, and refuses (`Destroy.InUse`,
 409) while an app needs a URL of the resource. Before the first instance goes,
-`usedElsewhere` refuses (`Destroy.UsedElsewhere`, 409) while an app that is not
-attached names one of them: the controller would refuse that deletion later, after
-the backups are gone. Every app that goes is marked
+`usedElsewhere` refuses (`Destroy.UsedElsewhere`, 409) while an app keeps a variable
+that names one of them: the controller would refuse that deletion later. The backups
+go last, after every instance. Every app that goes is marked
 by `deleteInstanceApps`, so that the other process does not use it.
 Tenant resource env never carries `FLYNN_POSTGRES_PRIMARY_URL`.
 No in-place resize: pg:upgrade follows, waits, then promotes.

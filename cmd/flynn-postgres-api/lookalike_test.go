@@ -242,7 +242,7 @@ func TestDestroyWithoutTheMark(t *testing.T) {
 	for name, known := range map[string]bool{"in the store": true, "not in the store": false} {
 		ctl := newLookalikeCtl()
 		h := &handler{store: postgres.NewStore(), client: ctl}
-		dropped := false
+		asked := backupRequests(t)
 		inst := &postgres.Instance{ID: "e", App: "postgresql-evil-33333", Role: postgres.RolePrimary}
 		if known {
 			inst = h.store.Adopt(inst)
@@ -252,7 +252,7 @@ func TestDestroyWithoutTheMark(t *testing.T) {
 		if w.Code != 400 || !strings.Contains(w.Body.String(), "flynn-system-app=true") {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
 		}
-		if _, err := h.removeInstance(inst, nil, func() { dropped = true }, false); !errors.Is(err, pluginkit.ErrNoInstance) {
+		if _, err := h.removeInstance(inst, nil, false); !errors.Is(err, pluginkit.ErrNoInstance) {
 			t.Errorf("%s: a removal says %v", name, err)
 		}
 		if cur := h.store.Known("postgresql-evil-33333"); cur != nil && cur.Role != postgres.RolePrimary {
@@ -261,8 +261,8 @@ func TestDestroyWithoutTheMark(t *testing.T) {
 		if _, err := h.keepInstance(inst, nil, &pluginkit.Destroy{}, true); !errors.Is(err, pluginkit.ErrNoInstance) || errors.Is(err, errControllerUnavailable) {
 			t.Errorf("%s: a note says %v", name, err)
 		}
-		if dropped || len(ctl.wrote()) != 0 {
-			t.Errorf("%s: backups dropped %v, writes %v", name, dropped, ctl.wrote())
+		if asked.Load() != 0 || len(ctl.wrote()) != 0 {
+			t.Errorf("%s: asked for the backups %d times, writes %v", name, asked.Load(), ctl.wrote())
 		}
 	}
 }

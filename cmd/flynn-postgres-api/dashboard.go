@@ -1543,7 +1543,7 @@ func (h *handler) removeFollower(id string) error {
 	if err != nil {
 		return err
 	}
-	_, err = h.removeInstance(inst, nil, nil, false)
+	_, err = h.removeInstance(inst, nil, false)
 	return err
 }
 
