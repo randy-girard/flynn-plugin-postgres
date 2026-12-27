@@ -56,7 +56,7 @@ func (execDump) DumpDatabase(ctx context.Context, connURL, database string, w io
 func (execDump) RestoreDatabase(ctx context.Context, connURL, database string, r io.Reader) error {
 	created, err := ensureDatabase(ctx, connURL, database)
 	if err == nil {
-		err = restoreArchive(ctx, connURL, database, r)
+		err = restoreArchive(ctx, connURL, database, r, restoreData)
 	}
 	return restoreFailed(database, created, err)
 }
@@ -67,7 +67,7 @@ func ensureDatabase(ctx context.Context, connURL, database string) (created bool
 	if err != nil {
 		return false, err
 	}
-	stmts, err := postgres.CreateDatabaseSQL(database)
+	stmts, err := postgres.RecreateDatabaseSQL(database)
 	if err != nil {
 		return false, err
 	}
@@ -96,8 +96,9 @@ func ensureDatabase(ctx context.Context, connURL, database string) (created bool
 // entries, which the instance login cannot drop or comment on. The dump is
 // read more than once (TOC, then data), so it has to be a file. Skipped
 // extensions are created IF NOT EXISTS first; one the login may not create is
-// left to fail the restore if anything needs it.
-func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) error {
+// left to fail the restore if anything needs it. load runs pg_restore with the
+// entries in the file list: restoreData, or loadData for an empty database.
+func restoreArchive(ctx context.Context, connURL, database string, r io.Reader, load func(ctx context.Context, connURL, database, archive, list string) error) error {
 	dir, err := os.MkdirTemp("", "flynn-postgres-restore-")
 	if err != nil {
 		return err
@@ -127,7 +128,7 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader) 
 		}
 		_ = runPG(ctx, create, nil, io.Discard)
 	}
-	if err := restoreData(ctx, connURL, database, archive, listPath); err != nil {
+	if err := load(ctx, connURL, database, archive, listPath); err != nil {
 		return err
 	}
 	// The data is in place. A privilege that the server refuses does not fail the

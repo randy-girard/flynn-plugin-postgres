@@ -403,6 +403,36 @@
         "scope": "app"
       },
       {
+        "name": "export",
+        "args": [
+          "/bin/flynn-postgres-api",
+          "task",
+          "export",
+          "${resource}"
+        ],
+        "env": {
+          "DATABASE_URL": "${app.DATABASE_URL}"
+        },
+        "stdout_file": "<file>",
+        "scope": "app"
+      },
+      {
+        "name": "import",
+        "args": [
+          "/bin/flynn-postgres-api",
+          "task",
+          "import",
+          "${resource}"
+        ],
+        "env": {
+          "DATABASE_URL": "${app.DATABASE_URL}",
+          "TMPDIR": "/data"
+        },
+        "stdin_file": "<file>",
+        "data": true,
+        "scope": "app"
+      },
+      {
         "name": "psql",
         "args": [
           "psql",

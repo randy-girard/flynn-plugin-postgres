@@ -771,6 +771,29 @@ the login may not create fails the restore only if a restored object needs it.
 The restore spools the dump to a temporary file, because it reads the table of
 contents before the data.
 
+### Postgres in an app export
+
+`flynn apps:export` includes a Postgres resource with every database in it, and
+`flynn apps:import` loads them into the new resource of the new app. Flynn runs the
+actions `export` and `import` of `flynn-plugin.json` for this. They are not
+commands of `flynn pg`.
+
+- Both run in a job of the app with the login in the app's URL, and call no route
+  of the plugin's API. A database or a table that this login cannot read fails the
+  export with the name of the database. The login of a follower reads only what was
+  granted to it.
+- The database in the URL is loaded into the one in the new URL. The others keep
+  their names. The export fails for a database whose name is not letters, digits
+  and underscores.
+- The import waits up to 10 minutes for the new instance. It refuses a database
+  that has a table, a type, a function or a schema of its own, and checks all of them
+  before it loads the first.
+- Users and their passwords are not in the export. The app's login owns everything
+  in the copy, and a `GRANT` to a user that is not there is skipped.
+- The new instance has the default runtime. An app job cannot read the free disk
+  space of the instance, so an import that is too large fills the volume, and
+  postgres stops. Then delete the new app and its resource.
+
 ### Plugin CLI jobs and tenants
 
 `flynn-plugin.json` sets `cli.job_token`. `flynn pg:info`, `pg:create`,

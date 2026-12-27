@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -71,6 +72,8 @@ func runPluginTask(args []string) error {
 		return runWaitTask(strings.TrimSpace(args[1]))
 	case "dump", "backups", "restore":
 		return runBackupTask(args)
+	case "export", "import":
+		return runAppCopy(context.Background(), args[0], os.Getenv("DATABASE_URL"), os.Stdin, os.Stdout)
 	case "promote", "unfollow":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: flynn-postgres-api task %s <resource> [--force]", args[0])

@@ -83,8 +83,8 @@ func TestRestoreDatabaseRevokesPublicConnect(t *testing.T) {
 			if args[0] == "pg_restore" && !sawRevoke {
 				t.Fatalf("pg_restore ran before PUBLIC CONNECT was revoked: %q", ran)
 			}
-			if args[0] == "psql" && strings.Contains(joined, "REVOKE CONNECT ON DATABASE shop FROM PUBLIC") &&
-				strings.Contains(joined, "GRANT CONNECT ON DATABASE shop TO CURRENT_USER") {
+			if args[0] == "psql" && strings.Contains(joined, "REVOKE CONNECT ON DATABASE \"shop\" FROM PUBLIC") &&
+				strings.Contains(joined, "GRANT CONNECT ON DATABASE \"shop\" TO CURRENT_USER") {
 				sawRevoke = true
 			}
 		}

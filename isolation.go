@@ -83,11 +83,24 @@ func CreateDatabaseSQL(name string) ([]string, error) {
 	if err := ValidDatabaseName(name); err != nil {
 		return nil, err
 	}
+	return createDatabaseSQL(name), nil
+}
+
+// RecreateDatabaseSQL is CreateDatabaseSQL for a name that a server has: it keeps
+// the capital letters, which postgres makes small without the quotes.
+func RecreateDatabaseSQL(name string) ([]string, error) {
+	if err := ValidDatabaseName(name); err != nil {
+		return nil, err
+	}
+	return createDatabaseSQL(`"` + name + `"`), nil
+}
+
+func createDatabaseSQL(ident string) []string {
 	return []string{
-		"CREATE DATABASE " + name,
-		"REVOKE CONNECT ON DATABASE " + name + " FROM PUBLIC",
-		"GRANT CONNECT ON DATABASE " + name + " TO CURRENT_USER",
-	}, nil
+		"CREATE DATABASE " + ident,
+		"REVOKE CONNECT ON DATABASE " + ident + " FROM PUBLIC",
+		"GRANT CONNECT ON DATABASE " + ident + " TO CURRENT_USER",
+	}
 }
 
 // ValidUserName is a CREATE ROLE name: letters, digits, underscore.

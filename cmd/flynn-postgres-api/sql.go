@@ -65,7 +65,7 @@ var runRestore = func(ctx context.Context, connURL string, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	return restoreFailed(db, false, restoreArchive(ctx, connURL, db, r))
+	return restoreFailed(db, false, restoreArchive(ctx, connURL, db, r, restoreData))
 }
 
 func createDatabaseOnInstance(inst *postgres.Instance, name string) error {
