@@ -149,10 +149,15 @@ const followerCutOff = 10 * time.Minute
 // cutFollowers is since when each follower that has no connection is seen without one.
 type cutFollowers struct {
 	mu    sync.Mutex
-	since map[string]time.Time
+	since map[string]cutFollower
 	// follows is how far a follower with a note of noteAhead was when it was connected at the
 	// last look.
 	follows map[string]followed
+}
+
+type cutFollower struct {
+	since, seen time.Time
+	replayed    int64
 }
 
 type followed struct {
@@ -178,23 +183,29 @@ func (c *cutFollowers) goesOn(app string, replayed int64, now time.Time) bool {
 		c.follows = map[string]followed{}
 	}
 	c.follows[app] = followed{now, replayed}
-	return ok && now.Sub(was.at) < followedGap && replayed > was.replayed
+	return ok && now.Sub(was.at) < lookGap && replayed > was.replayed
 }
 
-const followedGap = time.Minute
+// lookGap is how long two looks can be apart that belong together.
+const lookGap = 5 * time.Minute
 
-// see notes that app has no connection, and returns for how long.
-func (c *cutFollowers) see(app string, now time.Time) time.Duration {
+// see notes that app has no connection, and returns for how long. It starts anew when app
+// has replayed more: after a restart it first replays the WAL on its own volume. So it does
+// when this process did not look, because another one had the lease.
+func (c *cutFollowers) see(app string, replayed int64, now time.Time) time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.follows, app)
 	if c.since == nil {
-		c.since = map[string]time.Time{}
+		c.since = map[string]cutFollower{}
 	}
-	if _, ok := c.since[app]; !ok {
-		c.since[app] = now
+	cut, ok := c.since[app]
+	if !ok || cut.replayed != replayed || now.Sub(cut.seen) > lookGap {
+		cut = cutFollower{since: now, replayed: replayed}
 	}
-	return now.Sub(c.since[app])
+	cut.seen = now
+	c.since[app] = cut
+	return now.Sub(cut.since)
 }
 
 // Waits between two tries to replace the same follower. A try copies the whole
@@ -607,9 +618,10 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead boo
 		return
 	}
 	primary, err := h.store.Get(fol.LeaderID)
+	var has *serverData
 	if recovering && err == nil && primary != nil {
 		// Before the reasons to wait: the primary writes on meanwhile.
-		h.noteAhead(fol, primary)
+		has = h.noteAhead(fol, primary)
 	}
 	if h.skipFollowerReplace(fol) != "" {
 		h.cut.over(fol.App)
@@ -619,11 +631,11 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead boo
 		return
 	}
 	if recovering {
-		if h.answers(primary) != nil {
+		if has == nil {
 			h.cut.over(fol.App)
 			return
 		}
-		if h.cut.see(fol.App, h.now()) < followerCutOff {
+		if h.cut.see(fol.App, has.replayed, h.now()) < followerCutOff {
 			return
 		}
 	}

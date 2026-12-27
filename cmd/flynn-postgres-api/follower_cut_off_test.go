@@ -72,12 +72,13 @@ func TestAFollowerThatConnectsAgainStays(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newCutOffRig(t)
-			for range 3 {
+			for _, d := range []time.Duration{followerCutOff + autoFailoverTick, 2 * autoFailoverTick, 2 * autoFailoverTick} {
 				r.watch(followerCutOff - 2*autoFailoverTick)
 				tc.off(r)
-				r.watch(followerCutOff + autoFailoverTick)
+				r.watch(d)
 				tc.on(r)
 			}
+			r.watch(followerCutOff - 2*autoFailoverTick)
 			if len(r.ctl.created) != 0 {
 				t.Errorf("replaced: %v", r.ctl.created)
 			}
@@ -131,5 +132,34 @@ func TestAReplicaThatIsCutOffDoesNotProtect(t *testing.T) {
 	r.node(r.fol.App).recovery = false
 	if r.h.followerStreaming(r.fol) {
 		t.Error("it is no standby")
+	}
+}
+
+// Another process had the lease for an hour, and the follower was connected then. The time
+// before that does not count.
+func TestTheTimeThatNobodyLookedDoesNotCount(t *testing.T) {
+	r := newCutOffRig(t)
+	r.watch(autoFailoverTick)
+	r.now = r.now.Add(time.Hour)
+	r.watch(followerCutOff - autoFailoverTick)
+	r.stays("cut off for less than 10 minutes")
+	r.watch(3 * autoFailoverTick)
+	if len(r.ctl.created) != 1 {
+		t.Errorf("created %v, want one replacement", r.ctl.created)
+	}
+}
+
+// After a restart it replays the WAL on its own volume, and connects only after that.
+func TestAFollowerThatReplaysItsOwnWALStays(t *testing.T) {
+	r := newCutOffRig(t)
+	n := r.node(r.fol.App)
+	for range 6 {
+		r.watch(followerCutOff / 2)
+		n.replay += 10
+	}
+	r.stays("it goes on")
+	r.watch(followerCutOff + 2*autoFailoverTick)
+	if len(r.ctl.created) != 1 {
+		t.Errorf("created %v, want one replacement", r.ctl.created)
 	}
 }

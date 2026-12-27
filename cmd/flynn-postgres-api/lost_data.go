@@ -427,23 +427,25 @@ func (h *handler) wasAhead(fol *postgres.Instance, had serverData) (bool, error)
 }
 
 // noteAhead notes that fol, which has no connection, has more than primary. One that has more
-// than the follower that was promoted lost it with the failover, and gets no note.
-func (h *handler) noteAhead(fol, primary *postgres.Instance) {
+// than the follower that was promoted lost it with the failover, and gets no note. It returns
+// what fol has, nil when fol cannot be read or primary does not run.
+func (h *handler) noteAhead(fol, primary *postgres.Instance) *serverData {
 	if h.answers(primary) != nil {
-		return // Its host can be lost, and this waits for 5 s only.
+		return nil // Its host can be lost, and this waits for 5 s only.
 	}
 	// The follower first, as in lostData.
 	had, err := readData(fol)
 	if err != nil {
-		return
+		return nil
 	}
 	now, err := readPrimaryData(primary)
 	if err != nil || now.has(had) || now.timeline > had.timeline {
-		return
+		return &had
 	}
 	if ahead, err := h.wasAhead(fol, had); err == nil && !ahead {
 		h.setAhead(fol, had.system)
 	}
+	return &had
 }
 
 // setAhead does nothing when another change has the lock of fol, or when the controller does

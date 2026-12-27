@@ -339,7 +339,8 @@ no running job, or one whose job is younger than two minutes, is never
 replaced as broken. A follower that was away while the primary wrote more than it
 keeps for followers (1 GB of WAL) can never go on: it answers reads, and its data
 stay old. It is replaced when it has had no connection for 10 minutes to a primary
-that answers. A primary that stops answering for 30 seconds ends the wait for the copy
+that answers. The 10 minutes start anew while it still replays WAL from its own volume, as
+it does after a restart, and when another process gets the lease. A primary that stops answering for 30 seconds ends the wait for the copy
 of a replacement, so the old follower can be promoted by hand. The new follower stays then,
 because it can have the better copy, and a later check goes on with it (app metadata
 `flynn-postgres-replaces-follower`). The replacement replica is owned by the tenant that owns
