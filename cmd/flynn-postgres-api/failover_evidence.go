@@ -237,7 +237,7 @@ func (h *handler) considerCrashLoop(t *workTask, down *failoverDowntime, fol, le
 		h.targetWaits(down, fol, leader.App, "the primary is in a crash loop, and has not been silent for two minutes yet", nil)
 		return
 	case errors.Is(err, pluginkit.ErrNoSighting):
-		why = "no position of the primary from shortly before the end of its last longer run is known; run pg:promote --force to promote anyway"
+		why = "no position of the primary from shortly before the end of its last longer run is known; run " + forcedPromote(fol) + " to promote anyway"
 	case err != nil:
 		why = err.Error()
 	default:
@@ -526,7 +526,7 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) []*ct.App {
 // autoFailoverGrace, but only through the verified promote (DATA-03) and
 // only when fol has replayed the WAL position the primary had when it was
 // last seen running (NEW-33). With no such sighting it waits and logs once:
-// pg:promote --force is the operator's way out. A primary that still answers, or
+// a promote with --force is the operator's way out. A primary that still answers, or
 // from which fol still receives, runs whatever the controller says: the scheduler
 // lists the jobs of a host that it cannot reach as down. When it does not answer any
 // more, its host counts as lost (NEW-139). An upgrade or a manual promote stops the
@@ -580,7 +580,7 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 			return
 		case errors.Is(err, pluginkit.ErrNoSighting):
 			if down.firstNote(fol.ID, "no sighting") {
-				h.logFailover("failover target not promoted: no clean stop is recorded, and no sighting of the running primary within "+failoverSampleMaxAge.String()+" of its stop; run pg:promote --force to promote anyway", "primary", leader.App, "target", fol.App, "err", err)
+				h.logFailover("failover target not promoted: no clean stop is recorded, and no sighting of the running primary within "+failoverSampleMaxAge.String()+" of its stop; run "+forcedPromote(fol)+" to promote anyway", "primary", leader.App, "target", fol.App, "err", err)
 			}
 			return
 		case err != nil:

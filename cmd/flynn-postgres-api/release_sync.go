@@ -154,7 +154,7 @@ func (h *handler) promoteAgain(fol *postgres.Instance, rel *ct.Release, opts pro
 			return nil, fmt.Errorf("promote refused: %w", refuseUnfinished(fol.App, old.App))
 		}
 		if err := h.restartAsPrimary(fol, rel, check); err != nil {
-			return nil, fmt.Errorf("promote of %s is not complete: %w; run pg:promote %s --force again", fol.App, err, fol.App)
+			return nil, fmt.Errorf("promote of %s is not complete: %w; run %s again", fol.App, err, forcedPromote(fol))
 		}
 	}
 	return h.finishPromote(fol, rel, all, old, opts)
@@ -212,7 +212,11 @@ func (h *handler) finishPromote(fol *postgres.Instance, rel *ct.Release, all []l
 		wait = 0
 	}
 	if err := h.verifyWritable(withReleasePassword(next, rel), 0, false, wait); err != nil {
-		return nil, fmt.Errorf("promote of %s is not complete: %w; its old primary %s is stopped. Run pg:promote %s again", fol.App, err, old.App, fol.App)
+		command := "pg:promote " + fol.App
+		if fol.PlatformReplica {
+			command = forcedPromote(fol)
+		}
+		return nil, fmt.Errorf("promote of %s is not complete: %w; its old primary %s is stopped. Run %s again", fol.App, err, old.App, command)
 	}
 	was := fol.Role
 	alias := strings.TrimSpace(next.ServiceAlias)

@@ -87,9 +87,9 @@ type promoteOptions struct {
 // it (switch.go). A failed app deploy in 4 is reported; pg:promote again
 // finishes it.
 func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.PromoteResult, error) {
-	// The failover watch promotes platform replicas. Users may not, only a cluster admin when
-	// one has data that its primary lacks: the job of an app cannot name it (pluginJobAllowed).
-	if !opts.PrimaryDown && !(opts.Force && h.notedReplica(id)) {
+	// The failover watch promotes platform replicas. Users may not, only a cluster admin with
+	// --force: the job of an app cannot name one (pluginJobAllowed).
+	if !opts.PrimaryDown && !(opts.Force && h.live()) {
 		if err := h.rejectPlatformReplicaControl(id); err != nil {
 			return nil, err
 		}
@@ -216,6 +216,12 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if err != nil {
 			return nil, fmt.Errorf("promote refused: read whether %s has data of its own: %w; nothing was changed", fol.App, err)
 		}
+		if fol.PlatformReplica && sw.ahead == nil {
+			// The watch promotes it when leader is lost.
+			if _, answers := readPrimaryWAL(leader.MaintenanceURL()); answers {
+				return nil, fmt.Errorf("promote refused: %w, and its primary %s answers and has all its data. Nothing was changed", errPlatformReplica, leader.App)
+			}
+		}
 		if sw.ahead != nil && !opts.Force {
 			return nil, fmt.Errorf("promote refused: each of the two can lack writes of the other. %w. Nothing was changed", sw.ahead)
 		}
@@ -316,7 +322,7 @@ func (h *handler) runSwitch(sw *dbSwitch) (kept, err error) {
 		return nil, fmt.Errorf("%s of %s failed: %w; the plugin finishes or undoes it as soon as it can", sw.kind, fol.App, err)
 	}
 	if ids, uerr := h.releasesInUse(fol.App); sw.onlyCopy && uerr == nil && len(ids) == 0 {
-		return nil, fmt.Errorf("%s of %s failed: %w; %s is the primary again. %s is stopped, because it can have the only copy of changes and a start as a follower can destroy them. Its volume keeps them. To use them, run pg:promote --force %s again", sw.kind, fol.App, err, from.App, fol.App, fol.App)
+		return nil, fmt.Errorf("%s of %s failed: %w; %s is the primary again. %s is stopped, because it can have the only copy of changes and a start as a follower can destroy them. Its volume keeps them. To use them, run %s again", sw.kind, fol.App, err, from.App, fol.App, forcedPromote(fol))
 	}
 	return nil, fmt.Errorf("%s of %s failed: %w; rolled back: %s is %s again", sw.kind, fol.App, err, fol.App, was)
 }

@@ -75,7 +75,8 @@ func TestPromoteOfAFollowerThatHadMore(t *testing.T) {
 	}
 }
 
-// Only a cluster admin may promote the replica of the platform, and only when it has a note.
+// Only a cluster admin may promote the replica of the platform, and not while its primary
+// answers and has all its data.
 func TestPromoteOfAPlatformReplicaIsForAClusterAdmin(t *testing.T) {
 	r := newCutOffRig(t)
 	r.asPlatformReplica()

@@ -225,6 +225,13 @@ not received are lost, and the plugin logs that. It is for a primary that is
 gone or hangs. A primary that answers is still read first, and a follower that
 is behind it is refused.
 
+The plugin promotes the replica of the availability `system` itself, and `pg:promote` is
+refused for it. When its primary is lost for good and the plugin does not promote it, for
+example because it is behind, `--force` does. It has no resource, so the job of an app may
+not name it. A cluster admin runs the command, with the name from the log of the plugin:
+`flynn -a postgres-plugin run /bin/flynn-postgres-api task promote <replica> --force`. It is
+refused while the primary answers and has all the data of the replica.
+
 A primary that runs while the controller lists its job as down cannot be stopped.
 As long as it answers the plugin, or the follower is connected to it, `pg:promote`,
 also with `--force`, and the switch of `pg:upgrade` are refused, and nothing changes:
@@ -344,7 +351,8 @@ in a later run and did not say its position because every connection was in use 
 overloaded, and one whose job stays up without an answer. Promote by hand with `pg:promote --force`.
 
 A follower that is behind, or neither position, leaves everything
-as it is and is logged once; promote by hand with `pg:promote --force`. Each check also loads the auto-failover
+as it is and is logged once; promote by hand with `pg:promote --force` (for the replica of
+the availability `system`, a cluster admin runs it: the log has the command). Each check also loads the auto-failover
 followers and platform replicas from the controller, so the lease holder
 promotes a follower the other process created. A follower of a primary with
 no running job, or one whose job is younger than two minutes, is never

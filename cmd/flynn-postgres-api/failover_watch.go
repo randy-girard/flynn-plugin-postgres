@@ -553,20 +553,29 @@ func (h *handler) rejectPlatformReplicaControl(id string) error {
 	if err != nil || inst == nil || !inst.PlatformReplica {
 		return nil
 	}
-	return fmt.Errorf("the platform replica is managed by the cluster")
+	return platformReplicaError(inst)
 }
 
-// notedReplica is whether id is a platform replica with a note of noteAhead.
-func (h *handler) notedReplica(id string) bool {
-	if h == nil || h.store == nil {
-		return false
+var errPlatformReplica = errors.New("the platform replica is managed by the cluster")
+
+// platformReplicaError is errPlatformReplica with what a cluster admin can do when the watch
+// does not promote fol.
+func platformReplicaError(fol *postgres.Instance) error {
+	return fmt.Errorf("%w. When its primary is lost for good and the plugin does not promote it, run %s", errPlatformReplica, forcedPromote(fol))
+}
+
+// adminPromote is a promote of app with --force for a cluster admin. The job of an app may name
+// only an instance that the app has a resource of (pluginJobAllowed).
+func adminPromote(app string) string {
+	return "flynn -a postgres-plugin run /bin/flynn-postgres-api task promote " + app + " --force"
+}
+
+// forcedPromote is the promote of fol with --force. The replica of the platform is no resource.
+func forcedPromote(fol *postgres.Instance) string {
+	if fol.PlatformReplica {
+		return adminPromote(fol.App) + " (by a cluster admin)"
 	}
-	inst, err := h.store.Get(id)
-	if err != nil || inst == nil || !inst.PlatformReplica {
-		return false
-	}
-	noted, err := h.noted(inst)
-	return err == nil && noted
+	return "pg:promote --force " + fol.App
 }
 
 func (h *handler) currentAvailability() (string, error) {

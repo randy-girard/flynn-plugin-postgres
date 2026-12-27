@@ -121,7 +121,7 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 // next start replays it.
 func (h *handler) useOrGiveUp(fol *postgres.Instance) string {
 	if fol.PlatformReplica || h.noResource(fol) {
-		return fmt.Sprintf("It is no resource of an app, so a cluster admin has to act. A restart of %[1]s can destroy the data that only it has, and a promote restarts it: first dump it with pg_dump from leader.%[1]s.discoverd. To use the copy, run flynn -a postgres-plugin run /bin/flynn-postgres-api task promote %[1]s --force. To give it up, run flynn -a %[1]s apps:destroy", fol.App)
+		return fmt.Sprintf("It is no resource of an app, so a cluster admin has to act. A restart of %[1]s can destroy the data that only it has, and a promote restarts it: first dump it with pg_dump from leader.%[1]s.discoverd. To use the copy, run %[2]s. To give it up, run flynn -a %[1]s apps:destroy", fol.App, adminPromote(fol.App))
 	}
 	return fmt.Sprintf("A restart of %[1]s can destroy the data that only it has, and a promote restarts it: first run pg:dump %[1]s. To use the copy, run pg:promote --force %[1]s. To give it up, remove %[1]s and add a new follower", fol.App)
 }
