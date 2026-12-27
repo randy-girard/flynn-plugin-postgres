@@ -129,6 +129,44 @@ func TestPrivilegeErrors(t *testing.T) {
 	}
 }
 
+func TestRenameRole(t *testing.T) {
+	for in, want := range map[string]string{
+		"REVOKE ALL ON TABLE public.a FROM app_1":                                          `REVOKE ALL ON TABLE public.a FROM "app 2"`,
+		"GRANT SELECT(app_1) ON TABLE app_1.app_1 TO app_1 WITH GRANT OPTION":              `GRANT SELECT(app_1) ON TABLE app_1.app_1 TO "app 2" WITH GRANT OPTION`,
+		`GRANT ALL ON FUNCTION public.f(a text, OUT "b TO app_1" text) TO "app_1"`:         `GRANT ALL ON FUNCTION public.f(a text, OUT "b TO app_1" text) TO "app 2"`,
+		"ALTER DEFAULT PRIVILEGES FOR ROLE app_1 REVOKE ALL ON FUNCTIONS FROM PUBLIC":      `ALTER DEFAULT PRIVILEGES FOR ROLE "app 2" REVOKE ALL ON FUNCTIONS FROM PUBLIC`,
+		"ALTER DEFAULT PRIVILEGES FOR ROLE app_1 IN SCHEMA s GRANT ALL ON TABLES TO app_1": `ALTER DEFAULT PRIVILEGES FOR ROLE "app 2" IN SCHEMA s GRANT ALL ON TABLES TO "app 2"`,
+		"SET SESSION AUTHORIZATION app_1":                                                  `SET SESSION AUTHORIZATION "app 2"`,
+		// Another role, and names of objects.
+		"GRANT SELECT ON TABLE public.app_1 TO other":            "",
+		`GRANT SELECT ON TABLE public."x TO app_1" TO other`:     "",
+		`GRANT SELECT ON TABLE public.a TO "x TO app_1"`:         "",
+		`GRANT SELECT ON TABLE public.a TO "x TO ""app_1"`:       "",
+		"GRANT SELECT ON TABLE public.a TO app_10":               "",
+		`GRANT SELECT ON TABLE public.a TO "APP_1"`:              "",
+		"ALTER DEFAULT PRIVILEGES FOR ROLE app_10 GRANT x TO y":  "",
+		"SET search_path = app_1":                                "",
+		"SELECT pg_catalog.set_config('search_path', '', false)": "",
+	} {
+		if want == "" {
+			want = in
+		}
+		if got := RenameRole(in, "app_1", "app 2"); got != want {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+	if got := RenameRole(`GRANT a ON b TO "x""y"`, `x"y`, `p"q`); got != `GRANT a ON b TO "p""q"` {
+		t.Error(got)
+	}
+}
+
+func TestMissingRoles(t *testing.T) {
+	stderr := `ERROR:  role "a"b" does not exist` + "\nNOTICE:  x\n  psql:1: ERROR:  role \"c\" does not exist\n" + `ERROR:  role "c" does not exist` + "\nERROR:  relation \"d\" does not exist"
+	if got := MissingRoles(stderr); !slices.Equal(got, []string{`a"b`, "c"}) {
+		t.Errorf("%q", got)
+	}
+}
+
 func TestPrivilegeErrorsSkipsTheGrantorSwitch(t *testing.T) {
 	if err := PrivilegeErrors(`ERROR:  permission denied to set session authorization "alice"` + "\n"); err != nil {
 		t.Fatal(err)

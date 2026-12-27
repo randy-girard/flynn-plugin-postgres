@@ -220,6 +220,24 @@ func PrivilegeStatements(script string) (batches [][]string, skipped int) {
 	return batches, skipped
 }
 
+var (
+	// pg_dump writes the roles of a privilege only in these places: at the end, and at
+	// the start of two kinds of statements. What an object is called is before them.
+	granteeRE = regexp.MustCompile(`(?s)^((?:GRANT|REVOKE|ALTER DEFAULT PRIVILEGES)\s.* (?:TO|FROM) )` + sqlIdent + `((?: WITH GRANT OPTION)?)$`)
+	forRoleRE = regexp.MustCompile(`^((?:ALTER DEFAULT PRIVILEGES FOR ROLE|SET SESSION AUTHORIZATION) )` + sqlIdent + `()(?:$| )`)
+)
+
+// RenameRole gives a statement of PrivilegeStatements the role to in place of from: the
+// login of an app has another name in a new resource.
+func RenameRole(sql, from, to string) string {
+	for _, re := range []*regexp.Regexp{granteeRE, forRoleRE} {
+		if m := re.FindStringSubmatchIndex(sql); m != nil && sqlName(sql[m[4]:m[5]]) == from {
+			sql = sql[:m[4]] + `"` + strings.ReplaceAll(to, `"`, `""`) + `"` + sql[m[5]:]
+		}
+	}
+	return sql
+}
+
 // restrictRE is a line that pg_restore (since August 2025) writes for psql before
 // and after the SQL.
 var restrictRE = regexp.MustCompile(`^\\(un)?restrict [0-9A-Za-z]+(\n|$)`)
@@ -302,6 +320,20 @@ func PrivilegeErrors(stderr string) error {
 		lines = append(lines[:3], fmt.Sprintf("and %d more", len(lines)-3))
 	}
 	return fmt.Errorf("%s", strings.Join(lines, "; "))
+}
+
+var missingRoleRE = regexp.MustCompile(`ERROR:  role "(.*)" does not exist$`)
+
+// MissingRoles are the roles in the stderr of a PsqlStatements run that do not exist
+// here, so what the dump lets them do is lost.
+func MissingRoles(stderr string) []string {
+	var roles []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if m := missingRoleRE.FindStringSubmatch(strings.TrimSpace(line)); m != nil && !slices.Contains(roles, m[1]) {
+			roles = append(roles, m[1])
+		}
+	}
+	return roles
 }
 
 // ExtensionsTOCList keeps only the EXTENSION entries of a pg_restore -l listing.

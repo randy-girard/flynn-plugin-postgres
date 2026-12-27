@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -118,12 +120,13 @@ func restoreArchive(ctx context.Context, connURL, database string, r io.Reader, 
 	if err != nil {
 		return err
 	}
-	return restoreFile(ctx, connURL, database, dir, archive, load, func(msg string) { restoreLog.Warn(msg, "database", database) })
+	return restoreFile(ctx, connURL, database, dir, archive, "", load, func(msg string) { restoreLog.Warn(msg, "database", database) })
 }
 
 // restoreFile is restoreArchive for a file. Its own files go into dir, and warn gets
-// what does not fail the restore.
-func restoreFile(ctx context.Context, connURL, database, dir, archive string, load func(ctx context.Context, connURL, database, archive, list string) error, warn func(string)) error {
+// what does not fail the restore. The login of connURL gets the privileges of owner, the
+// login of the source, unless that is empty.
+func restoreFile(ctx context.Context, connURL, database, dir, archive, owner string, load func(ctx context.Context, connURL, database, archive, list string) error, warn func(string)) error {
 	var toc bytes.Buffer
 	if err := runPG(ctx, postgres.PgRestoreListCommand(archive), nil, &toc); err != nil {
 		return err
@@ -162,7 +165,11 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive string, lo
 	// The data is in place. A privilege that the server refuses does not fail the
 	// restore, but a restore that could not run the GRANTs at all did not work.
 	deadline := time.Now().Add(connectRetryTimeout)
-	err = whenConnected(ctx, deadline, func() error { return restorePrivileges(ctx, connURL, database, dir, archive, toc.String()) })
+	var missingRoles []string
+	err = whenConnected(ctx, deadline, func() (err error) {
+		missingRoles, err = restorePrivileges(ctx, connURL, database, dir, archive, toc.String(), owner)
+		return err
+	})
 	readersErr := whenConnected(ctx, deadline, func() error { return grantFollowerReaders(ctx, connURL, database) })
 	for _, err := range []error{err, readersErr} {
 		if pgConnectionFailed(err) {
@@ -171,6 +178,10 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive string, lo
 	}
 	if err != nil {
 		warn("restored the data, but not every privilege: " + err.Error())
+	}
+	// A restore into the instance of the dump loses only what a dropped user could do.
+	if owner != "" && len(missingRoles) > 0 {
+		warn(fmt.Sprintf("what the users %s may do is left out: this resource does not have them", strings.Join(missingRoles, ", ")))
 	}
 	if readersErr != nil {
 		warn("grant the followers' logins after a restore: " + readersErr.Error())
@@ -252,17 +263,22 @@ func archiveFile(dir string, r io.Reader) (string, error) {
 }
 
 // restorePrivileges runs the dump's GRANTs one by one after the data is in
-// place.
-func restorePrivileges(ctx context.Context, connURL, database, dir, archive, toc string) error {
+// place. It returns the roles in them that do not exist here, apart from the logins of
+// followers: a follower has its own here.
+func restorePrivileges(ctx context.Context, connURL, database, dir, archive, toc, owner string) (missing []string, err error) {
 	list := postgres.PrivilegesTOCList(toc)
 	if list == "" {
-		return nil
+		return nil, nil
+	}
+	u, err := url.Parse(connURL)
+	if err != nil || u.User == nil {
+		return nil, fmt.Errorf("missing postgres URL")
 	}
 	script, err := dumpScript(ctx, dir, "privileges", list, func(list, out string) postgres.PGCommand {
 		return postgres.PgRestorePrivilegesCommand(archive, list, out)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	batches, skipped := postgres.PrivilegeStatements(script)
 	var errs []error
@@ -270,18 +286,30 @@ func restorePrivileges(ctx context.Context, connURL, database, dir, archive, toc
 		errs = append(errs, fmt.Errorf("%d statements in the dump are not privileges", skipped))
 	}
 	for _, stmts := range batches {
+		if owner != "" {
+			for i := range stmts {
+				stmts[i] = postgres.RenameRole(stmts[i], owner, u.User.Username())
+			}
+		}
 		cmd, err := postgres.PsqlStatements(connURL, database, stmts)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		stderr, err := runPGStatements(ctx, cmd)
 		if err != nil {
-			return errors.Join(append(errs, err)...)
+			return nil, errors.Join(append(errs, err)...)
 		}
 		errs = append(errs, postgres.PrivilegeErrors(stderr))
+		for _, role := range postgres.MissingRoles(stderr) {
+			if !followerLoginRE.MatchString(role) && !slices.Contains(missing, role) {
+				missing = append(missing, role)
+			}
+		}
 	}
-	return errors.Join(errs...)
+	return missing, errors.Join(errs...)
 }
+
+var followerLoginRE = regexp.MustCompile(`^ro_[0-9a-f]{16}$`)
 
 const followerReadersSQL = `SELECT rolname FROM pg_roles WHERE rolname ~ '^ro_[0-9a-f]{16}$'`
 

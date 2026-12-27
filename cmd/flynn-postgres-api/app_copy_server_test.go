@@ -276,6 +276,38 @@ func TestServerExportFindsEveryDatabase(t *testing.T) {
 	}
 }
 
+// The login has another name in the new resource, and what it may do goes along.
+func TestServerCopyKeepsThePrivileges(t *testing.T) {
+	s, dstServer := startServer(t), startServer(t)
+	src, dst := s.Resource("src"), dstServer.Resource("dst")
+	pgtest.Exec(t, src, `CREATE ROLE "other TO app_src"`, "CREATE ROLE ro_0123456789abcdef",
+		"ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC", "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO pg_monitor",
+		"CREATE TABLE audit (id int, who text)", "REVOKE UPDATE, DELETE ON audit FROM current_user", "GRANT SELECT ON audit TO ro_0123456789abcdef",
+		`GRANT SELECT (who) ON audit TO "other TO app_src"`,
+		// These names are not a login.
+		`CREATE TABLE "app_src TO app_src" (app_src int)`, `REVOKE TRUNCATE ON "app_src TO app_src" FROM app_src`,
+		"CREATE TABLE app_src (id int)", "GRANT SELECT ON app_src TO PUBLIC", "GRANT INSERT ON app_src TO app_src WITH GRANT OPTION",
+		"CREATE FUNCTION app_src(app_src int) RETURNS text LANGUAGE sql AS $$ SELECT 'GRANT x TO app_src; REVOKE x FROM app_src' $$")
+	logged := logAppCopy(t)
+	if err := copyResource(t, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	pgtest.Exec(t, src, `REVOKE ALL (who) ON audit FROM "other TO app_src"`, "REVOKE ALL ON audit FROM ro_0123456789abcdef")
+	for _, sql := range []string{
+		"SELECT defaclobjtype, defaclnamespace::regnamespace, (SELECT string_agg(replace(a::text, current_user, 'me'), ' ' ORDER BY replace(a::text, current_user, 'me')) FROM unnest(defaclacl) a) FROM pg_default_acl ORDER BY 1",
+		"SELECT relname, (SELECT string_agg(replace(a::text, current_user, 'me'), ' ' ORDER BY replace(a::text, current_user, 'me')) FROM unnest(relacl) a) FROM pg_class WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace ORDER BY 1",
+		"SELECT proname, prosrc, (SELECT string_agg(replace(a::text, current_user, 'me'), ' ' ORDER BY replace(a::text, current_user, 'me')) FROM unnest(proacl) a) FROM pg_proc WHERE proname = 'app_src'",
+		"SELECT has_table_privilege('audit', 'UPDATE'), has_table_privilege('audit', 'INSERT')",
+	} {
+		if got, want := pgtest.Exec(t, dst, sql), pgtest.Exec(t, src, sql); got != want || want == "" {
+			t.Errorf("%s\n got %s\nwant %s", sql, got, want)
+		}
+	}
+	if got := logged.String(); !strings.Contains(got, "WARNING: db_dst: ") || !strings.Contains(got[strings.Index(got, "db_dst: "):], "other TO app_src") || strings.Contains(got, "ro_") {
+		t.Errorf("warnings: %s", got)
+	}
+}
+
 // What is not an object of a database is not in a dump of one. The job says so.
 func TestServerCopySaysWhatItLeavesOut(t *testing.T) {
 	s, dstServer := startServer(t), startServer(t)

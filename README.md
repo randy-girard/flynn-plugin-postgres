@@ -866,8 +866,9 @@ commands of `flynn pg`.
   that has a table, a type, a function, a large object or a schema of its own, and
   checks all of them before it loads the first.
 - Users, their passwords and their settings are not in the export, which warns when
-  there are any. The app's login owns everything in the copy, and a `GRANT` to a user
-  that is not there is skipped.
+  there are any. The app's login owns everything in the copy and may do what it might
+  in the source: a `REVOKE` from it and `ALTER DEFAULT PRIVILEGES` are kept. A `GRANT`
+  to a user that is not there is skipped with a warning.
 - The import job writes the dump of a database to its `/data` volume before it loads
   it. That volume has 20 GiB, so a database whose dump is larger cannot be imported.
 - The new instance has the default runtime. An app job cannot read the free disk

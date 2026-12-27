@@ -264,7 +264,7 @@ func (d *appDump) RestoreDatabase(ctx context.Context, connURL, database string,
 	for _, sql := range after {
 		d.last = append(d.last, lastSetting{database, sql})
 	}
-	return restoreFile(ctx, connURL, database, dir, archive, loadData, func(msg string) { warnAppCopy("%s: %s", database, msg) })
+	return restoreFile(ctx, connURL, database, dir, archive, had.Owner, loadData, func(msg string) { warnAppCopy("%s: %s", database, msg) })
 }
 
 func (d *appDump) finish(ctx context.Context, connURL string) error {
