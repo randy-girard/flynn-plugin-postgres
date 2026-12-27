@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -214,9 +215,32 @@ func (h *handler) claimRemoval(inst *postgres.Instance) (check func() error, rel
 func (h *handler) refuseStored(name string) error {
 	stored, err := h.storedSwitches(name)
 	if len(stored) > 0 {
-		return fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed", name)
+		return fmt.Errorf("a promote, unfollow or upgrade of %s is not finished; the plugin finishes or undoes it as soon as it can. Retry after that; nothing was changed%s", name, h.waitsForMark(stored...))
 	}
 	return err
+}
+
+// waitsForMark says which followers keep the switches on apps stored (errNotMarked), and what
+// ends that. It is "" when none does.
+func (h *handler) waitsForMark(apps ...*ct.App) string {
+	text := ""
+	for _, app := range apps {
+		s, err := pluginkit.SwitchOf(app)
+		if err != nil || s == nil {
+			continue
+		}
+		for _, key := range slices.Sorted(maps.Keys(s.Note)) {
+			name, ok := strings.CutPrefix(key, noteHadMorePrefix)
+			if !ok {
+				continue
+			}
+			if fol, err := h.liveInstance(name); isNotFound(err) || err == nil && (fol.Role != postgres.RoleFollower || fol.HadMore != "") {
+				continue
+			}
+			text += fmt.Sprintf(". It waits: the release of the follower %[1]s that can have more data cannot be written yet. If that lasts, remove %[1]s and add a new follower", name)
+		}
+	}
+	return text
 }
 
 // storedSwitches returns the apps that have an unfinished switch of name, the
@@ -288,7 +312,11 @@ func (h *handler) settleOne(app *ct.App, name string, force bool, check func() e
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("an earlier switch of %s is not finished, and cannot be ended yet: %w", name, err)
+		hint := ""
+		if errors.Is(err, errNotMarked) {
+			hint = h.waitsForMark(app)
+		}
+		return fmt.Errorf("an earlier switch of %s is not finished, and cannot be ended yet: %w%s", name, err, hint)
 	}
 	h.logSwitch("settled an unfinished switch", "app", app.Name, "result", what)
 	if !strings.HasSuffix(what, settledUndone) || s.Old.App == "" || s.Note[noteKind] == switchReplace {
@@ -1029,6 +1057,10 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 	if kind == switchRestart || kind == switchRefresh {
 		return nil
 	}
+	// This needs no answer of the new primary. What follows does, and can be given up.
+	if err := h.markHadMore(s.Note); err != nil {
+		return err
+	}
 	fol, err := h.liveInstance(s.New.App)
 	if err != nil {
 		return err
@@ -1082,9 +1114,6 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 // none any more: a failover followed. To record the promote now would make was a
 // primary again, next to the one that serves.
 func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance) error {
-	if err := h.markHadMore(s.Note); err != nil {
-		return err
-	}
 	if s.Note[noteKind] == switchFailover {
 		return nil // The apps use a name that went to the successor.
 	}

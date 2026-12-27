@@ -541,13 +541,17 @@ also when it is connected and when the primary writes nothing. What it had more 
 up. `pg:unfollow` refuses it until then, because it can have a mix of the data. When the new primary
 loses other data later, the follower stays as described above. When the controller cannot write
 that release, the switch stays stored until it can, and the watch or `pg:promote` again finishes it.
+Until then `pg:upgrade` and `pg:maintenance` are refused. The error names the follower: to remove it
+ends the wait too.
 
 A follower that did not answer in that time can have had more, and nobody can find out later. For
-example, its host is lost with that of the primary, or it has just started and still replays the
-WAL on its disk. It is treated the same: its release has 0 as its own position, and it gets a new
-copy, maybe without need. When no job of it is up, it starts for the new primary at once. Until the
-new copy is there it does not count as healthy. A follower whose first copy has not ended has nothing
-to lose, and starts again for the new primary as usual.
+example, its host is lost with that of the primary, or it has just started and still replays the WAL
+on its disk. It is treated the same: its release has 0 as its own position, and it gets a new copy,
+maybe without need. When no job of it is up, it starts for the new primary at once. Until the new
+copy is there it does not count as healthy. When it comes back with more data than the new primary
+has, it gets no new copy: it stays like any follower that can have the only copy of changes (see
+above), and `pg:upgrade` is refused until the user promotes or removes it. A follower whose first
+copy has not ended has nothing to lose, and starts again for the new primary as usual.
 
 `pg:upgrade` and `pg:maintenance` are refused for a primary with an empty volume and for one
 that lacks changes of a follower, and nothing is changed. They are also refused while the

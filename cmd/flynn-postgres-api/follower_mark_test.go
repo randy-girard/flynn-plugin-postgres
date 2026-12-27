@@ -2,11 +2,13 @@ package main
 
 import (
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // noNewReleaseCtl fails the next left new releases of app.
@@ -444,5 +446,102 @@ func TestAPromoteOfAStartedFollowerWithoutPgMonitor(t *testing.T) {
 	}
 	if at, err := rig.h.waitApplied(fol, 0, false); err != nil || at.replayed != 4000 {
 		t.Errorf("%+v %v", at, err)
+	}
+}
+
+// The apps use every connection of the new primary for some minutes, or it is away. What is left
+// of the promote is given up then, but not who had more.
+func TestTheMarkNeedsNoAnswerOfTheNewPrimary(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		r, two, ctl := hadMoreRig(t, 1)
+		if _, err := r.h.promoteFollower(two.ID, promoteOptions{PrimaryDown: true, Target: 4000}); err != nil {
+			t.Fatal(err)
+		}
+		r.node(two.App).full, r.node(two.App).unreadable, r.node(two.App).wal = full, !full, 4600
+		down := newFailoverDowntime()
+		for range 12 {
+			r.h.settleSwitches(down)
+			r.now = r.now.Add(finishWait / 6)
+		}
+		if m, ops := r.mark(r.fol.App), r.opsWith("scale "+r.fol.App); m != "4000 4500" || len(ops) != 0 || ctl.left != 0 {
+			t.Errorf("full %v: its release says %q, started %v", full, m, ops)
+		}
+	}
+}
+
+// The new primary can get another release before the rest of its promote is done, and then its
+// record does not tell that it stays.
+func TestAPromoteWithoutAMarkIsStoredAsKept(t *testing.T) {
+	for _, down := range []bool{false, true} {
+		r, two, _ := hadMoreRig(t, 1)
+		_, _ = r.h.promoteFollower(two.ID, promoteOptions{Force: true, PrimaryDown: down, Target: 4000})
+		apps := r.marked()
+		if len(apps) != 1 {
+			t.Fatalf("stored on %v", apps)
+		}
+		if s, err := pluginkit.SwitchOf(r.ctl.apps[apps[0]]); err != nil || s.Note[noteKept] != "true" {
+			t.Errorf("lost %v: %+v %v", down, s, err)
+		}
+	}
+}
+
+// Once it had more it has data of its own, whatever its next primaries have.
+func TestALaterComparisonKeepsTheMark(t *testing.T) {
+	r := promotedOver(t, nil)
+	if err := r.h.markHadMore(map[string]string{noteHadMorePrefix + r.fol.App: "4600 0", noteKept: "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if m := r.mark(r.fol.App); m != "4000 4500" {
+		t.Errorf("its release says %q", m)
+	}
+}
+
+// Only one that gave no answer at the promote, and surely does not run, has lost its host.
+func TestWhichFollowerLostItsHost(t *testing.T) {
+	r := newCutOffRig(t)
+	for _, tc := range []struct {
+		mark, state string
+		err         error
+		want        bool
+	}{
+		{"4000 0", "down", nil, true},
+		{"4000 0", "up", nil, false},
+		{"4000 0", "", errors.New("503"), false},
+		{"4000 4500", "down", nil, false},
+		{"", "down", nil, false},
+	} {
+		r.h.jobs = func(string) ([]*ct.Job, error) {
+			return []*ct.Job{{State: ct.JobState(tc.state), ReleaseID: "r1", HostID: "h1", Type: "postgres"}}, tc.err
+		}
+		if got := r.h.lostItsHost(r.fol, tc.mark); got != tc.want {
+			t.Errorf("%+v: %v", tc, got)
+		}
+	}
+}
+
+// The release of the follower can never be written. The user learns what to do, and that ends it.
+func TestARefusalNamesTheFollowerWithoutItsMark(t *testing.T) {
+	r, two, _ := hadMoreRig(t, 1<<30)
+	marked := r.addFollower(r.leader, false)
+	r.node(marked.App).replay = 4500
+	if _, err := r.h.promoteFollower(two.ID, promoteOptions{PrimaryDown: true, Target: 4000}); err != nil {
+		t.Fatal(err)
+	}
+	want := "the release of the follower " + r.fol.App + " that can have more data cannot be written yet. If that lasts, remove " + r.fol.App + " and add a new follower"
+	_, promote := r.h.promoteFollower(two.ID, promoteOptions{})
+	_, upgrade := r.h.startUpgrade(two.ID, r.h.upgradeOptions(postgres.ModeLogical, ""))
+	for name, err := range map[string]error{"promote": promote, "upgrade": upgrade, "maintenance": r.h.refreshInstanceImage(mustGet(t, r.store, two.ID))} {
+		if err == nil || strings.Count(err.Error(), want) != 1 || strings.Contains(err.Error(), marked.App) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	w := httptest.NewRecorder()
+	r.h.deprovision(w, httptest.NewRequest("DELETE", "/databases?id="+r.fol.ID, nil), nil)
+	if w.Code != 200 {
+		t.Fatalf("remove it: %d %s", w.Code, w.Body)
+	}
+	r.h.settleSwitches(newFailoverDowntime())
+	if len(r.marked()) != 0 {
+		t.Errorf("stored on %v", r.marked())
 	}
 }
