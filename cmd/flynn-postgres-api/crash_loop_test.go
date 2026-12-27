@@ -215,6 +215,9 @@ func TestACrashLoopOnAnOlderRelease(t *testing.T) {
 		if c.promoted() != want {
 			t.Errorf("deployment %q: promoted %v; ops %v; log %v", status, c.promoted(), c.ops, c.said)
 		}
+		if why := "somebody deploys it"; !want && status != "error" && strings.Count(strings.Join(c.said, "\n"), why) != 1 {
+			t.Errorf("deployment %q: the log does not say once that %s: %v", status, why, strings.Join(c.said, "\n"))
+		}
 	}
 }
 
