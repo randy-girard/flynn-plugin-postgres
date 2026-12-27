@@ -145,6 +145,9 @@ func TestTheNoteStaysWhenTheFollowerStartedAgain(t *testing.T) {
 	if r.note() == "" {
 		t.Error("it can have a mix of the data, and the note is gone")
 	}
+	if r.h.replicaHealthy(r.fol, r.leader) {
+		t.Error("the page says that the primary is protected")
+	}
 	if behind, why := r.h.failoverTargetBehind(r.fol, leader.wal); !behind || !strings.Contains(why, "primary lacked") {
 		fol.severed = true
 		if behind, why = r.h.failoverTargetBehind(r.fol, leader.wal); !behind || !strings.Contains(why, "primary lacked") {

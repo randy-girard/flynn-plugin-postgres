@@ -812,6 +812,9 @@ func (h *handler) replicaHealthy(fol, leader *postgres.Instance) bool {
 	if !bok {
 		return false
 	}
+	if why, err := h.ownData(fol); err != nil || why != "" {
+		return false // No failover goes to it.
+	}
 	return postgres.ReplicaPromotable(postgres.ReplicaHealth{
 		InRecovery: recovering,
 		LagBytes:   lag,

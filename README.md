@@ -497,8 +497,9 @@ plugin leave it on its image and say so, `pg:upgrade` is refused, and a promote 
 to another follower records the new primary but does not restart it. A reboot or a loss of its
 host, a crash of its server, `pg:unfollow`, and a deploy or a scale of its app do restart it.
 When it replays the WAL of the primary after such a restart, it can have a mix of the data of
-both. The note stays then, and no failover goes to it: remove it and add a new one. A
-follower that starts on a new, empty volume copies its primary, and loses the note.
+both. The note stays then, no failover goes to it, and the page does not say that the primary
+is protected: remove it and add a new one. A follower that starts on a new, empty volume
+copies its primary, and loses the note.
 
 The platform replica of a primary can have such a note too. No app can name it, so a cluster
 admin does this: `pg_dump` from `leader.<replica>.discoverd`, then
