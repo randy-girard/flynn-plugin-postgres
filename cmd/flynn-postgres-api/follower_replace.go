@@ -150,18 +150,44 @@ const followerCutOff = 10 * time.Minute
 type cutFollowers struct {
 	mu    sync.Mutex
 	since map[string]time.Time
+	// follows is how far a follower with a note of noteAhead was when it was connected at the
+	// last look.
+	follows map[string]followed
+}
+
+type followed struct {
+	at       time.Time
+	replayed int64
 }
 
 func (c *cutFollowers) over(app string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.since, app)
+	delete(c.follows, app)
 }
+
+// goesOn tells whether app has replayed more since the last look. It was connected then, and
+// is now. After a longer time it can be the WAL on its own volume, after a restart.
+func (c *cutFollowers) goesOn(app string, replayed int64, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.since, app)
+	was, ok := c.follows[app]
+	if c.follows == nil {
+		c.follows = map[string]followed{}
+	}
+	c.follows[app] = followed{now, replayed}
+	return ok && now.Sub(was.at) < followedGap && replayed > was.replayed
+}
+
+const followedGap = time.Minute
 
 // see notes that app has no connection, and returns for how long.
 func (c *cutFollowers) see(app string, now time.Time) time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.follows, app)
 	if c.since == nil {
 		c.since = map[string]time.Time{}
 	}
@@ -561,7 +587,8 @@ func (h *handler) dropReplacement(nf *postgres.Instance) {
 	h.store.Forget(nf.ID)
 }
 
-func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance) {
+// replaceIfBroken is one look at fol. ahead is whether its app has a note of noteAhead.
+func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead bool) {
 	if h == nil || h.store == nil || !h.live() || fol == nil {
 		return
 	}
@@ -571,15 +598,23 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance) {
 	}
 	// Nearly every follower is connected, and then the controller is not asked (NEW-210).
 	recovering, connected, ok := queryFollower(fol)
+	if ok && recovering && connected && ahead {
+		h.followsAgain(fol)
+		return
+	}
 	if !ok || recovering && connected {
 		h.cut.over(fol.App)
 		return
+	}
+	primary, err := h.store.Get(fol.LeaderID)
+	if recovering && err == nil && primary != nil {
+		// Before the reasons to wait: the primary writes on meanwhile.
+		h.noteAhead(fol, primary)
 	}
 	if h.skipFollowerReplace(fol) != "" {
 		h.cut.over(fol.App)
 		return
 	}
-	primary, err := h.store.Get(fol.LeaderID)
 	if err != nil || primary == nil {
 		return
 	}

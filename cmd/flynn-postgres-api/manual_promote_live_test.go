@@ -53,6 +53,8 @@ type pgNode struct {
 	unnamed bool
 	// system is the identifier of its data. initdb gives another one.
 	system string
+	// promoted is how often its data were promoted: the timeline is one more.
+	promoted int
 }
 
 // shutdownWAL is what a primary writes while it shuts down.
@@ -740,7 +742,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 			if n.recovery {
 				written, recovery = 0, 1
 			}
-			return fmt.Sprintf("id%s|%d|%d|%d", n.system, recovery, replayed, written), nil
+			return fmt.Sprintf("id%s|%d|%d|%d|%d", n.system, recovery, replayed, written, 1+n.promoted), nil
 		case sqlReceivers:
 			if receives {
 				return "1", nil

@@ -466,6 +466,13 @@ copy keeps the one of its primary. So a follower and a primary with different id
 have different data. A primary with the same identifier that is behind what the follower
 has replayed lost changes, for example because its volume is an older one.
 
+Such a primary writes on, and its position passes that of the follower. It still lacks the
+changes. So while it is behind, the plugin notes on the app of the follower that this had
+more (app metadata `flynn-postgres-ahead`), and the follower counts as the last copy as long
+as the note is there. The plugin removes the note when the follower replays again what the
+primary writes, for example after the primary got its own volume back. It writes the note
+only when it sees both servers while the primary is behind. It looks every 5 seconds.
+
 `pg:upgrade` and `pg:maintenance` are refused in both cases, and nothing is changed. They
 are also refused while the primary or a follower cannot be read: start such a follower or
 remove it, and try again. A follower that is still being made does not count. To use the

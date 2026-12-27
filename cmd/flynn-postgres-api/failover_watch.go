@@ -321,7 +321,7 @@ func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 		targets []*postgres.Instance
 		needs   *postgres.Instance
 	}
-	groups, target := map[string]*failoverGroup{}, map[string]bool{}
+	groups, target, ahead := map[string]*failoverGroup{}, map[string]bool{}, aheadApps(apps)
 	group := func(ref string) *failoverGroup {
 		if leader := h.store.Known(ref); leader != nil {
 			ref = leader.App
@@ -357,7 +357,7 @@ func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 			for _, fol := range g.targets {
 				// One on the host of the lost primary would hold up the next look.
 				if !term.down.down(fol.ID) {
-					h.replaceIfBroken(t, fol)
+					h.replaceIfBroken(t, fol, ahead[fol.App])
 				}
 			}
 		})
@@ -365,7 +365,7 @@ func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 	if system {
 		h.startMissingPlatformReplicas(term)
 	}
-	h.startFollowerChecks(term, target)
+	h.startFollowerChecks(term, target, ahead)
 	// A new copy is in no resource until it has caught up, and the reaper would
 	// take it for one that nothing uses.
 	if len(h.copies) == 0 && h.reapDue(&h.lastReap) {
@@ -379,11 +379,11 @@ func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 
 // startFollowerChecks replaces the followers that left recovery. The failover
 // targets are checked with their primary.
-func (h *handler) startFollowerChecks(term *failoverTerm, target map[string]bool) {
+func (h *handler) startFollowerChecks(term *failoverTerm, target, ahead map[string]bool) {
 	for _, fol := range h.store.All() {
 		if fol != nil && fol.Role == postgres.RoleFollower && !target[fol.App] {
 			h.work.start(term.ctx, h.checks, []string{fol.App}, func(t *workTask) {
-				h.replaceIfBroken(t, fol)
+				h.replaceIfBroken(t, fol, ahead[fol.App])
 			})
 		}
 	}

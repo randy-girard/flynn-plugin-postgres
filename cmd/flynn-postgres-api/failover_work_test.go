@@ -129,7 +129,7 @@ func (h *handler) settleSwitches(down *failoverDowntime) {
 }
 
 func (h *handler) replaceBrokenFollowers() {
-	h.startFollowerChecks(newFailoverTerm(), nil)
+	h.startFollowerChecks(newFailoverTerm(), nil, aheadApps(listedApps(h)))
 	waitForWork(h)
 }
 

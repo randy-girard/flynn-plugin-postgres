@@ -17,8 +17,9 @@ import (
 // ask to delete before this has compared the two.
 
 // sqlDataOf is the identifier of a server's data, whether it is in recovery, how far it has
-// replayed the WAL of its primary, and how far its own WAL is. Every role may read it.
-const sqlDataOf = `SELECT system_identifier, pg_is_in_recovery()::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0), CASE WHEN pg_is_in_recovery() THEN 0 ELSE pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') END FROM pg_control_system()`
+// replayed the WAL of its primary, how far its own WAL is, and its timeline. Every role may
+// read it.
+const sqlDataOf = `SELECT system_identifier, pg_is_in_recovery()::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0), CASE WHEN pg_is_in_recovery() THEN 0 ELSE pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') END, CASE WHEN pg_is_in_recovery() THEN (SELECT timeline_id FROM pg_control_checkpoint()) ELSE ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int END FROM pg_control_system()`
 
 // serverData says which data a server has.
 type serverData struct {
@@ -28,6 +29,9 @@ type serverData struct {
 	recovery bool
 	// replayed and written are WAL positions.
 	replayed, written int64
+	// timeline goes up by one with each promote. That of a standby is from its last restart
+	// point, and can be some minutes old.
+	timeline int64
 }
 
 func readData(inst *postgres.Instance) (d serverData, err error) {
@@ -36,14 +40,16 @@ func readData(inst *postgres.Instance) (d serverData, err error) {
 		return d, err
 	}
 	f := strings.Split(firstSQLLine(out), "|")
-	if len(f) != 4 || f[0] == "" {
+	if len(f) != 5 || f[0] == "" {
 		return d, fmt.Errorf("unreadable answer %q", firstSQLLine(out))
 	}
 	d.system, d.recovery = f[0], f[1] == "1"
-	if d.replayed, err = strconv.ParseInt(f[2], 10, 64); err == nil {
-		d.written, err = strconv.ParseInt(f[3], 10, 64)
+	for i, to := range []*int64{&d.replayed, &d.written, &d.timeline} {
+		if *to, err = strconv.ParseInt(f[2+i], 10, 64); err != nil {
+			return d, err
+		}
 	}
-	return d, err
+	return d, nil
 }
 
 // readPrimaryData is readData, and an error for a server that takes no writes.
@@ -90,7 +96,13 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 		return fmt.Errorf("%w, so %s stays: read %s: %w", errDataUnknown, old.App, primary.App, err)
 	}
 	if now.has(had) {
-		return nil
+		ahead, err := h.wasAhead(old, had)
+		if err != nil {
+			return fmt.Errorf("%w, so %s stays: read its note: %w", errDataUnknown, old.App, err)
+		}
+		if !ahead {
+			return nil
+		}
 	}
 	why := "began on another, empty volume"
 	if now.system == had.system {
@@ -394,4 +406,75 @@ func hasDataOf(primary *postgres.Instance, retired *ct.App) (bool, error) {
 	}
 	now, err := readPrimaryData(primary)
 	return err == nil && now.system == want, err
+}
+
+// aheadMeta is on the app of a follower that had more than its primary: the identifier of its
+// data. The primary came back on an older volume. It writes on, and its position passes that
+// of the follower, but it never gets the changes that only the follower has.
+const aheadMeta = "flynn-postgres-ahead"
+
+// wasAhead tells whether the data had of fol have changes that its primary never got. Once fol
+// is promoted, its own followers get them.
+func (h *handler) wasAhead(fol *postgres.Instance, had serverData) (bool, error) {
+	if fol.Role != postgres.RoleFollower {
+		return false, nil
+	}
+	app, err := h.client.GetApp(fol.App)
+	if isNotFound(err) {
+		return false, nil
+	}
+	return err == nil && app.Meta[aheadMeta] == had.system, err
+}
+
+// noteAhead notes that fol, which has no connection, has more than primary. One that has more
+// than the follower that was promoted lost it with the failover, and gets no note.
+func (h *handler) noteAhead(fol, primary *postgres.Instance) {
+	if h.answers(primary) != nil {
+		return // Its host can be lost, and this waits for 5 s only.
+	}
+	// The follower first, as in lostData.
+	had, err := readData(fol)
+	if err != nil {
+		return
+	}
+	now, err := readPrimaryData(primary)
+	if err != nil || now.has(had) || now.timeline > had.timeline {
+		return
+	}
+	if ahead, err := h.wasAhead(fol, had); err == nil && !ahead {
+		h.setAhead(fol, had.system)
+	}
+}
+
+// setAhead does nothing when another change has the lock of fol, or when the controller does
+// not answer. The next look tries again.
+func (h *handler) setAhead(fol *postgres.Instance, note string) {
+	if _, release, err := h.claim(fol.App); err == nil {
+		defer release()
+		_ = h.setAppMeta(fol.App, aheadMeta, note)
+	}
+}
+
+// followsAgain removes the note of fol, which is connected, once it replays what its primary
+// writes. A follower on another history connects too, but only for a moment.
+func (h *handler) followsAgain(fol *postgres.Instance) {
+	has, err := readData(fol)
+	if err != nil {
+		h.cut.over(fol.App)
+		return
+	}
+	if h.cut.goesOn(fol.App, has.replayed, h.now()) {
+		h.setAhead(fol, "")
+	}
+}
+
+// aheadApps are the names of the apps with such a note.
+func aheadApps(apps []*ct.App) map[string]bool {
+	names := map[string]bool{}
+	for _, app := range apps {
+		if app != nil && app.Meta[aheadMeta] != "" {
+			names[app.Name] = true
+		}
+	}
+	return names
 }
