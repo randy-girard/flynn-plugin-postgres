@@ -221,6 +221,8 @@ func (r *promoteRig) index(op string) int {
 // promoteCtl is the controller: apps, releases, formations and jobs. The maps
 // have the first name of the app as key; its ID is id-<key>.
 type promoteCtl struct {
+	deployments    []*ct.Deployment
+	deploymentsErr error
 	controller.Client
 	rig      *promoteRig
 	mu       sync.Mutex
@@ -294,6 +296,10 @@ func (c *promoteCtl) key(ref string) string {
 		}
 	}
 	return ref
+}
+
+func (c *promoteCtl) DeploymentList(string) ([]*ct.Deployment, error) {
+	return c.deployments, c.deploymentsErr
 }
 
 // serving is the key of the app whose job registers as service name.
@@ -539,7 +545,6 @@ func (c *promoteCtl) PutResource(r *ct.Resource) error {
 	c.rig.op("put resource %s", r.ID)
 	return nil
 }
-func (c *promoteCtl) DeploymentList(string) ([]*ct.Deployment, error) { return nil, nil }
 func (c *promoteCtl) GetRelease(id string) (*ct.Release, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

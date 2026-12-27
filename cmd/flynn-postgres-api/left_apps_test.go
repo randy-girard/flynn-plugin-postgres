@@ -8,6 +8,7 @@ import (
 	"time"
 
 	postgres "github.com/randy-girard/flynn-plugin-postgres"
+	ct "github.com/randy-girard/flynn/controller/types"
 )
 
 // newTwiceRig is after two failovers. fol serves the name gonePostgres, leader was
@@ -83,6 +84,44 @@ func TestAppsStayOnANameThatIsServed(t *testing.T) {
 		r.moveLeftApps()
 		if got := r.appURL(t); got != r.url || r.deploys() != 0 {
 			t.Errorf("%s: the app moved to %s, %d deploys", name, got, r.deploys())
+		}
+	}
+}
+
+// Each place in which an app can have the name is enough, and an app whose release cannot be
+// read is asked again: it is on a stopped primary, and nobody else says so.
+func TestWhereAnAppUsesANameThatNobodyServes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(r *procRig, tenant *ct.Release)
+		used   bool
+		err    bool
+	}{
+		"only its release": {func(r *procRig, _ *ct.Release) {
+			r.ctl.resources[0].Env = map[string]string{"FLYNN_POSTGRES": r.fol.App}
+		}, true, false},
+		"only its resource": {func(r *procRig, rel *ct.Release) { rel.Env = nil }, true, false},
+		"only one of its processes": {func(r *procRig, rel *ct.Release) {
+			r.ctl.resources[0].Env = map[string]string{"FLYNN_POSTGRES": r.fol.App}
+			rel.Processes = map[string]ct.ProcessType{"web": {}, "worker": {Env: rel.Env}}
+			rel.Env = nil
+		}, true, false},
+		"nothing": {func(r *procRig, rel *ct.Release) {
+			r.ctl.resources[0].Env, rel.Env = map[string]string{"FLYNN_POSTGRES": r.fol.App}, nil
+		}, false, false},
+		"its release cannot be read": {func(r *procRig, _ *ct.Release) {
+			r.ctl.resources[0].Env = map[string]string{"FLYNN_POSTGRES": r.fol.App}
+			r.flaky.release = "shop"
+		}, false, true},
+	} {
+		r := newTwiceRig(t)
+		tc.change(r, r.ctl.releases[r.ctl.current["shop"]])
+		old := postgres.InstanceFromEnv(r.leader.ID, r.leader.App, r.ctl.currentRelease(t, r.leader.App).Env)
+		if old.StableService() == gonePostgres {
+			old.ServiceAlias = ""
+		}
+		used, err := r.h.appsStillOn(old, r.fol)
+		if used != tc.used || (err != nil) != tc.err {
+			t.Errorf("%s: %v %v", name, used, err)
 		}
 	}
 }

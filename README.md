@@ -296,7 +296,7 @@ Its follower is promoted when all of this is true (`pluginkit.Sightings.CrashFai
   job waits only after that. A controller that gives no `restarts` never has a crash loop;
 - no API process got a position from it for 2 minutes, and the lease holder has asked
   for that long;
-- the release of the app is the only one with a job or a formation, and no process
+- one release of the app has a job or a formation, and no deploy of it runs. No process
   has the lock of the primary or of the follower (a stored switch counts too);
 - the follower has the last position that a process read. It must be from one of the runs
   that the scheduler counted, and at most 30 seconds older than the end of that run. When

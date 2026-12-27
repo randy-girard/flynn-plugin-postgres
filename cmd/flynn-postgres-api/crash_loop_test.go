@@ -24,6 +24,7 @@ type crashing struct {
 	down *failoverDowntime
 	said []string
 	runs int
+	on   string // the release of the jobs, "" for that of the app
 }
 
 func newCrashing(t *testing.T) *crashing {
@@ -73,9 +74,13 @@ func (c *crashing) crash(n int32) {
 	c.node(c.leader.App).up = false
 	c.primary.end(c.now)
 	c.runs++
+	on := c.on
+	if on == "" {
+		on = c.ctl.currentRelease(c.t, c.leader.App).ID
+	}
 	c.primary.jobs = append(c.primary.jobs, &ct.Job{
 		UUID: "job-" + string(rune('a'+c.runs)), State: ct.JobStatePending, Restarts: &n,
-		ReleaseID: c.ctl.currentRelease(c.t, c.leader.App).ID,
+		ReleaseID: on,
 	})
 }
 
@@ -183,6 +188,36 @@ func TestNoFailoverFromACrashLoop(t *testing.T) {
 	}
 }
 
+// A promote, a new login and more change the release of the app without a restart, so the
+// job runs on an older one until the next deploy. A deploy looks the same for a while: it
+// sets the release of the app at its end.
+func TestACrashLoopOnAnOlderRelease(t *testing.T) {
+	for status, want := range map[string]bool{"": true, "complete": true, "failed": true, "running": false, "pending": false, "error": false} {
+		c := newCrashing(t)
+		if status == "error" {
+			c.ctl.deploymentsErr = errors.New("the controller does not answer")
+		} else if status != "" {
+			c.ctl.deployments = []*ct.Deployment{{Status: "complete"}, {Status: status}}
+		}
+		was := c.ctl.currentRelease(t, c.leader.App)
+		next := *was
+		next.ID, next.Env = "", cloneEnv(was.Env)
+		next.Env["X"] = "stamped"
+		if err := c.ctl.CreateRelease(c.leader.App, &next); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ctl.SetAppRelease(c.leader.App, next.ID); err != nil {
+			t.Fatal(err)
+		}
+		c.on = was.ID
+		c.loop()
+		c.both(3 * time.Minute)
+		if c.promoted() != want {
+			t.Errorf("deployment %q: promoted %v; ops %v; log %v", status, c.promoted(), c.ops, c.said)
+		}
+	}
+}
+
 // A run gives a position. The follower has to have that one, and the two minutes count
 // from there.
 func TestARunInACrashLoopThatAnswers(t *testing.T) {
@@ -279,7 +314,11 @@ func TestARunThatBeginsDuringTheFailover(t *testing.T) {
 	for name, begin := range map[string]func(c *crashing){
 		"the controller lists it": func(c *crashing) { c.begin(false) },
 		"it answers":              func(c *crashing) { c.node(c.leader.App).up, c.node(c.fol.App).severed = true, true },
-		"nothing begins":          nil,
+		"it follows another primary now": func(c *crashing) {
+			env := c.ctl.releases[c.ctl.current[c.leader.App]].Env
+			env["FLYNN_POSTGRES_ROLE"], env["FLYNN_POSTGRES_LEADER"] = "follower", "postgresql-other-1"
+		},
+		"nothing begins": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newCrashing(t)
@@ -304,6 +343,27 @@ func TestARunThatBeginsDuringTheFailover(t *testing.T) {
 				t.Error("this one does not count: nothing was stopped")
 			}
 		})
+	}
+}
+
+// The list of this process can say that the instance is no primary any more.
+func TestACrashLoopOfAnInstanceThatIsNoPrimary(t *testing.T) {
+	for role, want := range map[postgres.Role]bool{postgres.RoleDeposed: false, postgres.RoleFollower: false, postgres.RolePrimary: true} {
+		c := newCrashing(t)
+		c.loop()
+		c.both(80 * time.Second)
+		c.now = c.now.Add(autoFailoverGrace)
+		c.clearOps()
+		jobs, err := c.h.listAppJobs(c.leader.App)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leader := *c.leader
+		leader.Role = role
+		c.h.considerCrashLoop(nil, newFailoverDowntime(), c.fol, &leader, jobs)
+		if c.promoted() != want || !want && len(c.changed()) > 0 {
+			t.Errorf("%s: promoted %v; ops %v; log %v", role, c.promoted(), c.ops, c.said)
+		}
 	}
 }
 
