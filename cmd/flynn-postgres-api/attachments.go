@@ -171,7 +171,7 @@ func (h *handler) allResources() ([]*ct.Resource, error) {
 // cutoverAttachedAppsReport rewrites the controller resource rows of
 // previous and promoted to promoted, deploys each attached app with the new
 // env and waits for it, and returns what it changed (one per app, with the
-// changed *_URL values of its release). An app that does not move is in the
+// changed URLs and hosts of its release). An app that does not move is in the
 // error, and the others move; running it again finishes the rest (rows already
 // moved and apps already deployed are no-ops).
 func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
@@ -280,11 +280,11 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 	return out, errors.Join(errs...)
 }
 
-// changedURLEnv is the *_URL keys of after whose value differs from before.
+// changedURLEnv is the *_URL and *HOST keys of after whose value differs from before.
 func changedURLEnv(before, after map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range after {
-		if (k == "DATABASE_URL" || strings.HasSuffix(k, "_URL")) && before[k] != v {
+		if (k == "PGHOST" || strings.HasSuffix(k, "_URL") || strings.HasSuffix(k, "_HOST")) && before[k] != v {
 			out[k] = v
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
@@ -248,5 +250,49 @@ func TestPromoteTaskPrintsMovedAppsWithoutSecrets(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "shop-a") || !strings.Contains(string(out), "DATABASE_URL") || strings.Contains(string(out), "secretpw") {
 		t.Fatalf("output %q", out)
+	}
+}
+
+// The list of the moved apps lacked one that has only a host, and one whose deploy ended after
+// the promote had given up: the next promote had nothing to do for it.
+func TestThePromoteListsEveryAppThatItMoved(t *testing.T) {
+	rig, leader, fol := newPromoteRig(t, false)
+	withTenant(t, rig, leader, fol)
+	rig.ctl.listApps = true
+	rig.ctl.addApp("split", map[string]string{"PGHOST": leader.ServiceHost, "POSTGRES_HOST": leader.ServiceHost, "FLYNN_POSTGRES": leader.App, "PGUSER": "u"})
+	// Its owner moved this one.
+	rig.ctl.releases["rel-own"] = &ct.Release{ID: "rel-own", Env: map[string]string{"DATABASE_URL": leader.ConnectionURL()}}
+	rig.ctl.addApp("moved-before", map[string]string{"DATABASE_URL": strings.Replace(leader.ConnectionURL(), leader.ServiceHost, fol.ServiceHost, 1)})
+	rig.ctl.resources[0].Apps = append(rig.ctl.resources[0].Apps, "split", "moved-before")
+	was, split := rig.ctl.current["shop-a"], rig.ctl.current["split"]
+	rig.ctl.failDeploy = map[string]error{"shop-a": errors.New("deploy timed out")}
+	if rec := rig.post("/databases/"+fol.ID+"/promote", "{}"); rec.Code == 200 || !strings.Contains(rec.Body.String(), "deploy timed out") {
+		t.Fatalf("not the state to test: %d %s", rec.Code, rec.Body)
+	}
+	rig.ctl.failDeploy = nil
+	for id, r := range rig.ctl.releases { // the deployment ends by itself
+		if strings.Contains(r.Env["DATABASE_URL"], fol.ServiceHost) && r.Env["APP_SETTING"] != "" {
+			rig.ctl.current["shop-a"] = id
+			done := time.Now()
+			rig.ctl.deployments = []*ct.Deployment{
+				{ID: "d3", OldReleaseID: "rel-own", NewReleaseID: rig.ctl.current["moved-before"], FinishedAt: &done},
+				{ID: "d2", OldReleaseID: was, NewReleaseID: id, FinishedAt: &done},
+				{ID: "d1", OldReleaseID: split, NewReleaseID: rig.ctl.current["split"], FinishedAt: &done},
+			}
+		}
+	}
+	made := rig.ctl.current["shop-a"]
+	rig.ctl.deployments = append([]*ct.Deployment{{ID: "d4", OldReleaseID: rig.ctl.current["moved-before"], NewReleaseID: "rel-other", FinishedAt: rig.ctl.deployments[0].FinishedAt}}, rig.ctl.deployments...)
+	rec := rig.post("/databases/"+fol.ID+"/promote", "{}")
+	var res postgres.PromoteResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != 200 || made == was || rig.ctl.current["shop-a"] != made {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	got := map[string]string{}
+	for _, a := range res.Rewritten {
+		got[a.App] = strings.Join(slices.Sorted(maps.Keys(a.Env)), " ")
+	}
+	if !strings.Contains(got["shop-a"], "DATABASE_URL") || got["split"] != "PGHOST POSTGRES_HOST" || got["moved-before"] != "" {
+		t.Errorf("listed %v", got)
 	}
 }

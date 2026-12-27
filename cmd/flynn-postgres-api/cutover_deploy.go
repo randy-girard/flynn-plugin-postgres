@@ -25,8 +25,8 @@ type tenantHeadReleaseClient interface {
 // deployTenantPostgresEnv forks the attached app's release with URLs pointing
 // at the promoted primary, CreateDeployment, and waits until that deploy
 // finishes. Isolated datastore apps are skipped. The old primary stays up
-// until this returns, then DropPrevious can delete it. The result is the *_URL
-// values that changed in the release of the app.
+// until this returns, then DropPrevious can delete it. The result is the URLs
+// and hosts that changed in the release of the app.
 func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, promoted *postgres.Instance) (map[string]string, error) {
 	if c == nil || promoted == nil || strings.TrimSpace(appRef) == "" {
 		return nil, nil
@@ -48,7 +48,10 @@ func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, prom
 	next.Processes = cloneProcesses(rel.Processes)
 	rewriteReleasePostgresURLs(&next, previous, promoted)
 	if envEqual(rel.Env, next.Env) && processesEnvEqual(rel.Processes, next.Processes) {
-		return nil, moveStillDeploys(c, app, rel, previous, promoted)
+		if err := moveStillDeploys(c, app, rel, previous, promoted); err != nil {
+			return nil, err
+		}
+		return movedBefore(c, app, postgresCutoverNote(previous, promoted)), nil
 	}
 	stampSystemDeployMeta(&next, postgresCutoverNote(previous, promoted))
 	if err := c.CreateRelease(app.ID, &next); err != nil {
@@ -60,12 +63,40 @@ func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, prom
 	if err := c.DeployAppRelease(app.ID, next.ID, stop); err != nil {
 		return nil, fmt.Errorf("deploy %s onto %s: %w", app.Name, promoted.App, err)
 	}
+	return changedInRelease(rel, &next), nil
+}
+
+func changedInRelease(before, after *ct.Release) map[string]string {
 	changed := map[string]string{}
-	for name, p := range next.Processes {
-		maps.Copy(changed, changedURLEnv(rel.Processes[name].Env, p.Env))
+	for name, p := range after.Processes {
+		maps.Copy(changed, changedURLEnv(before.Processes[name].Env, p.Env))
 	}
-	maps.Copy(changed, changedURLEnv(rel.Env, next.Env))
-	return changed, nil
+	maps.Copy(changed, changedURLEnv(before.Env, after.Env))
+	return changed
+}
+
+// movedBefore is what the deployment of the release that runs changed, when an earlier try of
+// the same move (note) made that release and gave up before the deployment ended. It is only
+// for the report, so what cannot be read is left out.
+func movedBefore(c tenantDeployClient, app *ct.App, note string) map[string]string {
+	h, ok := c.(tenantHeadReleaseClient)
+	live, err := c.GetAppRelease(app.ID)
+	if !ok || err != nil || live == nil || live.Meta[metaSystemDeployNote] != note {
+		return nil
+	}
+	list, err := h.DeploymentList(app.ID)
+	if err != nil {
+		return nil
+	}
+	for _, d := range list {
+		if d == nil || d.NewReleaseID != live.ID || d.OldReleaseID == live.ID {
+			continue
+		}
+		if old, err := h.GetRelease(d.OldReleaseID); err == nil && old != nil {
+			return changedInRelease(old, live)
+		}
+	}
+	return nil
 }
 
 // moveStillDeploys is an error when head, which moves app to promoted, is the
