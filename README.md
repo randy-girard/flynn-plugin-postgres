@@ -310,8 +310,8 @@ begun in between. When the follower lacks that one, the primary is started again
 What the primary acknowledged after that position can be lost: up to 30 seconds of that
 run, and what it took in later runs that were too short for a sample.
 
-There is one such try in an hour (app metadata `flynn-crash-failover` on the instance
-that gets the role). After it a crash loop only leads to a line in the log, and to
+There is one such try in an hour (app metadata `flynn-crash-failover` on the primary and
+on the follower). After it a crash loop only leads to a line in the log, and to
 `crash_loop` in `pg:info`: the cause is likely in the data or in a setting.
 
 These are left out: a primary that gives a position in each short run, one that answered

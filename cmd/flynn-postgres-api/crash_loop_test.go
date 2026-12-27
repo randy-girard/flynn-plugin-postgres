@@ -345,6 +345,12 @@ func TestWritesWhileACrashLoopIsStopped(t *testing.T) {
 			if c.promoted() != tc.want {
 				t.Fatalf("promoted %v; ops %v; log %v", c.promoted(), c.ops, c.said)
 			}
+			for _, name := range []string{c.leader.App, c.fol.App} {
+				// One of them can be replaced within the hour, and that is no new try.
+				if app, _ := c.ctl.GetApp(name); app.Meta[pluginkit.MetaCrashFailover] == "" {
+					t.Errorf("%s has no mark of this try: %v", name, app.Meta)
+				}
+			}
 			if !tc.want && c.ctl.runningRelease(c.leader.App) == "" {
 				t.Errorf("the old primary does not run again; ops %v", c.ops)
 			}

@@ -269,7 +269,7 @@ func (h *handler) beginCrashFailover(leader, fol *postgres.Instance) (int64, []*
 	if err != nil {
 		return 0, nil, err
 	}
-	return target, jobs, pluginkit.MarkCrashFailover(h.client, fol.App, h.now())
+	return target, jobs, pluginkit.BeginCrashFailover(h.client, leader.App, fol.App, h.now())
 }
 
 // crashTarget is the position that the follower must have when the failover has stopped
