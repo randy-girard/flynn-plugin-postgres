@@ -527,7 +527,7 @@ func TestARefusalNamesTheFollowerWithoutItsMark(t *testing.T) {
 	if _, err := r.h.promoteFollower(two.ID, promoteOptions{PrimaryDown: true, Target: 4000}); err != nil {
 		t.Fatal(err)
 	}
-	want := "the release of the follower " + r.fol.App + " that can have more data cannot be written yet. If that lasts, remove " + r.fol.App + " and add a new follower"
+	want := "the release of the follower " + r.fol.App + " that can have more data is not written yet. If that lasts, remove " + r.fol.App + " and add a new follower"
 	_, promote := r.h.promoteFollower(two.ID, promoteOptions{})
 	_, upgrade := r.h.startUpgrade(two.ID, r.h.upgradeOptions(postgres.ModeLogical, ""))
 	for name, err := range map[string]error{"promote": promote, "upgrade": upgrade, "maintenance": r.h.refreshInstanceImage(mustGet(t, r.store, two.ID))} {
@@ -543,5 +543,61 @@ func TestARefusalNamesTheFollowerWithoutItsMark(t *testing.T) {
 	r.h.settleSwitches(newFailoverDowntime())
 	if len(r.marked()) != 0 {
 		t.Errorf("stored on %v", r.marked())
+	}
+}
+
+// An API process can end at each controller write of a promote, and another one finishes it. A
+// healthy follower whose release already names the new primary was left without a job.
+func TestAHealthyFollowerRunsAfterAPromoteThatWasCutShort(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		for at := 1; at < 60; at++ {
+			rig, two, leader, fol := overlapRig(t, false)
+			same := rig.addFollower(leader, false)
+			rig.ctl.apps[same.App].Meta = map[string]string{"flynn-system-app": "true"}
+			rig.node(same.App).replay = rig.node(fol.App).replay
+			two.adoptFailoverTargets(rig.ctl)
+			ctl := &crashCtl{promoteCtl: rig.ctl, at: at, after: after}
+			rig.h.client = ctl
+			crashed := crashes(func() { _, _ = rig.h.promoteFollower(fol.ID, promoteOptions{}) })
+			rig.h.client = rig.ctl
+			two.adoptFailoverTargets(rig.ctl)
+			for range 4 {
+				two.settleSwitches(newFailoverDowntime())
+			}
+			if run, cur := rig.ctl.runningRelease(same.App), rig.ctl.current[same.App]; run != cur || len(rig.marked()) != 0 {
+				t.Errorf("after %v, write %d %q: the follower runs on %q, its release is %q; stored %v", after, at, ctl.op, run, cur, rig.marked())
+			}
+			if !crashed {
+				break
+			}
+		}
+	}
+}
+
+// A follower with 4500 of 4000 gives no answer at the second failover. That says less than
+// what is known from the first one, so it is replaced and nobody has to decide.
+func TestASilentFollowerKeepsItsOlderMark(t *testing.T) {
+	for _, silent := range []bool{true, false} {
+		r := newCutOffRig(t)
+		r.onRestart = nil
+		two, three := r.addFollower(r.leader, false), r.addFollower(r.leader, false)
+		r.node(two.App).replay, r.node(three.App).replay, r.node(r.fol.App).replay = 4000, 4000, 4500
+		killPrimary(r.promoteRig, r.leader)
+		if _, err := r.h.promoteFollower(two.ID, promoteOptions{Force: true}); err != nil {
+			t.Fatal(err)
+		}
+		r.node(two.App).wal, r.node(three.App).replay = 4200, 4200
+		r.node(r.fol.App).unreadable = silent
+		killPrimary(r.promoteRig, mustGet(t, r.store, two.ID))
+		if _, err := r.h.promoteFollower(three.ID, promoteOptions{Force: true}); err != nil {
+			t.Fatal(err)
+		}
+		want := "4200 4500"
+		if silent {
+			want = "4000 4500"
+		}
+		if got := r.mark(r.fol.App); got != want {
+			t.Errorf("silent %v: mark %q, want %q", silent, got, want)
+		}
 	}
 }

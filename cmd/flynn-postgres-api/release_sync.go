@@ -237,6 +237,12 @@ func (h *handler) finishPromote(fol *postgres.Instance, rel *ct.Release, all []l
 	if err != nil {
 		return nil, err
 	}
+	// A process that ended early can have written the release of a follower without starting it.
+	for _, l := range all {
+		if l.Role == postgres.RoleFollower && l.App != fol.App && l.follows(fol) {
+			h.store.Refresh(l.Instance)
+		}
+	}
 	h.store.SetServiceAlias(fol.App, alias)
 	_ = h.store.SetReplicaPending(fol.App, next.ReplicaPending)
 	if res.Promoted, err = h.store.Get(fol.App); err != nil {

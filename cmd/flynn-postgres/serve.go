@@ -70,7 +70,12 @@ func servePostgres() error {
 	defer inst.stop()
 
 	if err := waitLocalPort("127.0.0.1:5432", 60*time.Second, inst.exited); err != nil {
-		return err
+		select {
+		case <-inst.exited:
+			return fmt.Errorf("%w: %v", err, inst.err)
+		default:
+			return err
+		}
 	}
 	postgres.LogEngineVersion(os.Stderr)
 	ensurePgStatStatements(bin)

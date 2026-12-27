@@ -492,6 +492,9 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance, hadMore string) er
 	next := *fol
 	if err == nil && before != nil {
 		next.HadMore = firstNonEmptyLocal(hadMore, before.Env[postgres.EnvHadMore])
+		if old := before.Env[postgres.EnvHadMore]; old != "" && strings.HasSuffix(hadMore, " 0") {
+			next.HadMore = old // no answer now, but what it had more is known
+		}
 		err = h.stampIsolatedRole(&next)
 	}
 	if err != nil && hadMore != "" && !isNotFound(err) {
@@ -502,7 +505,7 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance, hadMore string) er
 	}
 	if why, err := h.ownData(fol); err != nil {
 		return err
-	} else if why != "" && !h.lostItsHost(fol, next.HadMore) {
+	} else if why != "" && !h.lostItsHost(fol, firstNonEmptyLocal(hadMore, next.HadMore)) {
 		h.logFailover("follower not restarted for its new primary", "app", fol.App, "reason", why)
 		return nil
 	}

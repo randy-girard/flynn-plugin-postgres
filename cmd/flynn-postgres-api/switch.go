@@ -237,7 +237,7 @@ func (h *handler) waitsForMark(apps ...*ct.App) string {
 			if fol, err := h.liveInstance(name); isNotFound(err) || err == nil && (fol.Role != postgres.RoleFollower || fol.HadMore != "") {
 				continue
 			}
-			text += fmt.Sprintf(". It waits: the release of the follower %[1]s that can have more data cannot be written yet. If that lasts, remove %[1]s and add a new follower", name)
+			text += fmt.Sprintf(". It waits: the release of the follower %[1]s that can have more data is not written yet. If that lasts, remove %[1]s and add a new follower", name)
 		}
 	}
 	return text
