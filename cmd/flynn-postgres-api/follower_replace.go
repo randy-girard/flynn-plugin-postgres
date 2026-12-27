@@ -114,12 +114,61 @@ func (h *handler) upgradeInProgress(id string) bool {
 	return task.Status != postgres.TaskDone && task.Status != postgres.TaskFailed
 }
 
+// followerStreaming is whether fol is a standby that is connected to its primary.
 func (h *handler) followerStreaming(fol *postgres.Instance) bool {
-	if fol == nil || strings.TrimSpace(fol.MaintenanceURL()) == "" {
-		return false
-	}
-	recovering, _, ok := queryFollowerReplay(fol.MaintenanceURL())
+	recovering, connected, ok := queryFollower(fol)
+	return ok && recovering && connected
+}
+
+// followerRecovers is whether fol is a standby, connected or not.
+func (h *handler) followerRecovers(fol *postgres.Instance) bool {
+	recovering, _, ok := queryFollower(fol)
 	return ok && recovering
+}
+
+// sqlFollower is whether a server is in recovery, and its connections to its primary.
+const sqlFollower = `SELECT pg_is_in_recovery()::int, (SELECT count(*) FROM pg_stat_wal_receiver)`
+
+func queryFollower(fol *postgres.Instance) (recovering, connected, ok bool) {
+	if fol == nil || strings.TrimSpace(fol.MaintenanceURL()) == "" {
+		return false, false, false
+	}
+	out, err := runSQL(postgres.ProbeURL(fol.MaintenanceURL(), ""), sqlFollower)
+	if err != nil {
+		return false, false, false
+	}
+	rec, conns, ok := strings.Cut(firstSQLLine(out), "|")
+	return rec == "1", conns != "0", ok
+}
+
+// followerCutOff is how long a standby has no connection to its primary, which answers,
+// before it counts as broken. Postgres tries again every 5 s for ever, also when the primary
+// has already removed the WAL that it needs (wal_keep_size).
+const followerCutOff = 10 * time.Minute
+
+// cutFollowers is since when each follower that has no connection is seen without one.
+type cutFollowers struct {
+	mu    sync.Mutex
+	since map[string]time.Time
+}
+
+func (c *cutFollowers) over(app string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.since, app)
+}
+
+// see notes that app has no connection, and returns for how long.
+func (c *cutFollowers) see(app string, now time.Time) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.since == nil {
+		c.since = map[string]time.Time{}
+	}
+	if _, ok := c.since[app]; !ok {
+		c.since[app] = now
+	}
+	return now.Sub(c.since[app])
 }
 
 // Waits between two tries to replace the same follower. A try copies the whole
@@ -517,14 +566,28 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance) {
 	if fol = h.store.Known(fol.ID); fol == nil || fol.Role != postgres.RoleFollower || h.changing(fol) {
 		return
 	}
-	// Nearly every follower is in recovery, and then the controller is not asked (NEW-210).
-	recovering, _, ok := queryFollowerReplay(postgres.ProbeURL(fol.MaintenanceURL(), ""))
-	if !ok || recovering || h.skipFollowerReplace(fol) != "" {
+	// Nearly every follower is connected, and then the controller is not asked (NEW-210).
+	recovering, connected, ok := queryFollower(fol)
+	if !ok || recovering && connected {
+		h.cut.over(fol.App)
+		return
+	}
+	if h.skipFollowerReplace(fol) != "" {
+		h.cut.over(fol.App)
 		return
 	}
 	primary, err := h.store.Get(fol.LeaderID)
 	if err != nil || primary == nil {
 		return
+	}
+	if recovering {
+		if h.answers(primary) != nil {
+			h.cut.over(fol.App)
+			return
+		}
+		if h.cut.see(fol.App, h.now()) < followerCutOff {
+			return
+		}
 	}
 	if err := h.recreateFollower(t, fol, primary); err != nil && h.log != nil {
 		h.log.Error("replace broken follower", "app", fol.App, "err", err)

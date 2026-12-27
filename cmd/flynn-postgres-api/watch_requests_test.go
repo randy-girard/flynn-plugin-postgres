@@ -97,7 +97,7 @@ func TestAnOutageDoesNotWaitForAFollower(t *testing.T) {
 	var asked []string
 	run := runSQL
 	runSQL = func(connURL, query string) (string, error) {
-		if query == sqlReplayBytes && strings.Contains(connURL, fol.App) {
+		if query == sqlFollower && strings.Contains(connURL, fol.App) {
 			asked = append(asked, connURL)
 		}
 		return run(connURL, query)

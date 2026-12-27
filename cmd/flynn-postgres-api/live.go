@@ -977,8 +977,8 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) (done plug
 			failed(inst.App, err)
 			continue
 		}
-		if h.followerStreaming(inst) {
-			continue
+		if h.followerRecovers(inst) {
+			continue // The watch replaces one that stays without a connection.
 		}
 		if primary, err := h.store.Get(inst.LeaderID); err == nil && primary != nil {
 			if err := h.recreateFollower(nil, inst, primary); err != nil {

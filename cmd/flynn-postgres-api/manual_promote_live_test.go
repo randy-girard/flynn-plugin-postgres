@@ -698,7 +698,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 		if app == "" || byName && rig.node(app).unnamed {
 			return "", errors.New("no such host")
 		}
-		n, receives := rig.node(app), query == sqlReceivers && rig.receives(app)
+		n, receives := rig.node(app), (query == sqlReceivers || query == sqlFollower) && rig.receives(app)
 		rig.mu.Lock()
 		defer rig.mu.Unlock()
 		if !n.up || n.unreadable {
@@ -726,6 +726,15 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 				return "1|" + strconv.FormatInt(n.replay, 10), nil
 			}
 			return "0|" + strconv.FormatInt(n.replay, 10), nil
+		case sqlFollower:
+			answer := []byte("0|0")
+			if n.recovery {
+				answer[0] = '1'
+			}
+			if receives {
+				answer[2] = '1'
+			}
+			return string(answer), nil
 		case sqlDataOf:
 			replayed, written, recovery := n.replay, n.wal, 0
 			if n.recovery {

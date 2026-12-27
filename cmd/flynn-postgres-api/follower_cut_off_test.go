@@ -1,0 +1,135 @@
+package main
+
+import (
+	"testing"
+	"time"
+
+	"github.com/randy-girard/flynn-plugin-postgres"
+)
+
+// cutOffRig is a primary and a follower in recovery that receives nothing from it: the host
+// of the follower was away for longer than the primary keeps its WAL (wal_keep_size).
+type cutOffRig struct {
+	*promoteRig
+	ctl         *replaceCtl
+	leader, fol *postgres.Instance
+	now         time.Time
+}
+
+func newCutOffRig(t *testing.T) *cutOffRig {
+	rig, ctl, leader, fol := brokenFollowerRig(t)
+	ctl.failDeploy = nil
+	r := &cutOffRig{promoteRig: rig, ctl: ctl, leader: leader, fol: fol, now: time.Now()}
+	n := rig.node(fol.App)
+	n.recovery, n.stuck, n.severed, n.replay = true, false, true, 100
+	rig.h.clock = func() time.Time { return r.now }
+	return r
+}
+
+// watch runs the check of the followers for d.
+func (r *cutOffRig) watch(d time.Duration) {
+	for end := r.now.Add(d); r.now.Before(end); r.now = r.now.Add(autoFailoverTick) {
+		r.h.replaceBrokenFollowers()
+	}
+}
+
+// Postgres does not end such a follower, and it stays in recovery for ever. Nothing else
+// makes it a follower again, so it gets a new copy.
+func TestAFollowerThatIsCutOffIsReplaced(t *testing.T) {
+	r := newCutOffRig(t)
+	r.watch(followerCutOff - autoFailoverTick)
+	if len(r.ctl.created) != 0 {
+		t.Fatalf("replaced too soon: %v", r.ctl.created)
+	}
+	r.watch(3 * autoFailoverTick)
+	if len(r.ctl.created) != 1 {
+		t.Fatalf("created %v, want one replacement", r.ctl.created)
+	}
+	if row := r.ctl.resource("res-fol"); urlApp(row.Env) != r.ctl.created[0] {
+		t.Errorf("the resource names %s, want %s", urlApp(row.Env), r.ctl.created[0])
+	}
+}
+
+// Only the time counts in which the primary runs and the follower does not connect.
+func TestAFollowerThatConnectsAgainStays(t *testing.T) {
+	for name, tc := range map[string]struct{ off, on func(r *cutOffRig) }{
+		"it connects": {
+			func(r *cutOffRig) { r.node(r.fol.App).severed = false },
+			func(r *cutOffRig) { r.node(r.fol.App).severed = true },
+		},
+		"it does not answer": {
+			func(r *cutOffRig) { r.node(r.fol.App).up = false },
+			func(r *cutOffRig) { r.node(r.fol.App).up = true },
+		},
+		"the primary does not answer": {
+			func(r *cutOffRig) { r.node(r.leader.App).unreadable = true },
+			func(r *cutOffRig) { r.node(r.leader.App).unreadable = false },
+		},
+		"the primary is down": {
+			func(r *cutOffRig) { killPrimary(r.promoteRig, r.leader) },
+			func(r *cutOffRig) { r.revive() },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newCutOffRig(t)
+			for range 3 {
+				r.watch(followerCutOff - 2*autoFailoverTick)
+				tc.off(r)
+				r.watch(followerCutOff + autoFailoverTick)
+				tc.on(r)
+			}
+			if len(r.ctl.created) != 0 {
+				t.Errorf("replaced: %v", r.ctl.created)
+			}
+		})
+	}
+}
+
+func (r *cutOffRig) revive() {
+	r.node(r.leader.App).up = true
+	r.ctl.mu.Lock()
+	defer r.ctl.mu.Unlock()
+	app := r.ctl.key(r.leader.App)
+	for id := range r.ctl.scale[app] {
+		r.ctl.scale[app][id] = 1
+	}
+}
+
+// The follower of a primary that came back on an empty volume has the only copy. It stays,
+// and the log says why.
+func TestAFollowerOfAnEmptiedPrimaryStays(t *testing.T) {
+	r := newCutOffRig(t)
+	r.node(r.leader.App).system, r.node(r.leader.App).wal = "-new", 50
+	r.node(r.fol.App).replay = 5000
+	log := (&outage{promoteRig: r.promoteRig}).logged(r.h)
+	r.watch(2 * followerCutOff)
+	if len(r.ctl.created) != 0 {
+		t.Errorf("replaced: %v", r.ctl.created)
+	}
+	if n := log("began on another, empty volume"); n == 0 || n > 3 {
+		t.Errorf("the log says %d times that %s has the only copy", n, r.fol.App)
+	}
+	if r.h.replicaHealthy(r.fol, r.leader) {
+		t.Error("the page says that the primary is protected")
+	}
+	if r.h.followerStreaming(r.fol) {
+		t.Error("it counts as a follower that streams")
+	}
+}
+
+// The page says protected only while the replica receives what the primary writes.
+func TestAReplicaThatIsCutOffDoesNotProtect(t *testing.T) {
+	r := newCutOffRig(t)
+	r.node(r.fol.App).replay = 5000
+	if r.h.replicaHealthy(r.fol, r.leader) || r.h.followerStreaming(r.fol) {
+		t.Error("it is connected to nothing")
+	}
+	r.node(r.fol.App).severed = false
+	if !r.h.replicaHealthy(r.fol, r.leader) || !r.h.followerStreaming(r.fol) {
+		t.Error("it streams and has everything")
+	}
+	r.node(r.fol.App).recovery = false
+	if r.h.followerStreaming(r.fol) {
+		t.Error("it is no standby")
+	}
+}

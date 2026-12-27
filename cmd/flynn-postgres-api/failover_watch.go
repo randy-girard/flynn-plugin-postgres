@@ -642,7 +642,7 @@ func (h *handler) ensureAutoFailoverReplica(t *workTask, primary *postgres.Insta
 			return nil
 		}
 		recovering, _, ok := queryFollowerReplay(fol.MaintenanceURL())
-		if ok && !recovering {
+		if ok && !recovering { // replaceIfBroken replaces one that is cut off.
 			return h.recreateFollower(t, fol, primary)
 		}
 		return nil
@@ -768,7 +768,7 @@ func (h *handler) scaleIsolatedUp(app string, tags map[string]map[string]string)
 }
 
 // replicaHealthy is the dashboard's "protected" check while the primary
-// runs: the replica is in recovery, not copying its base backup and within
+// runs: the replica is connected to it, not copying its base backup and within
 // FailoverLagBoundBytes of the primary. Auto-failover with the primary gone
 // uses failoverTargetBehind instead (NEW-33).
 func (h *handler) replicaHealthy(fol, leader *postgres.Instance) bool {
@@ -776,7 +776,7 @@ func (h *handler) replicaHealthy(fol, leader *postgres.Instance) bool {
 		return false
 	}
 	recovering, replay, ok := readReplicaRecovery(fol.MaintenanceURL())
-	if !ok {
+	if !ok || !h.followerStreaming(fol) {
 		return false
 	}
 	wal, wok := readPrimaryWAL(leader.MaintenanceURL())
