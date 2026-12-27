@@ -149,6 +149,9 @@ func TestTheFenceWaitsForAJobWithoutAHost(t *testing.T) {
 			if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("%v, want %q", err, tc.want)
 			}
+			if tc.host != "" && lists > 2 {
+				t.Errorf("%d lists: the job runs, so it does not end by waiting", lists)
+			}
 			if !slices.Contains(scaled, "rel-older") {
 				t.Errorf("scaled %v: the release that the job is of still asks for it", scaled)
 			}
@@ -191,5 +194,32 @@ func TestATargetThatWaitsIsLogged(t *testing.T) {
 				t.Errorf("%d lines, %d with %q", said(line), said(tc.want), tc.want)
 			}
 		})
+	}
+}
+
+// The next wait is said again: after an answer in between, and in the next term.
+func TestANewWaitIsLoggedAgain(t *testing.T) {
+	o, down := newOutage(t), newFailoverDowntime()
+	said, mode := o.logged(o.h), o.h.availability
+	lines := func() int { return said("for over a minute") }
+	for n := 1; n < 3; n++ {
+		o.h.availability = func() (string, error) { return "", errors.New("no answer") }
+		o.run(down, 2*time.Minute)
+		if lines() != n {
+			t.Errorf("%d lines, want %d", lines(), n)
+		}
+		o.h.availability = mode
+		o.run(down, autoFailoverTick)
+	}
+	o.h.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("no answer") }
+	o.run(down, 2*time.Minute)
+	down.reset()
+	o.run(down, 50*time.Second)
+	if lines() != 3 {
+		t.Errorf("%d lines, want 3: the new term has not waited for a minute", lines())
+	}
+	o.run(down, time.Minute)
+	if lines() != 4 {
+		t.Errorf("%d lines, want 4", lines())
 	}
 }

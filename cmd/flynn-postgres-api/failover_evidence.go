@@ -607,7 +607,6 @@ func (h *handler) failOver(down *failoverDowntime, note string, fol, leader *pos
 		return
 	}
 	down.forget(note)
-	down.waits.Over(fol.ID)
 	if res != nil && res.Promoted != nil {
 		h.logFailover("failover promoted", append([]any{"primary", leader.App, "target", res.Promoted.App}, why...)...)
 	}
