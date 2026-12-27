@@ -67,8 +67,11 @@ ORDER BY 1`
 
 // notInMainSQL names what the main database of a new resource could not load: it has
 // pgcrypto and uuid-ossp in public, and the login of an app can neither move nor drop
-// them. No other database has them at first.
-const notInMainSQL = `SELECT format('the extension %s in the schema %s, and a new resource has it in public. Drop it and create it there (CREATE EXTENSION %I SCHEMA public)', e.extname, n.nspname, e.extname)
+// them. Those of the administrator are only in another schema when the app renamed public.
+// No other database has them at first.
+const notInMainSQL = `SELECT format('the extension %s in the schema %s, and a new resource has it in public. ', e.extname, n.nspname) || CASE WHEN pg_has_role(e.extowner, 'USAGE')
+	THEN format('Change what uses it, then drop it and create it there (CREATE EXTENSION %I SCHEMA public)', e.extname)
+	ELSE format('It belongs to the administrator and cannot be dropped, so give the schema its name back (ALTER SCHEMA %I RENAME TO public)', n.nspname) END
 FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname IN ('pgcrypto', 'uuid-ossp') AND n.nspname <> 'public'
 UNION ALL SELECT format('the function %s, and a new resource has the one of the extension pgcrypto or uuid-ossp', p.oid::regprocedure) FROM pg_proc p
 WHERE p.pronamespace = to_regnamespace('public') AND p.proname || '(' || oidvectortypes(p.proargtypes) || ')' IN (` + instanceFunctions + `)
@@ -255,6 +258,9 @@ type appDump struct {
 	execDump
 	// last are the settings to make when every database is loaded.
 	last []lastSetting
+	// login is the one of the source: the owner of its main database, which is the
+	// first in an export.
+	login string
 }
 
 type lastSetting struct{ database, sql string }
@@ -267,9 +273,34 @@ func (*appDump) ListDatabases(ctx context.Context, connURL string) ([]string, er
 	return queryRows(ctx, connURL, db, appDatabasesSQL)
 }
 
-// DumpDatabase waits for a connection. pg_dump has written nothing without one.
+// DumpDatabase waits for a connection. It does not try again once it has written a part
+// of the dump: the second one would come after that part.
 func (d *appDump) DumpDatabase(ctx context.Context, connURL, database string, w io.Writer) error {
-	return whenFree(ctx, func() error { return d.execDump.DumpDatabase(ctx, connURL, database, w) })
+	var broken error
+	err := whenFree(ctx, func() error {
+		out := &writtenTo{Writer: w}
+		err := d.execDump.DumpDatabase(ctx, connURL, database, out)
+		if out.written {
+			broken = err
+			return nil
+		}
+		return err
+	})
+	if broken != nil {
+		return broken
+	}
+	return err
+}
+
+// writtenTo knows whether anything was written.
+type writtenTo struct {
+	io.Writer
+	written bool
+}
+
+func (w *writtenTo) Write(p []byte) (int, error) {
+	w.written = w.written || len(p) > 0
+	return w.Writer.Write(p)
 }
 
 // RestoreDatabase also gives database the encoding, the collation and the settings
@@ -294,7 +325,8 @@ func (d *appDump) RestoreDatabase(ctx context.Context, connURL, database string,
 	if err != nil {
 		return err
 	}
-	had := postgres.ReadDumpDatabase(script)
+	had := postgres.ReadDumpDatabase(script, d.login)
+	d.login = had.Login
 	if _, err := ensureDatabase(ctx, connURL, database, had.Options); err != nil {
 		return err
 	}
@@ -317,7 +349,7 @@ func (d *appDump) RestoreDatabase(ctx context.Context, connURL, database string,
 	for _, sql := range after {
 		d.last = append(d.last, lastSetting{database, sql})
 	}
-	return restoreFile(ctx, connURL, database, dir, archive, had.Owner, loadData, func(msg string) { warnAppCopy("%s: %s", database, msg) })
+	return restoreFile(ctx, connURL, database, dir, archive, had.Login, loadData, func(msg string) { warnAppCopy("%s: %s", database, msg) })
 }
 
 func (d *appDump) finish(ctx context.Context, connURL string) error {

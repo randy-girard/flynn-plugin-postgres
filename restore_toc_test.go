@@ -79,13 +79,14 @@ func TestReadDumpDatabase(t *testing.T) {
 	if got := DatabaseTOCList(toc); strings.Count(got, "\n") != 3 || strings.Contains(got, "ACL") {
 		t.Errorf("entries %q", got)
 	}
-	d := ReadDumpDatabase("SET statement_timeout = 0;\nCREATE DATABASE db_src WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'C';\n\n" +
+	script := "SET statement_timeout = 0;\nCREATE DATABASE db_src WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'C';\n\n" +
 		"ALTER DATABASE db_src OWNER TO app;\n\n\\connect db_src\n\nSET statement_timeout = 0;\n" +
 		"COMMENT ON DATABASE db_src IS 'a;\nb''s';\nALTER DATABASE db_src CONNECTION LIMIT = 7;\nALTER DATABASE db_src IS_TEMPLATE = true;\n" +
 		"ALTER DATABASE db_src SET default_transaction_read_only TO 'on';\nALTER DATABASE db_src SET search_path TO 'app', 'public';\n" +
 		"ALTER ROLE app IN DATABASE db_src SET work_mem TO '8MB';\nALTER ROLE \"An alyst\" IN DATABASE db_src SET work_mem TO '9MB';\nALTER ROLE \"An alyst\" IN DATABASE db_src SET jit TO 'off';\n" +
-		"ALTER DATABASE db_src RENAME TO other;\nDROP DATABASE db_src;\n")
-	if d.Options != "ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'C'" || !slices.Equal(d.Users, []string{"An alyst"}) {
+		"ALTER DATABASE db_src RENAME TO other;\nDROP DATABASE db_src;\n"
+	d := ReadDumpDatabase(script, "")
+	if d.Login != "app" || d.Options != "ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'C'" || !slices.Equal(d.Users, []string{"An alyst"}) {
 		t.Errorf("%+v", d)
 	}
 	before, after := d.Settings("New")
@@ -95,6 +96,10 @@ func TestReadDumpDatabase(t *testing.T) {
 	}
 	if want := []string{`ALTER DATABASE "New" SET default_transaction_read_only TO 'on'`}; !slices.Equal(after, want) {
 		t.Errorf("after %q", after)
+	}
+	// The app gave the database to another role.
+	if d := ReadDumpDatabase(script, "An alyst"); d.Login != "An alyst" || !slices.Equal(d.Users, []string{"app"}) {
+		t.Errorf("%+v", d)
 	}
 }
 

@@ -470,4 +470,33 @@ func TestServerCopyOfARenamedPublicSchema(t *testing.T) {
 	if got := logged.String(); !strings.Contains(got, "WARNING: other: the extension pg_stat_statements ") || strings.Count(got, "WARNING: ") != 1 {
 		t.Errorf("warnings: %q", got)
 	}
+
+	pgtest.Exec(t, src, rename...)
+	err := runAppCopy(context.Background(), "export", src, nil, io.Discard)
+	if err == nil || strings.Count(err.Error(), "ALTER SCHEMA legacy RENAME TO public") != 2 || strings.Contains(err.Error(), "CREATE EXTENSION") || strings.Contains(err.Error(), "pg_stat_statements") {
+		t.Errorf("a renamed schema: %v", err)
+	}
+	pgtest.Exec(t, src, "ALTER SCHEMA public RENAME TO app", "ALTER SCHEMA legacy RENAME TO public")
+	if err := runAppCopy(context.Background(), "export", src, nil, io.Discard); err != nil {
+		t.Error(err)
+	}
+}
+
+// The login can give a database to another role, and has its own privileges there.
+func TestServerCopyOfADatabaseOfAnotherRole(t *testing.T) {
+	s, dstServer := startServer(t), startServer(t)
+	src, dst := s.Resource("src"), dstServer.Resource("dst")
+	pgtest.Exec(t, src, "CREATE ROLE team", "GRANT team TO app_src", "CREATE DATABASE other")
+	pgtest.Exec(t, inDatabase(src, "other"), "CREATE TABLE audit (id int)", "REVOKE UPDATE ON audit FROM current_user",
+		"ALTER ROLE app_src IN DATABASE other SET work_mem TO '9MB'", "ALTER ROLE team IN DATABASE other SET work_mem TO '7MB'", "ALTER DATABASE other OWNER TO team")
+	logged := logAppCopy(t)
+	if err := copyResource(t, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got := pgtest.Exec(t, inDatabase(dst, "other"), "SELECT has_table_privilege('audit', 'UPDATE'), has_table_privilege('audit', 'INSERT'), current_setting('work_mem')"); got != "f|t|9MB" {
+		t.Errorf("privileges and setting: %s", got)
+	}
+	if got := logged.String(); !strings.Contains(got, "the settings of the users team for") || strings.Contains(got, "app_src") {
+		t.Errorf("warnings: %q", got)
+	}
 }

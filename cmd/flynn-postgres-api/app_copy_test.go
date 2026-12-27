@@ -252,6 +252,26 @@ func TestExportFailsForWhatTheLoginCannotRead(t *testing.T) {
 	if err := runAppCopy(context.Background(), "export", appCopyURL, nil, &copied); err != nil || refused != 3 || !strings.Contains(copied.String(), "dump of maindb") {
 		t.Errorf("refused %d times, %v", refused, err)
 	}
+	// What a try wrote before it was refused is not a part of the answer.
+	for _, tc := range []struct{ of, half string }{{appDatabasesSQL, "maindb\x00an"}, {"pg_dump", "half a dump"}} {
+		half := withFakePG(t, "maindb")
+		run, tries := runPG, 0
+		runPG = func(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout io.Writer) error {
+			if strings.Contains(strings.Join(cmd.Args, " "), tc.of) {
+				if tries++; tries == 1 {
+					io.WriteString(stdout, tc.half)
+					return errors.New(`exit status 1: FATAL:  too many connections for role "app"`)
+				}
+			}
+			return run(ctx, cmd, stdin, stdout)
+		}
+		err := runAppCopy(context.Background(), "export", appCopyURL, nil, io.Discard)
+		if tc.of == "pg_dump" && (err == nil || !strings.Contains(err.Error(), "too many connections") || tries != 1) {
+			t.Errorf("a dump that was written in part: %d tries, %v", tries, err)
+		} else if tc.of != "pg_dump" && (err != nil || tries < 2) {
+			t.Errorf("a list that was written in part: %d tries, %v, ran %q", tries, err, half.ran)
+		}
+	}
 
 	f := withFakePG(t, "maindb", "secrets")
 	f.fail = func(args string) error {

@@ -41,8 +41,8 @@ func DatabaseTOCList(toc string) string {
 type DumpDatabase struct {
 	// Options are those of CREATE DATABASE: the encoding and the collation.
 	Options string
-	// Owner is the login of the source.
-	Owner string
+	// Login is the one of the source.
+	Login string
 	// Users have a setting of their own for this database, which is not in
 	// Settings. A new resource does not have them.
 	Users    []string
@@ -61,21 +61,24 @@ var (
 )
 
 // ReadDumpDatabase reads the output of PgRestoreDatabaseCommand. It ignores every
-// other statement.
-func ReadDumpDatabase(script string) DumpDatabase {
-	var d DumpDatabase
+// other statement. login is the one of the source: if it is empty, the owner of the
+// database is taken for it. An app can give a database to another role.
+func ReadDumpDatabase(script, login string) DumpDatabase {
+	d := DumpDatabase{Login: login}
 	for _, sql := range splitStatements(script) {
 		if m := createDatabaseRE.FindStringSubmatch(sql); m != nil {
 			d.Options = m[2]
 		} else if m := databaseOwnerRE.FindStringSubmatch(sql); m != nil {
-			d.Owner = sqlName(m[2])
+			if d.Login == "" {
+				d.Login = sqlName(m[2])
+			}
 		} else if m := alterDatabaseRE.FindStringSubmatch(sql); m != nil {
 			d.settings = append(d.settings, databaseSetting{"ALTER DATABASE ", " " + m[2]})
 		} else if m := commentDatabaseRE.FindStringSubmatch(sql); m != nil {
 			d.settings = append(d.settings, databaseSetting{"COMMENT ON DATABASE ", " " + m[2]})
 		} else if m := userSettingRE.FindStringSubmatch(sql); m != nil {
 			// The login of the app has another name in a new resource.
-			if sqlName(m[1]) == d.Owner {
+			if sqlName(m[1]) == d.Login {
 				d.settings = append(d.settings, databaseSetting{"ALTER ROLE CURRENT_USER IN DATABASE ", " " + m[3]})
 			} else if name := sqlName(m[1]); !slices.Contains(d.Users, name) {
 				d.Users = append(d.Users, name)
