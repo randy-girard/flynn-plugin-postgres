@@ -591,7 +591,11 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 	}
 	if behind, why := h.failoverTargetBehind(fol, target); behind {
 		if down.firstNote(fol.ID, why) {
-			h.logFailover("failover target not promotable", "primary", leader.App, "target", fol.App, "reason", why)
+			msg := "failover target not promotable"
+			if why != stillConnected { // A forced promote would make a second primary.
+				msg += "; when the reason stays, run " + forcedPromote(fol) + " to promote it anyway"
+			}
+			h.logFailover(msg, "primary", leader.App, "target", fol.App, "reason", why)
 		}
 		return
 	}
@@ -652,6 +656,8 @@ func (h *handler) stoppedTarget(app, release string) (int64, bool) {
 	return rec.WAL + 1, true
 }
 
+const stillConnected = "still connected to the primary, so that can run"
+
 // failoverTargetBehind is checked before anything is stopped: with its
 // primary gone a follower receives nothing more, so one that has applied
 // all it received but is still short of target cannot catch up.
@@ -668,7 +674,7 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 	} else if strings.TrimSpace(out) != "0" {
 		// A connection to a host without power ends after 60 s at most
 		// (wal_receiver_timeout).
-		return true, "still connected to the primary, so that can run"
+		return true, stillConnected
 	}
 	at, all, err := readApplied(fol.MaintenanceURL())
 	if err != nil {

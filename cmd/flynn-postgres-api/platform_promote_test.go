@@ -59,7 +59,7 @@ func TestAForcedPromoteOfThePlatformsReplica(t *testing.T) {
 		if o.promoted() {
 			t.Fatalf("%s: not the state to test: the watch promoted it", reason)
 		}
-		if said(reason) == 0 || (said(o.forcedCommand()) > 0) != (reason == "no sighting") || said("pg:promote") > 0 {
+		if said(reason) == 0 || said(o.forcedCommand()) == 0 || said("pg:promote") > 0 {
 			t.Errorf("%s: the log does not name the reason, or not the right command", reason)
 		}
 		if err := promote(false); err == nil || !strings.Contains(err.Error(), o.forcedCommand()) || len(o.opsWith("scale ")) > 0 {
