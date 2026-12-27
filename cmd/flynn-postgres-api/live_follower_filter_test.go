@@ -25,8 +25,8 @@ func TestLiveFollowerAppNamesSkipsTenantAndPluginApps(t *testing.T) {
 	leader := &postgres.Instance{App: "postgresql-fjord-21944"}
 	c := countingReleases{reads: map[string]int{}, fakeAppRelease: fakeAppRelease{
 		apps: map[string]*ct.App{
-			"postgresql-fjord-21944":  {ID: "p", Name: "postgresql-fjord-21944"},
-			"postgresql-orchid-80127": {ID: "f", Name: "postgresql-orchid-80127"},
+			"postgresql-fjord-21944":  {ID: "p", Name: "postgresql-fjord-21944", Meta: metaOf("postgresql-fjord-21944")},
+			"postgresql-orchid-80127": {ID: "f", Name: "postgresql-orchid-80127", Meta: metaOf("postgresql-orchid-80127")},
 			"shop":                    {ID: "shop-id", Name: "shop"},
 			"postgres-plugin":         {ID: "plug", Name: "postgres-plugin", Meta: map[string]string{"flynn-plugin": "true"}},
 		},

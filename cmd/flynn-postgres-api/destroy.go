@@ -86,7 +86,7 @@ func (h *handler) instanceToRemove(ref string) (*postgres.Instance, error) {
 	}
 	// The store asked the controller too, but it does not say why it failed.
 	app, err := h.client.GetApp(ref)
-	if appGone(err) || instanceDeleting(app) {
+	if appGone(err) || instanceDeleting(app) || err == nil && !postgresApp(app) {
 		return nil, postgres.ErrNotFound
 	}
 	if err != nil {
@@ -306,12 +306,11 @@ func instanceDeleting(app *ct.App) bool {
 // and nothing changes. The watch asks again for what is left.
 func (h *handler) deleteInstanceApps(names ...string) error {
 	names = slices.DeleteFunc(names, func(name string) bool {
-		if postgres.IsolatedInstanceApp(name) {
-			return false
-		}
 		app, err := h.client.GetApp(name)
-		_, aside := pluginkit.RetiredFrom(app, postgres.IsolatedInstanceApp)
-		return err != nil || !aside
+		if err != nil {
+			return !postgres.IsolatedInstanceApp(name)
+		}
+		return !postgresApp(app)
 	})
 	for i, name := range slices.Backward(names) {
 		err := h.markDeleting(name)
@@ -358,7 +357,7 @@ func (h *handler) redeleteInstances() error {
 	}
 	var names []string
 	for _, app := range apps {
-		if !instanceDeleting(app) {
+		if !postgresApp(app) || !instanceDeleting(app) {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339, app.Meta[deletingMeta])

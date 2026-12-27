@@ -51,7 +51,7 @@ func loadLivePostgresDepth(c appReleaseClient, name string, depth int) *postgres
 			return inst
 		}
 	}
-	if !postgres.IsolatedInstanceApp(app.Name) {
+	if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 		return nil
 	}
 	return postgres.InstanceFromEnv(app.ID, app.Name, rel.Env)
@@ -76,7 +76,7 @@ func loadLivePostgresByScan(c appReleaseClient, idOrApp string) *postgres.Instan
 		return nil
 	}
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 			continue
 		}
 		if app.Name == idOrApp || app.ID == idOrApp {
@@ -688,7 +688,7 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 	}
 	releases := map[string]*ct.Release{}
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 			continue
 		}
 		rel, relErr := c.GetAppRelease(app.ID)
@@ -716,7 +716,7 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 	}
 	var deleted []string
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 			continue
 		}
 		if app.Meta["flynn-plugin"] == "true" || instanceDeleting(app) {

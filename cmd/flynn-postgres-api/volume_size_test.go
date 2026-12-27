@@ -143,7 +143,7 @@ func TestProvisionRejectsCustomDiskWhenDisabled(t *testing.T) {
 // from, so it gets the leader's volume size.
 func TestStartFollowerInheritsLeaderVolumeSize(t *testing.T) {
 	ctl := newSizeCtl(t, false)
-	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111"})
+	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111", Meta: metaOf("postgresql-leader-11111")})
 	lead := &ct.Release{ID: "lead", Processes: map[string]ct.ProcessType{
 		postgres.ProcessName: {Volumes: []ct.VolumeReq{{Path: postgres.VolumePath, Size: fiveGiB}}},
 	}}
@@ -165,7 +165,7 @@ func TestStartFollowerSmallerRuntimeGetsLeaderVolumeSize(t *testing.T) {
 	ctl := newSizeCtl(t, false)
 	small, _ := ctl.cat.Find(dbruntime.EnginePostgres, "small")
 	bigLeader := 3 * small.Disk
-	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111"})
+	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111", Meta: metaOf("postgresql-leader-11111")})
 	lead := &ct.Release{ID: "lead", Processes: map[string]ct.ProcessType{
 		postgres.ProcessName: {Volumes: []ct.VolumeReq{{Path: postgres.VolumePath, Size: bigLeader}}},
 	}}
@@ -185,7 +185,7 @@ func TestStartFollowerSmallerRuntimeGetsLeaderVolumeSize(t *testing.T) {
 // A follower on a bigger runtime than its leader keeps its own disk.
 func TestStartFollowerLargerRuntimeKeepsItsOwnSize(t *testing.T) {
 	ctl := newSizeCtl(t, false)
-	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111"})
+	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111", Meta: metaOf("postgresql-leader-11111")})
 	lead := &ct.Release{ID: "lead", Processes: map[string]ct.ProcessType{
 		postgres.ProcessName: {Volumes: []ct.VolumeReq{{Path: postgres.VolumePath, Size: fiveGiB}}},
 	}}

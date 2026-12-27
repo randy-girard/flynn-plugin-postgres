@@ -92,7 +92,7 @@ func (f *fakeInstanceControl) JobListActive() ([]*ct.Job, error) {
 
 func TestRefreshIsolatedPluginImageUpdatesArtifact(t *testing.T) {
 	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}},
 		releases: []*ct.Release{{
 			ID:          "old",
 			ArtifactIDs: []string{"img-old"},
@@ -131,7 +131,7 @@ func TestRefreshIsolatedPluginImageUpdatesArtifact(t *testing.T) {
 func TestRefreshIsolatedPluginImageRejectsReleaseShowURI(t *testing.T) {
 	uri := "flynn+http://blobstore.discoverd/plugins/postgres/images/972497a0b74751235134cacdc5e9b2bf791d91294f1a93d954bf790acd776b27.json"
 	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}},
 		releases: []*ct.Release{{
 			ID:          "old",
 			ArtifactIDs: []string{"11111111-1111-1111-1111-111111111111"},
@@ -209,7 +209,7 @@ func TestFailedImageSwapFallsBackToInplace(t *testing.T) {
 
 func TestRefreshIsolatedPluginImageSkipsMatchingImage(t *testing.T) {
 	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}},
 		releases: []*ct.Release{{
 			ID:          "cur",
 			ArtifactIDs: []string{"img-new"},
@@ -235,7 +235,7 @@ func TestRefreshIsolatedPluginImageSkipsTenantApp(t *testing.T) {
 
 func TestRefreshIsolatedPluginImageSkipsEngineBehind(t *testing.T) {
 	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}},
 		releases: []*ct.Release{{
 			ID:          "old",
 			ArtifactIDs: []string{"img-old"},
@@ -478,7 +478,7 @@ func TestStartIsolatedInstanceStampsMetricsPort(t *testing.T) {
 
 func TestStampIsolatedRoleAddsMetricsPort(t *testing.T) {
 	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-orchid-80127"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-orchid-80127", Meta: metaOf("postgresql-orchid-80127")}},
 		releases: []*ct.Release{{
 			ID:  "old",
 			Env: map[string]string{"FLYNN_POSTGRES": "postgresql-orchid-80127", "FLYNN_POSTGRES_ROLE": "primary"},
@@ -500,7 +500,7 @@ func TestStampIsolatedRoleAddsMetricsPort(t *testing.T) {
 func TestRefreshIsolatedPluginImageAddsMetricsPort(t *testing.T) {
 	oldEnv := map[string]string{"ENGINE_VERSION": postgres.EngineVersion(), "FLYNN_POSTGRES": "postgresql-basin-73690"}
 	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}},
 		releases: []*ct.Release{{
 			ID:          "old",
 			ArtifactIDs: []string{"img-old"},
@@ -624,7 +624,7 @@ func TestLiveFollowerAppNamesIgnoresGoneReplica(t *testing.T) {
 	leader := &postgres.Instance{App: "postgresql-fjord-21944", ID: "res-leader"}
 	c := fakeAppRelease{
 		apps: map[string]*ct.App{
-			"postgresql-fjord-21944": {ID: "p", Name: "postgresql-fjord-21944"},
+			"postgresql-fjord-21944": {ID: "p", Name: "postgresql-fjord-21944", Meta: metaOf("postgresql-fjord-21944")},
 		},
 		releases: map[string]*ct.Release{
 			"p": {Env: map[string]string{"FLYNN_POSTGRES": "postgresql-fjord-21944"}},
@@ -643,8 +643,8 @@ func TestLiveFollowerAppNamesFindsReplica(t *testing.T) {
 	leader := &postgres.Instance{App: "postgresql-fjord-21944"}
 	c := fakeAppRelease{
 		apps: map[string]*ct.App{
-			"postgresql-fjord-21944":  {ID: "p", Name: "postgresql-fjord-21944"},
-			"postgresql-orchid-80127": {ID: "f", Name: "postgresql-orchid-80127"},
+			"postgresql-fjord-21944":  {ID: "p", Name: "postgresql-fjord-21944", Meta: metaOf("postgresql-fjord-21944")},
+			"postgresql-orchid-80127": {ID: "f", Name: "postgresql-orchid-80127", Meta: metaOf("postgresql-orchid-80127")},
 		},
 		releases: map[string]*ct.Release{
 			"p": {Env: map[string]string{"FLYNN_POSTGRES": "postgresql-fjord-21944"}},
@@ -688,7 +688,7 @@ func TestLoadLivePostgresFollowsIdentityEnv(t *testing.T) {
 	c := fakeAppRelease{
 		apps: map[string]*ct.App{
 			"shop":             {ID: "shop-id", Name: "shop"},
-			"pg-orchid-xkhthp": {ID: "pg-id", Name: "pg-orchid-xkhthp"},
+			"pg-orchid-xkhthp": {ID: "pg-id", Name: "pg-orchid-xkhthp", Meta: metaOf("pg-orchid-xkhthp")},
 		},
 		releases: map[string]*ct.Release{
 			"shop-id": {Env: map[string]string{"FLYNN_POSTGRES": "pg-orchid-xkhthp"}},
@@ -717,7 +717,7 @@ func TestLoadLivePostgresIgnoresTenantApp(t *testing.T) {
 	c := fakeAppRelease{
 		apps: map[string]*ct.App{
 			"app-one":                 {ID: "app-one", Name: "app-one"},
-			"postgresql-harbor-12345": {ID: "pg-id", Name: "postgresql-harbor-12345"},
+			"postgresql-harbor-12345": {ID: "pg-id", Name: "postgresql-harbor-12345", Meta: metaOf("postgresql-harbor-12345")},
 		},
 		releases: map[string]*ct.Release{
 			"app-one": {Env: map[string]string{
@@ -780,7 +780,7 @@ func TestStampIsolatedRoleRefusesTenantApp(t *testing.T) {
 func TestLoadLivePostgresFindsResourceID(t *testing.T) {
 	c := fakeAppRelease{
 		apps: map[string]*ct.App{
-			"postgresql-upland-88340": {ID: "app-uuid", Name: "postgresql-upland-88340"},
+			"postgresql-upland-88340": {ID: "app-uuid", Name: "postgresql-upland-88340", Meta: metaOf("postgresql-upland-88340")},
 		},
 		releases: map[string]*ct.Release{
 			"app-uuid": {Env: map[string]string{
@@ -799,7 +799,7 @@ func TestLoadLivePostgresFindsResourceID(t *testing.T) {
 func TestLoadLivePostgresFindsControllerResourceID(t *testing.T) {
 	c := fakeAppRelease{
 		apps: map[string]*ct.App{
-			"postgresql-concave-78237": {ID: "app-uuid", Name: "postgresql-concave-78237"},
+			"postgresql-concave-78237": {ID: "app-uuid", Name: "postgresql-concave-78237", Meta: metaOf("postgresql-concave-78237")},
 		},
 		releases: map[string]*ct.Release{
 			"app-uuid": {Env: map[string]string{
@@ -895,8 +895,8 @@ func (f *fakeOrphanReaper) ResourceListAll() ([]*ct.Resource, error) {
 }
 
 func TestReapOrphanPostgresApps(t *testing.T) {
-	orphan := &ct.App{ID: "orphan-id", Name: "postgresql-upland-88340"}
-	kept := &ct.App{ID: "kept-id", Name: "postgresql-quartz-76554"}
+	orphan := &ct.App{ID: "orphan-id", Name: "postgresql-upland-88340", Meta: metaOf("postgresql-upland-88340")}
+	kept := &ct.App{ID: "kept-id", Name: "postgresql-quartz-76554", Meta: metaOf("postgresql-quartz-76554")}
 	plugin := &ct.App{ID: "plugin-id", Name: "postgres-plugin", Meta: map[string]string{"flynn-plugin": "true"}}
 	platform := &ct.App{ID: "plat-id", Name: "postgres"}
 	c := &fakeOrphanReaper{
@@ -922,8 +922,8 @@ func TestReapOrphanPostgresApps(t *testing.T) {
 }
 
 func TestReapKeepsPrimaryAndTenantData(t *testing.T) {
-	primary := &ct.App{ID: "canyon-id", Name: "postgresql-canyon-28550"}
-	follower := &ct.App{ID: "pine-id", Name: "postgresql-pine-93275"}
+	primary := &ct.App{ID: "canyon-id", Name: "postgresql-canyon-28550", Meta: metaOf("postgresql-canyon-28550")}
+	follower := &ct.App{ID: "pine-id", Name: "postgresql-pine-93275", Meta: metaOf("postgresql-pine-93275")}
 	tenant := &ct.App{ID: "app-one", Name: "app-one"}
 	c := &fakeOrphanReaper{
 		apps: []*ct.App{primary, follower, tenant},
@@ -947,8 +947,8 @@ func TestReapKeepsPrimaryAndTenantData(t *testing.T) {
 
 func TestReapOrphanKeepsUpgradeReplica(t *testing.T) {
 	now := time.Now().UTC()
-	primary := &ct.App{ID: "basin-id", Name: "postgresql-basin-73690"}
-	replica := &ct.App{ID: "meadow-id", Name: "postgresql-meadow-99423", CreatedAt: &now}
+	primary := &ct.App{ID: "basin-id", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}
+	replica := &ct.App{ID: "meadow-id", Name: "postgresql-meadow-99423", CreatedAt: &now, Meta: metaOf("postgresql-meadow-99423")}
 	c := &fakeOrphanReaper{
 		apps: []*ct.App{primary, replica},
 		releases: map[string]*ct.Release{
@@ -971,9 +971,9 @@ func TestReapOrphanKeepsUpgradeReplica(t *testing.T) {
 func TestReapOrphanDropsExtraFollowersOfKeptPrimary(t *testing.T) {
 	newerAt := time.Now().UTC()
 	olderAt := newerAt.Add(-2 * time.Hour)
-	primary := &ct.App{ID: "basin-id", Name: "postgresql-basin-73690"}
-	older := &ct.App{ID: "older-id", Name: "postgresql-yarrow-52241", CreatedAt: &olderAt}
-	newer := &ct.App{ID: "newer-id", Name: "postgresql-summit-25158", CreatedAt: &newerAt}
+	primary := &ct.App{ID: "basin-id", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}
+	older := &ct.App{ID: "older-id", Name: "postgresql-yarrow-52241", CreatedAt: &olderAt, Meta: metaOf("postgresql-yarrow-52241")}
+	newer := &ct.App{ID: "newer-id", Name: "postgresql-summit-25158", CreatedAt: &newerAt, Meta: metaOf("postgresql-summit-25158")}
 	c := &fakeOrphanReaper{
 		apps: []*ct.App{primary, older, newer},
 		releases: map[string]*ct.Release{
@@ -996,8 +996,8 @@ func TestReapOrphanDropsExtraFollowersOfKeptPrimary(t *testing.T) {
 
 func TestReapOrphanDropsFinishedFollower(t *testing.T) {
 	old := time.Now().UTC().Add(-2 * time.Hour)
-	primary := &ct.App{ID: "basin-id", Name: "postgresql-basin-73690"}
-	replica := &ct.App{ID: "meadow-id", Name: "postgresql-meadow-99423", CreatedAt: &old}
+	primary := &ct.App{ID: "basin-id", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}
+	replica := &ct.App{ID: "meadow-id", Name: "postgresql-meadow-99423", CreatedAt: &old, Meta: metaOf("postgresql-meadow-99423")}
 	c := &fakeOrphanReaper{
 		apps: []*ct.App{primary, replica},
 		releases: map[string]*ct.Release{
@@ -1055,7 +1055,7 @@ func TestClaimImageSwapLastWriterWins(t *testing.T) {
 	orig := imageSwapSettle
 	imageSwapSettle = 0
 	t.Cleanup(func() { imageSwapSettle = orig })
-	f := &fakeAppMeta{apps: []*ct.App{{ID: "basin-id", Name: "postgresql-basin-73690", Meta: map[string]string{}}}}
+	f := &fakeAppMeta{apps: []*ct.App{{ID: "basin-id", Name: "postgresql-basin-73690", Meta: map[string]string{"flynn-system-app": "true"}}}}
 	if !claimImageSwap(f, "postgresql-basin-73690", "job-a") {
 		t.Fatal("job-a should claim")
 	}
@@ -1084,7 +1084,7 @@ func TestClaimImageSwapMissingApp(t *testing.T) {
 func TestSwapCopiesAreOnTheCurrentImage(t *testing.T) {
 	const image = "11111111-0000-0000-0000-0000000000bb"
 	c := &fakeOrphanReaper{
-		apps: []*ct.App{{ID: "basin-id", Name: "postgresql-basin-73690"}, {ID: "meadow-id", Name: "postgresql-meadow-99423"}},
+		apps: []*ct.App{{ID: "basin-id", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}, {ID: "meadow-id", Name: "postgresql-meadow-99423", Meta: metaOf("postgresql-meadow-99423")}},
 		releases: map[string]*ct.Release{
 			"meadow-id": {ArtifactIDs: []string{image}, Env: map[string]string{"FLYNN_POSTGRES_LEADER": "postgresql-basin-73690"}},
 		},
@@ -1113,7 +1113,7 @@ func TestSwapCopiesAreOnTheCurrentImage(t *testing.T) {
 
 func TestReapOrphanPostgresAppsFailsClosed(t *testing.T) {
 	c := &fakeOrphanReaper{
-		apps:    []*ct.App{{ID: "orphan-id", Name: "postgresql-upland-88340"}},
+		apps:    []*ct.App{{ID: "orphan-id", Name: "postgresql-upland-88340", Meta: metaOf("postgresql-upland-88340")}},
 		listErr: errors.New("controller down"),
 	}
 	deleted, err := reapOrphanPostgresApps(c)

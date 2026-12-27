@@ -348,7 +348,7 @@ type deposedLister struct{ rels map[string]map[string]string }
 func (d *deposedLister) AppList() ([]*ct.App, error) {
 	var out []*ct.App
 	for name := range d.rels {
-		out = append(out, &ct.App{ID: name, Name: name})
+		out = append(out, &ct.App{ID: name, Name: name, Meta: metaOf(name)})
 	}
 	return out, nil
 }

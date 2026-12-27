@@ -284,7 +284,7 @@ func (h *handler) upgradeCandidates() []*postgres.Instance {
 		return out
 	}
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 			continue
 		}
 		live := loadLivePostgres(h.client, app.Name)

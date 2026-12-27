@@ -40,8 +40,8 @@ func TestAdoptLiveFollowersKeepsFollowerAppWhenFlynnPostgresPointsAtLeader(t *te
 	}
 	c := &fakeListReleaser{
 		apps: []*ct.App{
-			{ID: "basin-id", Name: "postgresql-basin-73690"},
-			{ID: "valley-id", Name: "postgresql-valley-30620"},
+			{ID: "basin-id", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")},
+			{ID: "valley-id", Name: "postgresql-valley-30620", Meta: metaOf("postgresql-valley-30620")},
 		},
 		rels: map[string]*ct.Release{
 			"basin-id": {Env: map[string]string{
@@ -189,8 +189,8 @@ func TestFollowerReplaceSkipImageSwapAndGoneLeader(t *testing.T) {
 
 func TestImageSwapClaimHeld(t *testing.T) {
 	f := &fakeAppMeta{apps: []*ct.App{
-		{Name: "postgresql-valley-30620", Meta: map[string]string{imageSwapMetaKey: "job-a"}},
-		{Name: "postgresql-upland-22935", Meta: map[string]string{}},
+		{Name: "postgresql-valley-30620", Meta: map[string]string{"flynn-system-app": "true", imageSwapMetaKey: "job-a"}},
+		{Name: "postgresql-upland-22935", Meta: map[string]string{"flynn-system-app": "true"}},
 	}}
 	if imageSwapClaim(f, "postgresql-valley-30620") != "job-a" {
 		t.Fatal("claimed swap must block follower replace")

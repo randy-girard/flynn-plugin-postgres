@@ -209,11 +209,12 @@ func (h *handler) storedSwitches(name string) ([]*ct.App, error) {
 	}), nil
 }
 
-// newestSwitches returns the apps that have an unfinished switch, the newest first.
+// newestSwitches returns the apps of instances that have an unfinished switch, the newest first.
 func newestSwitches(apps []*ct.App) (found []*ct.App) {
 	at := map[*ct.App]time.Time{}
 	for _, app := range apps {
-		if app == nil || app.Meta[pluginkit.MetaSwitch] == "" {
+		// Else a tenant could write a switch of an instance on an own app.
+		if !postgresApp(app) || app.Meta[pluginkit.MetaSwitch] == "" {
 			continue
 		}
 		at[app] = time.Now()
@@ -337,9 +338,6 @@ func (h *handler) settleFollowers(leader *postgres.Instance, held ...string) err
 		return fmt.Errorf("%w: look for unfinished changes of the followers of %s: %w", errControllerUnavailable, leader.App, err)
 	}
 	for _, app := range newestSwitches(apps) {
-		if !postgresApp(app) {
-			continue
-		}
 		if s, err := pluginkit.SwitchOf(app); err == nil && slices.ContainsFunc(switchNames(s), func(name string) bool { return slices.Contains(held, name) }) {
 			continue
 		}
@@ -802,9 +800,6 @@ func (h *handler) startSettling(term *failoverTerm) {
 	}
 	// Of two switches with an app in common, only the first starts now.
 	for _, app := range newestSwitches(apps) {
-		if !postgresApp(app) {
-			continue
-		}
 		names := []string{app.Name}
 		if s, err := pluginkit.SwitchOf(app); err == nil {
 			names = switchNames(s)
@@ -848,11 +843,8 @@ func switchNames(s *pluginkit.Switch) []string {
 }
 
 func postgresApp(app *ct.App) bool {
-	if app.Meta["flynn-system-app"] != "true" {
-		return false
-	}
 	_, retired := pluginkit.RetiredFrom(app, postgres.IsolatedInstanceApp)
-	return retired || postgres.IsolatedInstanceApp(app.Name)
+	return retired || pluginkit.IsInstance(app, postgres.IsolatedInstanceApp)
 }
 
 // settledUndone ends what settleSwitch says about a switch that it undid.

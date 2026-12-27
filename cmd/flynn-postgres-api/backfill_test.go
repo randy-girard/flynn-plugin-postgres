@@ -257,7 +257,7 @@ func TestMaintenanceLeavesAnUnfinishedSwitch(t *testing.T) {
 func TestMaintenanceDoesNotRestartAFollowerItHasToKeep(t *testing.T) {
 	rig, _, leader, fol := newOldRig(t, "img-before")
 	app, _ := rig.ctl.GetApp(leader.App)
-	app.Meta = map[string]string{imageSwapMetaKey: "job-a"} // Its copy takes over soon.
+	app.Meta = map[string]string{"flynn-system-app": "true", imageSwapMetaKey: "job-a"} // Its copy takes over soon.
 	if err := rig.ctl.UpdateAppMeta(app); err != nil {
 		t.Fatal(err)
 	}

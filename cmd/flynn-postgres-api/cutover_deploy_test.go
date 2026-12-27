@@ -101,7 +101,7 @@ func TestDeployTenantPostgresEnvCreatesDeployment(t *testing.T) {
 
 func TestDeployTenantPostgresEnvSkipsIsolatedApp(t *testing.T) {
 	ctrl := &fakeTenantDeploy{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-orchid-80127"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-orchid-80127", Meta: metaOf("postgresql-orchid-80127")}},
 		releases: map[string]*ct.Release{
 			"a1": {ID: "live", Env: map[string]string{"DATABASE_URL": "postgres://old"}},
 		},

@@ -400,7 +400,7 @@ func liveFollowers(c followerAppLister, inst *postgres.Instance) ([]*postgres.In
 		// is not a replica. Filtering by name first also means only instance
 		// apps' releases are read, not one release per app in the cluster
 		// (NEW-36).
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) || app.Meta["flynn-plugin"] == "true" || app.Name == leader || instanceDeleting(app) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) || app.Meta["flynn-plugin"] == "true" || app.Name == leader || instanceDeleting(app) {
 			continue
 		}
 		rel, err := c.GetAppRelease(app.ID)

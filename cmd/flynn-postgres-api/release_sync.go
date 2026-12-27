@@ -9,6 +9,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // The API runs in more than one process, each with its own store, and a
@@ -59,7 +60,7 @@ func (h *handler) everyInstance() ([]liveInstance, error) {
 	}
 	var out []liveInstance
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 			continue
 		}
 		rel, err := h.client.GetAppRelease(app.ID)

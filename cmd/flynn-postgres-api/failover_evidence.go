@@ -304,7 +304,7 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 	live := make(map[string]struct{}, len(apps))
 	names := make(map[string]struct{}, len(apps))
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) || instanceDeleting(app) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) || instanceDeleting(app) {
 			continue
 		}
 		live[app.ID] = struct{}{}

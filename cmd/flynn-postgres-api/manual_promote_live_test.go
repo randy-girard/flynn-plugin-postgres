@@ -267,7 +267,7 @@ func (c *promoteCtl) addApp(name string, env map[string]string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.n++
-	app := &ct.App{ID: "id-" + name, Name: name}
+	app := &ct.App{ID: "id-" + name, Name: name, Meta: metaOf(name)}
 	rel := &ct.Release{ID: "rel-" + name + "-" + strconv.Itoa(c.n), AppID: name, Env: env, Processes: map[string]ct.ProcessType{postgres.ProcessName: {Service: name}}}
 	c.apps[name] = app
 	c.releases[rel.ID] = rel

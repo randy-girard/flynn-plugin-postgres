@@ -96,7 +96,7 @@ func TestProvisionRejectsCustomCPUMemory(t *testing.T) {
 func customLeader(ctl *sizeCtl) *postgres.Instance {
 	r := make(resource.Resources)
 	resource.ApplyNamedLimitsWithReserve(r, 768*mib, 700, false)
-	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111"})
+	ctl.apps = append(ctl.apps, &ct.App{ID: "postgresql-leader-11111", Name: "postgresql-leader-11111", Meta: metaOf("postgresql-leader-11111")})
 	lead := &ct.Release{ID: "lead", Processes: map[string]ct.ProcessType{
 		postgres.ProcessName: {Resources: r, Volumes: []ct.VolumeReq{{Path: postgres.VolumePath, Size: fiveGiB}}},
 	}}

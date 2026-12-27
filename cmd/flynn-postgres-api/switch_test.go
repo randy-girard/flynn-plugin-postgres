@@ -192,7 +192,9 @@ func TestFailoverWaitsForASwitch(t *testing.T) {
 	start := time.Now()
 	rig.h.sightings.Record(leader.App, pluginkit.Sighting{Position: "5000", At: start.Add(-time.Second)})
 	killPrimary(rig, leader)
-	mark := func(v string) { rig.ctl.apps[leader.App].Meta = map[string]string{pluginkit.MetaSwitch: v} }
+	mark := func(v string) {
+		rig.ctl.apps[leader.App].Meta = map[string]string{"flynn-system-app": "true", pluginkit.MetaSwitch: v}
+	}
 	for _, v := range []string{`{"original":"x"}`, "not a switch"} {
 		mark(v)
 		down := runOutage(rig, fol, start, time.Hour)
@@ -434,7 +436,7 @@ func TestOrphanReaperKeepsACopyThatMayBeTheLast(t *testing.T) {
 		"primary is down": {down: true},
 	} {
 		c := &fakeOrphanReaper{
-			apps:      []*ct.App{{ID: "a-leader", Name: leader, Meta: tc.meta}, {ID: "a-copy", Name: copied}},
+			apps:      []*ct.App{{ID: "a-leader", Name: leader, Meta: tc.meta}, {ID: "a-copy", Name: copied, Meta: metaOf(copied)}},
 			resources: []*ct.Resource{{ID: "r", Env: map[string]string{"FLYNN_POSTGRES": leader}}},
 			releases: map[string]*ct.Release{
 				"a-leader": {Env: map[string]string{"FLYNN_POSTGRES": leader, "FLYNN_POSTGRES_ROLE": "primary"}},

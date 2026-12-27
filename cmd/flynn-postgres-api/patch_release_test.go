@@ -35,7 +35,7 @@ func TestPatchReleaseIsAnImageRefresh(t *testing.T) {
 func TestRefreshIsolatedPluginImageStampsEngineVersion(t *testing.T) {
 	t.Setenv("ENGINE_VERSION", "16.16")
 	ctrl := &fakeInstanceControl{
-		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690"}},
+		apps: []*ct.App{{ID: "a1", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")}},
 		releases: []*ct.Release{{
 			ID:          "old",
 			ArtifactIDs: []string{"img-old"},

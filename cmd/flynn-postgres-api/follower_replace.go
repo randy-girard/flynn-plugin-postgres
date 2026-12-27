@@ -36,7 +36,7 @@ func adoptLiveFollowers(s *postgres.Store, c appListReleaser, leader *postgres.I
 		return
 	}
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) || app.Name == leader.App {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) || app.Name == leader.App {
 			continue
 		}
 		rel, relErr := c.GetAppRelease(app.ID)

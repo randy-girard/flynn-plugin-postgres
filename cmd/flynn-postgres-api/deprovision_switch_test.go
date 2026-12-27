@@ -47,9 +47,9 @@ func TestDeprovisionWaitsForASwitch(t *testing.T) {
 		release()
 
 		// The process of the switch died.
-		rig.ctl.apps[leader.App].Meta = map[string]string{pluginkit.MetaSwitch: fmt.Sprintf(`{"original":%q,"temp":%q}`, leader.App, fol.App)}
+		rig.ctl.apps[leader.App].Meta = map[string]string{"flynn-system-app": "true", pluginkit.MetaSwitch: fmt.Sprintf(`{"original":%q,"temp":%q}`, leader.App, fol.App)}
 		refused("a switch is stored", "not finished")
-		rig.ctl.apps[leader.App].Meta = nil
+		rig.ctl.apps[leader.App].Meta = metaOf(leader.App)
 
 		rig.ctl.failList = errors.New("controller unavailable")
 		refused("the switches cannot be read", "controller unavailable")

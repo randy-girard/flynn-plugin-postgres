@@ -365,8 +365,8 @@ func TestCollectUsersHidesFollowerReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctl := h.client.(deleteCtl)
-	_ = ctl.CreateApp(&ct.App{Name: leader.App})
-	_ = ctl.CreateApp(&ct.App{Name: fol.App})
+	_ = ctl.CreateApp(&ct.App{Name: leader.App, Meta: metaOf(leader.App)})
+	_ = ctl.CreateApp(&ct.App{Name: fol.App, Meta: metaOf(fol.App)})
 	orig := runSQL
 	t.Cleanup(func() { readerDrops.Wait(); runSQL = orig })
 	runSQL = func(string, string) (string, error) {
@@ -409,9 +409,9 @@ func restartedHandler(t *testing.T) (*handler, *postgres.Instance) {
 		t.Fatal(err)
 	}
 	const fol = "postgresql-basin-73690"
-	_ = ctl.CreateApp(&ct.App{Name: leader.App})
+	_ = ctl.CreateApp(&ct.App{Name: leader.App, Meta: metaOf(leader.App)})
 	_ = ctl.CreateApp(&ct.App{Name: "web"})
-	_ = ctl.CreateApp(&ct.App{Name: fol})
+	_ = ctl.CreateApp(&ct.App{Name: fol, Meta: metaOf(fol)})
 	ctl.current[leader.App] = &ct.Release{}
 	ctl.current[fol] = &ct.Release{Env: map[string]string{postgres.EnvReaderUser: otherReader}}
 	return h, leader

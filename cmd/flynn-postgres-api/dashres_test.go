@@ -166,8 +166,10 @@ func (p *pluginCtl) ResourceListAll() ([]*ct.Resource, error) {
 	}
 	return out, nil
 }
-func (p *pluginCtl) GetApp(name string) (*ct.App, error) { return &ct.App{ID: name, Name: name}, nil }
-func (p *pluginCtl) AppList() ([]*ct.App, error)         { return p.apps, nil }
+func (p *pluginCtl) GetApp(name string) (*ct.App, error) {
+	return &ct.App{ID: name, Name: name, Meta: metaOf(name)}, nil
+}
+func (p *pluginCtl) AppList() ([]*ct.App, error) { return p.apps, nil }
 func (p *pluginCtl) GetAppRelease(app string) (*ct.Release, error) {
 	if rel := p.releases[app]; rel != nil {
 		return rel, nil
@@ -347,7 +349,7 @@ func TestDashSettingsDestroyRefusedWhilePrimaryHasFollowers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App}}
+	plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App, Meta: metaOf(fol.App)}}
 	plugin.releases = map[string]*ct.Release{fol.App: {Env: map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_LEADER": a.App, "FLYNN_POSTGRES_ROLE": "follower"}}}
 	rec := serve(h, settingsReq("shop-a", "app:admin", destroyForm(a.App, a.App), true))
 	if rec.Code != http.StatusConflict || !strings.Contains(strings.ToLower(rec.Body.String()), "follower") {
@@ -418,7 +420,7 @@ func TestDashboardFollowerRemoveNeedsOwner(t *testing.T) {
 				user.releases[app].Env["FLYNN_POSTGRES_BLUE_URL"] = blueURL
 			}
 		}
-		plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App}}
+		plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App, Meta: metaOf(fol.App)}}
 		plugin.releases = map[string]*ct.Release{
 			a.App:   {Env: map[string]string{"FLYNN_POSTGRES": a.App, "FLYNN_POSTGRES_ROLE": "primary"}},
 			fol.App: {Env: map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_LEADER": a.App, "FLYNN_POSTGRES_ROLE": "follower"}},
@@ -490,7 +492,7 @@ func TestDashboardStandbyRemoveAsksAsTheUser(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App}}
+		plugin.apps = []*ct.App{{ID: fol.App, Name: fol.App, Meta: metaOf(fol.App)}}
 		plugin.releases = map[string]*ct.Release{
 			a.App:   {Env: map[string]string{"FLYNN_POSTGRES": a.App, "FLYNN_POSTGRES_ROLE": "primary"}},
 			fol.App: {Env: map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_LEADER": a.App, "FLYNN_POSTGRES_ROLE": "follower"}},

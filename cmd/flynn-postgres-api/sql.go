@@ -13,6 +13,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	controller "github.com/randy-girard/flynn/controller/client"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // sqlTimeout is how long one statement of the plugin may take, with the
@@ -391,7 +392,7 @@ func (h *handler) followerReaders() (map[string]bool, error) {
 	}
 	used := map[string]bool{}
 	for _, app := range apps {
-		if app == nil || !postgres.IsolatedInstanceApp(app.Name) {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 			continue
 		}
 		rel, err := h.client.GetAppRelease(app.ID)

@@ -46,7 +46,7 @@ const oldPrimary = "postgresql-harbor-48291"
 func upgradedCluster() *dropCtl {
 	return &dropCtl{
 		apps: []*ct.App{
-			{ID: "old-id", Name: oldPrimary},
+			{ID: "old-id", Name: oldPrimary, Meta: metaOf(oldPrimary)},
 			{ID: "b-id", Name: "b-web", OwnerAccount: "user:b"},
 		},
 		rel: map[string]*ct.Release{
@@ -91,8 +91,8 @@ func TestReapOrphanIgnoresOtherAccountsUnattachedEnv(t *testing.T) {
 	old := time.Now().UTC().Add(-2 * time.Hour)
 	c := &fakeOrphanReaper{
 		apps: []*ct.App{
-			{ID: "basin-id", Name: "postgresql-basin-73690"},
-			{ID: "meadow-id", Name: "postgresql-meadow-99423", CreatedAt: &old},
+			{ID: "basin-id", Name: "postgresql-basin-73690", Meta: metaOf("postgresql-basin-73690")},
+			{ID: "meadow-id", Name: "postgresql-meadow-99423", CreatedAt: &old, Meta: metaOf("postgresql-meadow-99423")},
 			{ID: "b-id", Name: "b-web", OwnerAccount: "user:b"},
 		},
 		releases: map[string]*ct.Release{

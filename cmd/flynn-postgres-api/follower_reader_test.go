@@ -163,7 +163,7 @@ func TestCreateDatabaseGrantsExistingFollowerReaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.client.(*sizeCtl).apps = []*ct.App{{ID: leader.App, Name: leader.App}}
+	h.client.(*sizeCtl).apps = []*ct.App{{ID: leader.App, Name: leader.App, Meta: metaOf(leader.App)}}
 	h.client.(*sizeCtl).current[leader.App] = &ct.Release{ID: "r", Env: map[string]string{"FLYNN_POSTGRES": leader.App, "FLYNN_POSTGRES_ROLE": "primary"}}
 	main := leader.Databases[0].Name
 	sql := recordReaderSQL(t, reader)
