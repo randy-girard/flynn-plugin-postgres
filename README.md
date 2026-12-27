@@ -277,6 +277,12 @@ primary itself, by its name and at its last address:
   (`wal_receiver_timeout`). Right before the failover stops the primary, the plugin
   asks it once more.
 
+When the host of the primary is lost, the scheduler makes a new job that waits for the
+volume there. `flynn ps` lists it as `pending` or `blocked`, without a host. It does not
+count as a job that runs. The failover ends it, so the old primary does not start when its
+host is back. When a failover target waits for over a minute while its primary does not
+run, the log says why, once for each reason: `failover target has waited for over a minute`.
+
 A host that is cut off from the plugin, from discoverd and from the follower looks
 the same as one without power. If apps still reach the primary there, what they write
 from then on is not on the promoted follower. The old primary is stopped when its
@@ -462,6 +468,7 @@ first switch goes to its successor.
 | `the old primary is not back` | The copy is kept. Start the old primary (`flynn -a <name> ps`, `flynn -a <name> log`). Do not delete the copy before that: it can be the only one that starts |
 | `failover target not promoted: the primary still runs` in the plugin log | Repair `flynn-host` on the primary's host, or switch that host off. The apps still write to the old primary, and `pg:promote --force` is refused too |
 | `the primary is in a crash loop, and its follower is not promoted` | The line has the reason. Look at `flynn -a <primary> log` for why it ends. `pg:promote --force <follower>` promotes without the proof that the follower has every write |
+| `failover target has waited for over a minute` | The line has the reason, for example a job of the primary that does not end, or an upgrade that is not complete |
 | `failover target not promoted` with another reason | Bring the primary's host back. If it is lost: `pg:promote --force <follower>` |
 
 A replica that already ran as a primary when its promotion was undone has WAL of

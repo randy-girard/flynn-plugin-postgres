@@ -21,7 +21,7 @@ import (
 // reach: the job counts as down, and its replacement waits for the volume.
 func (o *outage) giveUp() {
 	o.primary.lose(o.now)
-	o.primary.jobs = append(o.primary.jobs, &ct.Job{UUID: "blocked", State: ct.JobStateBlocked, UpdatedAt: &o.now})
+	o.primary.wait(o.now)
 }
 
 // The scheduler lists the job of a host that it cannot reach as down, for example

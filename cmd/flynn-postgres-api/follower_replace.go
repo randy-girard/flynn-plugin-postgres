@@ -456,7 +456,7 @@ func (h *handler) followerJobStarting(fol *postgres.Instance) bool {
 	}
 	now := h.now()
 	for _, j := range jobs {
-		if j == nil || !jobOccupies(j.State) || j.CreatedAt == nil {
+		if !pluginkit.JobWaits(j) || j.CreatedAt == nil {
 			continue
 		}
 		if now.Sub(*j.CreatedAt) < followerStartGrace {
@@ -544,7 +544,7 @@ func (h *handler) imageSwapClaimed(app string) bool {
 	if err != nil || !slices.ContainsFunc(jobs, func(j *ct.Job) bool { return j != nil && j.ID == own }) {
 		return true // This list does not tell.
 	}
-	return slices.ContainsFunc(jobs, func(j *ct.Job) bool { return j != nil && j.ID == token && jobOccupies(j.State) })
+	return slices.ContainsFunc(jobs, func(j *ct.Job) bool { return pluginkit.JobCanRun(j) && j.ID == token })
 }
 
 func imageSwapClaim(c interface {

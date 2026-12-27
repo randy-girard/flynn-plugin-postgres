@@ -13,6 +13,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
 	discoverd "github.com/randy-girard/flynn/discoverd/client"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 const autoFailoverGrace = 30 * time.Second
@@ -97,17 +98,25 @@ func fenceRunningApp(h *handler, app string) error {
 			return err
 		}
 	}
-	jobs, err := h.listAppJobs(app)
-	if err != nil {
-		return err
-	}
-	for _, j := range jobs {
-		if j != nil && jobOccupies(j.State) {
+	// The scheduler ends a job without a host too, and says so a moment later. Before that
+	// it can start when its host is back.
+	for deadline := time.Now().Add(unplacedStopWait); ; time.Sleep(unplacedStopPoll) {
+		jobs, err := h.listAppJobs(app)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(jobs, pluginkit.JobCanRun) {
+			return nil
+		}
+		if occupied(jobs) || time.Now().After(deadline) {
 			return fmt.Errorf("primary %s did not stop", app)
 		}
 	}
-	return nil
 }
+
+// unplacedStopWait is how long a fence waits for the end of a job that has no host, and
+// unplacedStopPoll how often it asks.
+var unplacedStopWait, unplacedStopPoll = 15 * time.Second, time.Second
 
 // releasesInUse are the releases of app that have a postgres job, or whose
 // formation asks for one. When its host is lost a job does not run, but the
@@ -120,7 +129,7 @@ func (h *handler) releasesInUse(app string) (map[string]struct{}, error) {
 	}
 	ids := map[string]struct{}{}
 	for _, j := range jobs {
-		if j != nil && jobOccupies(j.State) && strings.TrimSpace(j.ReleaseID) != "" {
+		if pluginkit.JobCanRun(j) && strings.TrimSpace(j.ReleaseID) != "" {
 			ids[j.ReleaseID] = struct{}{}
 		}
 	}
@@ -144,15 +153,6 @@ func (h *handler) listFormations(app string) ([]*ct.Formation, error) {
 		return nil, nil
 	}
 	return h.client.FormationList(app)
-}
-
-func jobOccupies(state ct.JobState) bool {
-	switch state {
-	case ct.JobStateUp, ct.JobStateStarting, ct.JobStatePending, ct.JobStateStopping:
-		return true
-	default:
-		return false
-	}
 }
 
 func (h *handler) listAppJobs(app string) ([]*ct.Job, error) {
@@ -185,8 +185,9 @@ func (h *handler) scaleTo(app, release string, opts ct.ScaleOptions) error {
 	return h.client.ScaleAppRelease(app, release, opts)
 }
 
-// primaryObservedDown is true only when a successful job list shows no
-// occupying job. A list error is not "down".
+// primaryObservedDown is true only when a successful job list shows no job on any
+// host. A list error is not "down". The scheduler can still have a job that waits for a
+// lost host.
 func primaryObservedDown(h *handler, app string) (down, known bool) {
 	jobs, err := h.listAppJobs(app)
 	if err != nil {
@@ -195,10 +196,8 @@ func primaryObservedDown(h *handler, app string) (down, known bool) {
 	return !occupied(jobs), true
 }
 
-// occupied is whether a job of jobs runs, or is about to start or to stop.
-func occupied(jobs []*ct.Job) bool {
-	return slices.ContainsFunc(jobs, func(j *ct.Job) bool { return j != nil && jobOccupies(j.State) })
-}
+// occupied is whether a job of jobs runs on a host, or is about to start or to stop there.
+func occupied(jobs []*ct.Job) bool { return slices.ContainsFunc(jobs, pluginkit.JobRuns) }
 
 const failoverServiceName = "postgres-failover"
 
@@ -310,8 +309,12 @@ func (h *handler) startFailoverWork(term *failoverTerm) {
 	h.startSettling(term)
 	mode, err := h.currentAvailability()
 	if err != nil {
+		if term.down.waits.Say("", "", h.now()) {
+			h.logFailover("no failover target was looked at for over a minute: the availability mode cannot be read", "err", err)
+		}
 		return
 	}
+	term.down.waits.Over("")
 	system := mode == postgres.AvailabilitySystem
 	type failoverGroup struct {
 		names   []string
@@ -483,7 +486,7 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
 			return err
 		}
 		if slices.ContainsFunc(jobs, func(j *ct.Job) bool {
-			return j != nil && j.ReleaseID == after.ID && jobOccupies(j.State)
+			return pluginkit.JobCanRun(j) && j.ReleaseID == after.ID
 		}) {
 			return nil
 		}

@@ -221,7 +221,7 @@ func TestAutoFailoverUsesTheRecordOfACleanStop(t *testing.T) {
 		killPrimary(rig, leader)
 		stopped := time.Now()
 		rig.h.jobs = func(string) ([]*ct.Job, error) {
-			return []*ct.Job{{State: ct.JobStateDown, ReleaseID: release, UpdatedAt: &stopped}}, nil
+			return []*ct.Job{{HostID: "h", State: ct.JobStateDown, ReleaseID: release, UpdatedAt: &stopped}}, nil
 		}
 		runOutage(rig, fol, stopped, autoFailoverGrace+autoFailoverTick)
 		if got := mustGet(t, rig.store, fol.ID); got.Role != want {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,13 +11,38 @@ import (
 )
 
 // jobHistory is the controller's list of the jobs of one app: the ones that
-// ended too, and a blocked one after its host is lost.
+// ended too, and after its host is lost one that waits for that.
 type jobHistory struct {
+	mu   sync.Mutex
 	jobs []*ct.Job
+	// unplaced is what the controller calls the job that waits for a lost host: an older
+	// one does not take "blocked", and keeps it as pending.
+	unplaced ct.JobState
+}
+
+// list is what the controller answers. When the app was scaled to 0, the scheduler has
+// ended the job that waits for a host.
+func (l *jobHistory) list(scaled bool, now time.Time) (out []*ct.Job) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, j := range l.jobs {
+		if scaled && j.HostID == "" && (j.State == ct.JobStatePending || j.State == ct.JobStateBlocked) {
+			j.State, j.UpdatedAt = ct.JobStateDown, &now
+		}
+		job := *j
+		out = append(out, &job)
+	}
+	return out
+}
+
+// wait adds the job that waits for a host. Its time is a bit ahead.
+func (l *jobHistory) wait(now time.Time) {
+	last, at, n := l.jobs[len(l.jobs)-1], now.Add(time.Second), int32(1)
+	l.jobs = append(l.jobs, &ct.Job{UUID: "unplaced", ReleaseID: last.ReleaseID, State: l.unplaced, UpdatedAt: &at, Restarts: &n})
 }
 
 func (l *jobHistory) start(id, release string) {
-	l.jobs = append(l.jobs, &ct.Job{UUID: id, ReleaseID: release, State: ct.JobStateUp})
+	l.jobs = append(l.jobs, &ct.Job{UUID: id, HostID: "h", ReleaseID: release, State: ct.JobStateUp})
 }
 
 // end is an end of the last job that the controller saw, and lose one that it did not
@@ -49,6 +75,7 @@ func newOutage(t *testing.T) *outage {
 		env := rig.ctl.currentRelease(t, inst.App).Env
 		env["FLYNN_POSTGRES_USER"], env["FLYNN_POSTGRES_PASSWORD"], env["FLYNN_POSTGRES_ID"] = inst.AppUser, inst.AppPassword, inst.ID
 	}
+	o.primary.unplaced = ct.JobStatePending
 	o.primary.start("job-1", rig.ctl.currentRelease(t, leader.App).ID)
 	o.watch(rig.h)
 	return o
@@ -59,7 +86,7 @@ func (o *outage) watch(h *handler) *handler {
 	h.clock = func() time.Time { return o.now }
 	h.jobs = func(app string) ([]*ct.Job, error) {
 		if app == o.leader.App {
-			return o.primary.jobs, nil
+			return o.primary.list(len(o.opsWith("scale "+app+" ")) > 0, o.now), nil
 		}
 		return o.ctl.JobList(app)
 	}
@@ -77,7 +104,7 @@ func (o *outage) ticks(h *handler, holder bool, d time.Duration) {
 func (o *outage) kill() {
 	killPrimary(o.promoteRig, o.leader)
 	o.primary.end(o.now)
-	o.primary.jobs = append(o.primary.jobs, &ct.Job{UUID: "blocked", State: ct.JobStateBlocked, UpdatedAt: &o.now})
+	o.primary.wait(o.now)
 }
 
 func (o *outage) restart() *handler { return o.watch(o.otherProcess()) }

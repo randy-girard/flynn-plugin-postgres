@@ -39,6 +39,8 @@ type failoverDowntime struct {
 	seen   map[string]time.Time
 	logged map[string]string
 	tried  map[string]failures
+	// waits tells once why a target waits for long.
+	waits pluginkit.Waits
 }
 
 func newFailoverDowntime() *failoverDowntime {
@@ -54,6 +56,7 @@ func (d *failoverDowntime) reset() {
 	d.seen = map[string]time.Time{}
 	d.logged = map[string]string{}
 	d.tried = map[string]failures{}
+	d.waits.Reset()
 }
 
 func (d *failoverDowntime) forget(id string) {
@@ -189,16 +192,28 @@ func (h *handler) considerCrashLoop(t *workTask, down *failoverDowntime, fol, le
 	if pluginkit.CrashNote(&ct.App{}, jobs, h.now()) == "" {
 		down.forget(note)
 	}
+	if i := slices.IndexFunc(jobs, pluginkit.JobRuns); i >= 0 {
+		if upRelease(jobs) != "" {
+			down.waits.Over(fol.ID)
+		} else {
+			h.targetWaits(down, fol, leader.App, "the job of the primary is "+string(jobs[i].State), nil)
+		}
+	}
 	if !pluginkit.CrashLoops(jobs) || leader.Role != postgres.RolePrimary {
 		return
 	}
 	if s, err := h.switchOn(leader.App); err != nil || s != nil {
+		h.targetWaits(down, fol, leader.App, primaryChanges, err)
 		return // Somebody restarts or replaces it.
 	}
 	target, err := h.crashPosition(leader, fol, jobs)
 	why := ""
 	switch {
-	case errors.Is(err, pluginkit.ErrNoCrashLoop), errors.Is(err, pluginkit.ErrAnswered):
+	case errors.Is(err, pluginkit.ErrNoCrashLoop):
+		h.targetWaits(down, fol, leader.App, "the primary is in a crash loop, and somebody deploys it, or it runs again", nil)
+		return
+	case errors.Is(err, pluginkit.ErrAnswered):
+		h.targetWaits(down, fol, leader.App, "the primary is in a crash loop, and has not been silent for two minutes yet", nil)
 		return
 	case errors.Is(err, pluginkit.ErrNoSighting):
 		why = "no position of the primary from shortly before the end of its last longer run is known; run pg:promote --force to promote anyway"
@@ -244,7 +259,7 @@ func (h *handler) positionAtStop(app string, jobs []*ct.Job, seen pluginkit.Sigh
 	if err != nil && !errors.Is(err, pluginkit.ErrNoSighting) {
 		return 0, err
 	}
-	if i := slices.IndexFunc(jobs, func(j *ct.Job) bool { return j != nil && jobOccupies(j.State) }); i >= 0 {
+	if i := slices.IndexFunc(jobs, pluginkit.JobWaits); i >= 0 {
 		if end, ok := h.stoppedTarget(app, jobs[i].ReleaseID); ok {
 			return end, nil
 		}
@@ -499,24 +514,29 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 	}
 	leader, err := h.store.Get(fol.LeaderID)
 	if err != nil || leader == nil {
+		h.targetWaits(down, fol, fol.LeaderID, "the plugin does not know the primary", err)
 		return
 	}
 	jobs, err := h.listAppJobs(leader.App)
 	if err != nil {
+		h.targetWaits(down, fol, leader.App, "the controller does not list the jobs of the primary", err)
 		return
 	}
-	if occupied(jobs) {
+	// A crash loop waits for its next start with a job that has no host yet.
+	if occupied(jobs) || pluginkit.CrashLoops(jobs) {
 		h.considerCrashLoop(t, down, fol, leader, jobs)
 		return
 	}
 	now := h.now()
 	downFor := down.observeDown(fol.ID, now)
 	if downFor < autoFailoverGrace {
+		h.targetWaits(down, fol, leader.App, "the primary was not seen down for "+autoFailoverGrace.String()+" without a gap", nil)
 		return
 	}
 	// Somebody stopped it on purpose. Not knowing that counts as yes.
 	if s, err := h.switchOn(leader.App); err != nil || s != nil {
 		down.forget(fol.ID)
+		h.targetWaits(down, fol, leader.App, primaryChanges, err)
 		return
 	}
 	stopped, release := now.Add(-downFor), ""
@@ -557,9 +577,21 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 		return
 	}
 	if stillDown, known := primaryObservedDown(h, leader.App); !known || !stillDown {
+		h.targetWaits(down, fol, leader.App, "the primary has a job again, or the controller does not list its jobs", nil)
 		return
 	}
 	h.failOver(down, fol.ID, fol, leader, promoteOptions{PrimaryDown: true, Target: target, Task: t}, "primary_down_for", downFor.Truncate(time.Second))
+}
+
+// primaryChanges is why a target waits while the switch of its primary is stored.
+const primaryChanges = "an upgrade, a promote or a restart of the primary is not complete"
+
+// targetWaits logs once for each reason why fol waits, when it has done so for over a
+// minute. Nobody would know otherwise why nothing happens (NEW-220).
+func (h *handler) targetWaits(down *failoverDowntime, fol *postgres.Instance, primary, why string, err error) {
+	if down.waits.Say(fol.ID, why, h.now()) {
+		h.logFailover("failover target has waited for over a minute", "primary", primary, "target", fol.App, "reason", why, "err", err)
+	}
 }
 
 // failOver promotes fol in place of leader. note is what its failure is noted for.
@@ -575,6 +607,7 @@ func (h *handler) failOver(down *failoverDowntime, note string, fol, leader *pos
 		return
 	}
 	down.forget(note)
+	down.waits.Over(fol.ID)
 	if res != nil && res.Promoted != nil {
 		h.logFailover("failover promoted", append([]any{"primary", leader.App, "target", res.Promoted.App}, why...)...)
 	}
@@ -665,7 +698,7 @@ func countHostJobs(jobs []*ct.Job, apps []*ct.App) (procs, singletons map[string
 	procs = map[string]int{}
 	singletons = map[string]int{}
 	for _, j := range jobs {
-		if j == nil || j.HostID == "" || !jobOccupies(j.State) {
+		if !pluginkit.JobRuns(j) || j.HostID == "" {
 			continue
 		}
 		if !countsTowardHostProcessCap(meta[j.AppID]) {

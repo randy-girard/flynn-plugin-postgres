@@ -476,7 +476,7 @@ func TestNoTryWhileASwitchOfTheCrashLoopIsStored(t *testing.T) {
 		c.now = c.now.Add(autoFailoverTick)
 		c.h.considerFailover(nil, c.down, c.fol)
 	}
-	if len(c.said) > 0 || c.promoted() {
+	if len(c.said) != 1 || !strings.Contains(c.said[0], primaryChanges) || c.promoted() {
 		t.Errorf("log %v", c.said)
 	}
 }
