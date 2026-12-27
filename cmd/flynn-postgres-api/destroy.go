@@ -380,9 +380,10 @@ func (h *handler) deleteInstanceApps(names ...string) error {
 			h.log.Error("mark an instance as deleted; its leader cannot be deleted until its app is gone", "app", ref.Name, "err", err)
 		}
 	}
+	client := h.client // Tests change the field while this goroutine runs.
 	go func() {
 		for _, ref := range apps {
-			if err := ref.Delete(h.client, postgres.IsolatedInstanceApp); err != nil && !missingApp(err) && h.log != nil {
+			if err := ref.Delete(client, postgres.IsolatedInstanceApp); err != nil && !missingApp(err) && h.log != nil {
 				h.log.Error("delete an instance; the watch asks again", "app", ref.Name, "err", err)
 			}
 		}
