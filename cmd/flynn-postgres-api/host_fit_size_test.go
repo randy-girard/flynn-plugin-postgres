@@ -45,6 +45,8 @@ func TestHostFitsUsesCustomLeaderMemory(t *testing.T) {
 		{"a leader from its release fits", postgres.Instance{}, release(3*gib, 10*gib), 3 * gib, 10 * gib, true},
 		{"a volume of the host's default size fits", postgres.Instance{}, release(3*gib, 0), 3 * gib, 20 * gib, true},
 		{"too little disk for the default size", postgres.Instance{}, release(3*gib, 0), 3 * gib, 20*gib - 1, false},
+		{"limits that were changed fit", postgres.Instance{Runtime: "small"}, release(3*gib, 10*gib), 3 * gib, 10 * gib, true},
+		{"too little memory for limits that were changed", postgres.Instance{Runtime: "small"}, release(3*gib, 10*gib), 3*gib - 1, 100 * gib, false},
 		{"the follower has its own memory", postgres.Instance{Runtime: "custom", CPU: 1000, Memory: 6 * gib}, release(3*gib, 10*gib), 4 * gib, 100 * gib, false},
 		{"nothing says how large it is", postgres.Instance{}, &ct.Release{}, 1000 * gib, 1000 * gib, false},
 	} {
@@ -60,7 +62,7 @@ func TestHostFitsUsesCustomLeaderMemory(t *testing.T) {
 		}
 		inst := c.inst
 		inst.AutoFailover = true
-		tags, err := h.autoFailoverPlacementTags(&inst, &postgres.Instance{App: leaderApp})
+		tags, err := h.autoFailoverPlacementTags(&inst, &postgres.Instance{App: leaderApp, Runtime: "small"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +134,7 @@ func TestFailoverTargetOfAStartingPrimaryIsKeptOffItsHost(t *testing.T) {
 func TestPlatformReplicaFitsTheReleaseOfItsPrimary(t *testing.T) {
 	const gib = 1 << 30
 	h := newHandler(postgres.NewStore())
-	leader, _, err := h.store.Provision(postgres.ProvisionRequest{App: "shop"})
+	leader, _, err := h.store.Provision(postgres.ProvisionRequest{App: "shop", Runtime: "custom", CPU: 1000, Memory: 4 * gib}) // Before limit:set.
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -159,7 +159,7 @@ func TestImageRefreshActionForWhatIsMissing(t *testing.T) {
 // ones that the controller gave the old one.
 func TestAReplacementDoesNotCopyMissingLimits(t *testing.T) {
 	_, ctl, leader, _ := newOldRig(t, "img-before")
-	res, err := instanceResources(ctl, dbruntime.EnginePostgres, "standard-1", 0, 0, leader.App)
+	res, err := instanceResources(ctl, &postgres.Instance{Runtime: "standard-1"}, leader)
 	if err != nil || dbruntime.MemoryLimitOf(res) != largeRuntime().Memory {
 		t.Fatalf("%v %v, want the memory of %+v", res, err, largeRuntime())
 	}

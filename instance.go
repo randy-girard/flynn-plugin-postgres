@@ -451,9 +451,6 @@ func (s *Store) provisionLocked(req ProvisionRequest, trusted bool) (*Instance, 
 		leader.Followers = append(leader.Followers, inst.ID)
 		if strings.TrimSpace(req.Runtime) == "" {
 			inst.Runtime = leader.Runtime
-			if inst.CPU == 0 && inst.Memory == 0 {
-				inst.CPU, inst.Memory = leader.CPU, leader.Memory
-			}
 		}
 		inst.AutoFailover = req.AutoFailover
 		inst.PlatformReplica = req.PlatformReplica

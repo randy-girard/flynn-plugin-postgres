@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	ct "github.com/randy-girard/flynn/controller/types"
@@ -20,7 +21,7 @@ func instanceVolumeSize(c any, engine, runtime string, disk int64, leaderApp str
 	if g, ok := c.(cataloguer); ok {
 		var err error
 		if cat, err = g.ListDBRuntimes(); err != nil {
-			return 0, err
+			return 0, fmt.Errorf("%w: list the runtimes: %w", errControllerUnavailable, err)
 		}
 	}
 	size, err := dbruntime.VolumeSize(cat, engine, runtime, disk)

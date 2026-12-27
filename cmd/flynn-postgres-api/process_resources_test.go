@@ -137,9 +137,10 @@ func TestStartFollowerPublishedRuntimeKeepsItsLimits(t *testing.T) {
 	}
 }
 
-// The store copies a custom leader's cpu and memory to a follower that
-// inherits its runtime.
-func TestProvisionFollowerInheritsLeaderCPUMemory(t *testing.T) {
+// A follower that names no runtime has no size of its own in the store. It gets the
+// limits that its leader has when it starts, and not the ones that the leader was made
+// with (NEW-163).
+func TestStoreFollowerOfACustomLeaderHasNoSize(t *testing.T) {
 	store := postgres.NewStore()
 	lead, _, err := store.Provision(postgres.ProvisionRequest{Tenant: "web", App: "web", Runtime: "custom", CPU: 700, Memory: 768 * mib})
 	if err != nil {
@@ -152,7 +153,7 @@ func TestProvisionFollowerInheritsLeaderCPUMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fol.Runtime != "custom" || fol.CPU != 700 || fol.Memory != 768*mib {
+	if fol.Runtime != "custom" || fol.CPU != 0 || fol.Memory != 0 {
 		t.Fatalf("follower runtime %q cpu %d mem %d", fol.Runtime, fol.CPU, fol.Memory)
 	}
 }

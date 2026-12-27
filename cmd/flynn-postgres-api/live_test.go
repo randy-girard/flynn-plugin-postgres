@@ -66,7 +66,7 @@ func (f *fakeInstanceControl) GetAppRelease(id string) (*ct.Release, error) {
 	if len(f.releases) > 0 {
 		return f.releases[len(f.releases)-1], nil
 	}
-	return nil, errors.New("not found")
+	return nil, ct.ErrNotFound
 }
 
 func (f *fakeInstanceControl) SetAppRelease(appID, releaseID string) error {

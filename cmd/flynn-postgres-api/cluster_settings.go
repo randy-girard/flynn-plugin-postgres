@@ -27,18 +27,17 @@ func fetchPostgresAvailability() (string, error) {
 	}
 }
 
-// replicaNeed is the memory and the disk of a replica of leaderApp that inst
-// describes: what startIsolatedInstance gives it. That comes from the release of
-// the leader when the catalog does not have the runtime. Zero is not known.
-func (h *handler) replicaNeed(inst *postgres.Instance, leaderApp string) (memory, disk uint64) {
+// replicaNeed is the memory and the disk of a replica of leader that inst describes:
+// what startIsolatedInstance gives it. Zero is not known.
+func (h *handler) replicaNeed(inst, leader *postgres.Instance) (memory, disk uint64) {
 	if h == nil || h.client == nil || inst == nil {
 		return 0, 0
 	}
-	limits, err := instanceResources(h.client, dbruntime.EnginePostgres, inst.Runtime, inst.CPU, inst.Memory, leaderApp)
+	limits, err := instanceResources(h.client, inst, leader)
 	if err != nil {
 		return 0, 0
 	}
-	size, err := instanceVolumeSize(h.client, dbruntime.EnginePostgres, inst.Runtime, inst.Disk, leaderApp)
+	size, err := instanceVolumeSize(h.client, dbruntime.EnginePostgres, inst.Runtime, inst.Disk, leader.App)
 	if err != nil {
 		return 0, 0
 	}

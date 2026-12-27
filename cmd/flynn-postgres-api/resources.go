@@ -1,51 +1,30 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
-	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/host/resource"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
-// instanceResources is the CPU and memory limits for a new instance's job:
-// the provider config cpu/memory or the published runtime's
-// (dbruntime.ProcessResourcesFor, which refuses a custom size unless
-// allow-custom is on and a value below the engine minimum). A follower,
-// upgrade copy or replacement with an unpublished runtime (a custom leader)
-// and no cpu/memory of its own gets the leader's limits. Nil keeps the
-// controller default.
-func instanceResources(c any, engine, runtime string, cpu, memory int64, leaderApp string) (resource.Resources, error) {
-	type cataloguer interface {
-		ListDBRuntimes() (*dbruntime.Catalog, error)
+// instanceResources is the CPU and memory limits for the job of the new instance
+// inst: the size of the request, or what leader has now (pluginkit.InstanceSize). Nil
+// keeps the controller default.
+func instanceResources(c any, inst, leader *postgres.Instance) (resource.Resources, error) {
+	size := pluginkit.InstanceSize{Engine: dbruntime.EnginePostgres, Process: postgres.ProcessName, Runtime: inst.Runtime, CPU: inst.CPU, Memory: inst.Memory}
+	if leader != nil {
+		size.Leader, size.LeaderRuntime = leader.App, leader.Runtime
 	}
-	var cat *dbruntime.Catalog
-	if g, ok := c.(cataloguer); ok {
-		var err error
-		if cat, err = g.ListDBRuntimes(); err != nil {
-			return nil, err
-		}
+	r, err := size.Resources(c)
+	var refused *pluginkit.SizeError
+	if err != nil && !errors.As(err, &refused) {
+		err = fmt.Errorf("%w: %w", errControllerUnavailable, err)
 	}
-	r, err := dbruntime.ProcessResourcesFor(cat, engine, runtime, cpu, memory)
-	if err != nil || r != nil || strings.TrimSpace(leaderApp) == "" {
-		return r, err
-	}
-	type releaser interface {
-		GetAppRelease(string) (*ct.Release, error)
-	}
-	if g, ok := c.(releaser); ok {
-		if rel, err := g.GetAppRelease(leaderApp); err == nil && rel != nil {
-			// The limits of a leader from before the runtimes had any are not
-			// the ones of its runtime.
-			sized := *rel
-			pluginkit.Backfill{Engine: engine, Process: postgres.ProcessName, Catalog: cat}.Apply(&sized)
-			return releaseResources(&sized), nil
-		}
-	}
-	return nil, nil
+	return r, err
 }
 
 // checkRuntime refuses the runtime of a follow request that is not published:
@@ -60,23 +39,4 @@ func (h *handler) checkRuntime(name string) error {
 	}
 	_, err = dbruntime.Resolve(dbruntime.EnginePostgres, name, *cat, false)
 	return err
-}
-
-// releaseResources is a copy of the CPU and memory limits of the first
-// process in rel that has them.
-func releaseResources(rel *ct.Release) resource.Resources {
-	if rel == nil {
-		return nil
-	}
-	for _, p := range rel.Processes {
-		cpu, mem := p.Resources[resource.TypeCPU], p.Resources[resource.TypeMemory]
-		if cpu.Limit == nil || mem.Limit == nil {
-			continue
-		}
-		out := make(resource.Resources)
-		out[resource.TypeCPU] = cpu
-		out[resource.TypeMemory] = mem
-		return out
-	}
-	return nil
 }

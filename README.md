@@ -779,8 +779,11 @@ default `small`), or from raw `--cpu`/`--memory` after
 --memory 384MB`; the runtime is then `custom` and an omitted value comes from
 `small`). The provider checks them again with `dbruntime.ProcessResourcesFor`:
 a custom size without allow-custom and memory below 128 MB are refused (400),
-never started with the controller default. A follower, upgrade copy or
-replacement of a custom leader keeps the leader's limits. A replica is kept off
+never started with the controller default. A follower without a
+size of its own, the copy of an upgrade and the replacement after a failover get
+the CPU and memory that the leader has at that time, also when
+`flynn -a <instance> limit:set` changed them. `--runtime` with the name of another
+runtime, `--cpu` and `--memory` give a follower its own size. A replica is kept off
 its primary's host when another host has room for these limits and the volume.
 
 The release also carries `FLYNN_DB_SHARED_BUFFERS` (25% of the memory limit)

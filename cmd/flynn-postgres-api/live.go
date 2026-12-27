@@ -420,7 +420,11 @@ func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Ins
 		Ports:   []ct.Port{{Port: 5432, Proto: "tcp"}},
 		Volumes: []ct.VolumeReq{{Path: postgres.VolumePath, Size: volSize}},
 	}
-	if proc.Resources, err = instanceResources(c, dbruntime.EnginePostgres, inst.Runtime, inst.CPU, inst.Memory, leaderApp); err != nil {
+	from := leader
+	if from == nil && leaderApp != "" {
+		from = &postgres.Instance{App: leaderApp}
+	}
+	if proc.Resources, err = instanceResources(c, inst, from); err != nil {
 		return err
 	}
 	dbruntime.ApplyEngineMemoryEnv(env, dbruntime.EnginePostgres, proc.Resources)
@@ -837,7 +841,7 @@ func (h *handler) autoFailoverPlacementTags(inst, leader *postgres.Instance) (ma
 	if err != nil {
 		return nil, err
 	}
-	if host == "" || !h.otherHostFits(host, inst, leader.App) {
+	if host == "" || !h.otherHostFits(host, inst, leader) {
 		if inst.PlatformReplica {
 			return nil, postgres.ErrAutoFailoverNoHost
 		}
