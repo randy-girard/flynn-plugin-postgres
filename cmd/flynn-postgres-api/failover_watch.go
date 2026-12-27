@@ -477,16 +477,17 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
 		return err
 	}
 	next := *fol
-	if leader, err := h.store.Get(fol.LeaderID); err == nil && leader.App != before.Env["FLYNN_POSTGRES_LEADER"] && leader.ID != before.Env["FLYNN_POSTGRES_LEADER"] {
-		next.RepointedAt = h.repointedAt(fol)
+	// Once it had more it has data of its own, whatever its next primaries have.
+	if leader, err := h.store.Get(fol.LeaderID); err == nil && leader.App != before.Env["FLYNN_POSTGRES_LEADER"] && leader.ID != before.Env["FLYNN_POSTGRES_LEADER"] && !strings.HasSuffix(before.Env[postgres.EnvRepointedAt], repointedAhead) {
+		next.RepointedAt = repointedAt(fol, leader)
 	}
 	if err := h.stampIsolatedRole(&next); err != nil {
 		return err
 	}
-	if noted, err := h.noted(fol); err != nil {
+	if why, err := h.ownData(fol); err != nil {
 		return err
-	} else if noted {
-		h.logFailover("follower not restarted for its new primary, because it can have the only copy of changes. "+h.useOrGiveUp(fol), "app", fol.App)
+	} else if why != "" {
+		h.logFailover("follower not restarted for its new primary", "app", fol.App, "reason", why)
 		return nil
 	}
 	after, err := h.releaseOf(fol.App)

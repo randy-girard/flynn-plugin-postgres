@@ -506,11 +506,14 @@ admin does this: `pg_dump` from `leader.<replica>.discoverd`, then
 give it up: `flynn -a <replica> apps:destroy`. The plugin makes a new one.
 
 A failover or a promote is another case. A second follower can have more than the promoted
-one, and what only it had is lost with the failover. The plugin writes into the release of
-each other follower how far it was at the promote (`FLYNN_POSTGRES_REPOINTED_AT`), and what
-it has up to there gives no note. When such a follower is cut off, it is replaced. But a
-promote does not begin a new timeline. So postgres can also let it connect, and after a
-restart it follows with a mix of the data of both. The plugin does not see that.
+one, and what only it had is lost with the failover. Our promote does not begin a new
+timeline, so postgres would let such a follower connect. After a restart it would follow with
+a mix of the data of both. So the plugin compares the two before it restarts a follower for a
+new primary. One that had more keeps running as it is, and gets a new copy of the data after
+it was cut off for 10 minutes and the new primary has written more than it has. The release of
+each follower says how far it was at the promote (`FLYNN_POSTGRES_REPOINTED_AT`, with `ahead`
+when it had more), and what it had up to there gives no note. The plugin does not see it when
+the follower did not answer at the promote, or when it starts again before it is replaced.
 
 `pg:upgrade` and `pg:maintenance` are refused for a primary with an empty volume and for one
 that lacks changes of a follower, and nothing is changed. They are also refused while the

@@ -415,14 +415,14 @@ func TestOnlyTheNewestDataMakeARetiredPrimaryUseless(t *testing.T) {
 func TestReadDataNeedsAWholeAnswer(t *testing.T) {
 	orig := runSQL
 	defer func() { runSQL = orig }()
-	for _, out := range []string{"", "1|0|0|0|1", "|0|0|0|1|9", "1|0|x|0|1|9", "1|0|0||1|9", "1|0|0|0||9", "1|0|0|0|1|", "1|0|0|0|1|9|0"} {
+	for _, out := range []string{"", "1|0|0|0", "|0|0|0|9", "1|0|x|0|9", "1|0|0||9", "1|0|0|0|", "1|0|0|0|9|0"} {
 		runSQL = func(string, string) (string, error) { return out, nil }
 		if d, err := readData(&postgres.Instance{}); err == nil {
 			t.Errorf("%q is %+v", out, d)
 		}
 	}
-	runSQL = func(string, string) (string, error) { return "7723840906984800290|1|42|0|3|9\n", nil }
-	if d, err := readData(&postgres.Instance{}); err != nil || d != (serverData{"7723840906984800290", true, 42, 0, 3, 9}) {
+	runSQL = func(string, string) (string, error) { return "7723840906984800290|1|42|0|9\n", nil }
+	if d, err := readData(&postgres.Instance{}); err != nil || d != (serverData{"7723840906984800290", true, 42, 0, 9}) {
 		t.Errorf("%+v %v", d, err)
 	}
 }

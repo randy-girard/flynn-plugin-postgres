@@ -36,6 +36,7 @@ type pgNode struct {
 	recovery   bool
 	wal        int64 // pg_current_wal_lsn on a primary
 	replay     int64 // pg_last_wal_replay_lsn on a standby
+	received   int64 // pg_last_wal_receive_lsn, when that is more
 	unreadable bool  // SQL fails (unreachable)
 	// stuck keeps the node in recovery whatever role the release says.
 	stuck bool
@@ -55,8 +56,6 @@ type pgNode struct {
 	unnamed bool
 	// system is the identifier of its data. initdb gives another one.
 	system string
-	// promoted is how often its data were promoted: the timeline is one more.
-	promoted int
 }
 
 // shutdownWAL is what a primary writes while it shuts down.
@@ -744,7 +743,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 			if n.recovery {
 				written, recovery = 0, 1
 			}
-			return fmt.Sprintf("id%s|%d|%d|%d|%d|%d", n.system, recovery, replayed, written, 1+n.promoted, 1000+n.starts), nil
+			return fmt.Sprintf("id%s|%d|%d|%d|%d", n.system, recovery, replayed, written, 1000+n.starts), nil
 		case sqlReceivers:
 			if receives {
 				return "1", nil
@@ -752,7 +751,7 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 			return "0", nil
 		case sqlReceiveReplay:
 			rig.ops = append(rig.ops, "sql "+app+" receive")
-			return strconv.FormatInt(n.replay, 10) + "|" + strconv.FormatInt(n.replay, 10), nil
+			return strconv.FormatInt(max(n.received, n.replay), 10) + "|" + strconv.FormatInt(n.replay, 10), nil
 		case sqlWriteProbe:
 			rig.ops = append(rig.ops, "sql "+app+" probe")
 			if n.recovery {

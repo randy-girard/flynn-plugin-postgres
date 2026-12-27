@@ -681,10 +681,10 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 	}
 	if replay >= target {
 		// Nobody knows then which writes of the primary it has.
-		if noted, err := h.noted(fol); err != nil {
+		if why, err := h.ownData(fol); err != nil {
 			return true, "the controller does not tell whether it has data that its primary lacked"
-		} else if noted {
-			return true, "it has data that its primary lacked, so each of the two can lack writes of the other. " + h.useOrGiveUp(fol)
+		} else if why != "" {
+			return true, "it has data that its primary lacked, so each of the two can lack writes of the other: " + why
 		}
 		return false, ""
 	}

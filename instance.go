@@ -72,7 +72,7 @@ const EnvNextPassword = "FLYNN_POSTGRES_NEXT_PASSWORD"
 
 // EnvRepointedAt is, in the release of a follower, the WAL position that it had when a promote
 // or a failover pointed it to another primary, or "unknown". What it had more than that one
-// is lost with the promote.
+// is lost with the promote, and " ahead" after the position says that there was more.
 const EnvRepointedAt = "FLYNN_POSTGRES_REPOINTED_AT"
 
 // User is a role that exists only in one instance's state.

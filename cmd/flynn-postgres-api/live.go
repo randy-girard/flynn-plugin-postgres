@@ -1306,10 +1306,10 @@ func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 	if err := h.refuseStored(inst.App); err != nil {
 		return err
 	}
-	if noted, err := h.noted(inst); err != nil {
+	if why, err := h.ownData(inst); err != nil {
 		return fmt.Errorf("it is not known whether it has data that its primary lacks: %w", err)
-	} else if noted {
-		return fmt.Errorf("it is not restarted on the current image, because it can have the only copy of changes. %s", h.useOrGiveUp(inst))
+	} else if why != "" {
+		return fmt.Errorf("it is not restarted on the current image: %s", why)
 	}
 	if err := refreshIsolatedPluginImage(h.client, h.settleAdoption(check), h.rolloutImageID(), inst, fill); err != nil {
 		return err

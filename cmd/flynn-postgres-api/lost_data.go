@@ -18,9 +18,9 @@ import (
 // ask to delete before this has compared the two.
 
 // sqlDataOf is the identifier of a server's data, whether it is in recovery, how far it has
-// replayed the WAL of its primary, how far its own WAL is, its timeline, and when it started.
-// Every role may read it.
-const sqlDataOf = `SELECT system_identifier, pg_is_in_recovery()::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0), CASE WHEN pg_is_in_recovery() THEN 0 ELSE pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') END, CASE WHEN pg_is_in_recovery() THEN (SELECT timeline_id FROM pg_control_checkpoint()) ELSE ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int END, extract(epoch FROM pg_postmaster_start_time())::bigint FROM pg_control_system()`
+// replayed the WAL of its primary, how far its own WAL is, and when it started. Every role may
+// read it.
+const sqlDataOf = `SELECT system_identifier, pg_is_in_recovery()::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0), CASE WHEN pg_is_in_recovery() THEN 0 ELSE pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') END, extract(epoch FROM pg_postmaster_start_time())::bigint FROM pg_control_system()`
 
 // serverData says which data a server has.
 type serverData struct {
@@ -28,11 +28,9 @@ type serverData struct {
 	// it, also the copy of an upgrade. An empty volume gets another one.
 	system   string
 	recovery bool
-	// replayed and written are WAL positions.
+	// replayed and written are WAL positions. A primary that was promoted has in replayed how
+	// far it was then, until its next start.
 	replayed, written int64
-	// timeline goes up by one with each promote. That of a standby is from its last restart
-	// point, and can be some minutes old.
-	timeline int64
 	// started is the Unix time of its start.
 	started int64
 }
@@ -43,11 +41,11 @@ func readData(inst *postgres.Instance) (d serverData, err error) {
 		return d, err
 	}
 	f := strings.Split(firstSQLLine(out), "|")
-	if len(f) != 6 || f[0] == "" {
+	if len(f) != 5 || f[0] == "" {
 		return d, fmt.Errorf("unreadable answer %q", firstSQLLine(out))
 	}
 	d.system, d.recovery = f[0], f[1] == "1"
-	for i, to := range []*int64{&d.replayed, &d.written, &d.timeline, &d.started} {
+	for i, to := range []*int64{&d.replayed, &d.written, &d.started} {
 		if *to, err = strconv.ParseInt(f[2+i], 10, 64); err != nil {
 			return d, err
 		}
@@ -521,7 +519,7 @@ func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, s
 	if err != nil {
 		return &had, false
 	}
-	if now.has(had) || now.timeline > had.timeline {
+	if now.has(had) {
 		return &had, true
 	}
 	if before, err := h.beforeRepoint(fol, had); before || err != nil {
@@ -534,17 +532,72 @@ func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, s
 	return &had, ahead
 }
 
-const repointedUnknown = "unknown"
+const (
+	repointedUnknown = "unknown"
+	repointedAhead   = " ahead"
+)
 
-// repointedAt is EnvRepointedAt for fol, which still runs with its last primary. What it has
-// received it replays before it asks the next one.
-func (h *handler) repointedAt(fol *postgres.Instance) string {
-	if out, err := runSQL(postgres.ProbeURL(fol.MaintenanceURL(), ""), sqlReceiveReplay); err == nil {
-		if received, replayed, ok := parseTwoInts(out); ok {
-			return strconv.FormatInt(max(received, replayed), 10)
-		}
+// repointedAt is EnvRepointedAt for fol, which still runs with its last primary, when primary
+// was promoted. What it has received it replays before it asks the next one.
+func repointedAt(fol, primary *postgres.Instance) string {
+	received, replayed, ok := readReceived(fol)
+	if !ok {
+		return repointedUnknown
 	}
-	return repointedUnknown
+	at := strconv.FormatInt(max(received, replayed), 10)
+	if hasMoreThan(fol, primary) {
+		at += repointedAhead
+	}
+	return at
+}
+
+func readReceived(fol *postgres.Instance) (received, replayed int64, ok bool) {
+	out, err := runSQL(postgres.ProbeURL(fol.MaintenanceURL(), ""), sqlReceiveReplay)
+	if err != nil {
+		return 0, 0, false
+	}
+	return parseTwoInts(out)
+}
+
+// hasMoreThan tells whether fol has replayed more than primary had when that was promoted.
+// The first start of primary after that replays what it has, and it tells how far that is. A
+// later start does not tell, and the answer is false then. fol can still replay what it
+// received. The end of that can be a part of a record, which is no data.
+func hasMoreThan(fol, primary *postgres.Instance) bool {
+	from, err := readPrimaryData(primary)
+	if err != nil || from.replayed == 0 {
+		return false
+	}
+	deadline := time.Now().Add(manualCatchupTimeout)
+	for last := int64(-1); ; time.Sleep(manualPoll) {
+		received, replayed, ok := readReceived(fol)
+		if !ok || received <= from.replayed && replayed <= from.replayed || replayed == last {
+			return false
+		}
+		if replayed > from.replayed || time.Now().After(deadline) {
+			return true
+		}
+		last = replayed
+	}
+}
+
+// ownData is why nothing here may restart fol as a follower, "" when it may: fol has data that
+// its primary never had. After a start postgres replays the WAL of the primary over them. The
+// follower counts as healthy then, with a mix of the data of both.
+func (h *handler) ownData(fol *postgres.Instance) (string, error) {
+	if !h.live() || fol.Role != postgres.RoleFollower {
+		return "", nil
+	}
+	if noted, err := h.noted(fol); err != nil {
+		return "", err
+	} else if noted {
+		return "it can have the only copy of changes. " + h.useOrGiveUp(fol), nil
+	}
+	rel, err := h.releaseOf(fol.App)
+	if err != nil || rel == nil || !strings.HasSuffix(rel.Env[postgres.EnvRepointedAt], repointedAhead) {
+		return "", err
+	}
+	return "it had more than the follower that was promoted, so it gets a new copy of the data when it has been cut off for " + followerCutOff.String(), nil
 }
 
 // beforeRepoint tells whether fol has the data had since before a promote pointed it to its
@@ -555,7 +608,7 @@ func (h *handler) beforeRepoint(fol *postgres.Instance, had serverData) (bool, e
 		return false, err
 	}
 	at := rel.Env[postgres.EnvRepointedAt]
-	n, err := strconv.ParseInt(at, 10, 64)
+	n, err := strconv.ParseInt(strings.TrimSuffix(at, repointedAhead), 10, 64)
 	return err != nil || had.replayed <= n, nil
 }
 
