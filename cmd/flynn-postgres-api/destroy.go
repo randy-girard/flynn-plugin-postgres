@@ -53,6 +53,12 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 		}
 		targets = append(targets, to)
 	}
+	// Before the first one goes, because the backups go with it.
+	for _, inst := range targets {
+		if err := h.usedElsewhere(inst, at, d); err != nil {
+			return false, err
+		}
+	}
 	backups := sync.OnceFunc(func() {
 		if h.live() {
 			h.deleteResourceBackups(id, name)
@@ -83,6 +89,26 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 		backups() // The controller can drop the resource.
 	}
 	return found, nil
+}
+
+// usedElsewhere refuses the destroy d while an app that keeps its variables names inst.
+// The controller would take the deletion of inst and refuse it later, without its
+// backups. An instance with followers is refused for them, by removeInstance.
+func (h *handler) usedElsewhere(inst *postgres.Instance, at pluginkit.Places, d *pluginkit.Destroy) error {
+	if inst == nil || h.client == nil || !postgres.IsolatedInstanceApp(inst.App) {
+		return nil
+	}
+	keep, err := h.keepInstance(inst, at, d, false)
+	if keep || err != nil {
+		return err
+	}
+	if named, _, err := h.namedFollowers(inst); len(named) > 0 || err != nil {
+		return err
+	}
+	if err := d.UsedElsewhere(h.client, inst.App); err != nil {
+		return refusal(err)
+	}
+	return nil
 }
 
 // refusal is an error of Destroy.InUse: the controller did not answer, or an app
@@ -224,17 +250,11 @@ func (h *handler) removeInstance(inst *postgres.Instance, d *pluginkit.Destroy, 
 	} else if err := h.canRemoveReplica(inst, at); err != nil {
 		return false, err
 	}
-	names, err := h.refreshFollowers(inst)
+	followers, platform, err := h.namedFollowers(inst)
 	if err != nil {
 		return false, err
 	}
-	platform := map[string]bool{}
-	for _, fol := range h.store.PlatformReplicas() {
-		if fol != nil && (fol.LeaderID == inst.ID || fol.LeaderID == inst.App) && fol.App != "" {
-			platform[fol.App] = true
-		}
-	}
-	if err := postgres.CanDeleteResource(inst, postgres.UserFollowerNames(names, platform)); err != nil {
+	if err := postgres.CanDeleteResource(inst, followers); err != nil {
 		return false, err
 	}
 	if leader := at.Leader(inst.App); platform[leader] {
@@ -280,6 +300,21 @@ func (h *handler) removeInstance(inst *postgres.Instance, d *pluginkit.Destroy, 
 		}
 	}
 	return false, nil
+}
+
+// namedFollowers is the followers of inst that are resources, and its platform replicas.
+func (h *handler) namedFollowers(inst *postgres.Instance) (named []string, platform map[string]bool, err error) {
+	names, err := h.refreshFollowers(inst)
+	if err != nil {
+		return nil, nil, err
+	}
+	platform = map[string]bool{}
+	for _, fol := range h.store.PlatformReplicas() {
+		if fol != nil && (fol.LeaderID == inst.ID || fol.LeaderID == inst.App) && fol.App != "" {
+			platform[fol.App] = true
+		}
+	}
+	return postgres.UserFollowerNames(names, platform), platform, nil
 }
 
 // canRemoveReplica refuses to remove inst when it is no replica any more, or

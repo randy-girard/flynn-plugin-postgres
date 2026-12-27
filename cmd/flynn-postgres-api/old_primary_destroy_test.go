@@ -148,7 +148,10 @@ func TestAnOldPrimaryThatNoAppNeedsGoes(t *testing.T) {
 		"the app is being deleted": func(r *removalRig) {
 			r.ctl.apps["shop"].Meta = map[string]string{ct.AppMetaDeleting: "now"}
 		},
-		"no app": func(r *removalRig) { r.change("res-1", func(row *ct.Resource) { row.Apps = nil }) },
+		"no app": func(r *removalRig) {
+			r.change("res-1", func(row *ct.Resource) { row.Apps = nil })
+			r.detach()
+		},
 		"nobody serves its name": func(r *removalRig) {
 			delete(r.ctl.releases[r.ctl.current[r.fol.App]].Env, postgres.EnvServiceAlias)
 		},

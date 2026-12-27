@@ -56,7 +56,7 @@ func newLookalikeCtl() *lookalikeCtl {
 	return &lookalikeCtl{
 		apps: []*ct.App{
 			{ID: "own", Name: "postgresql-plateau-91572", Meta: map[string]string{"flynn-system-app": "true"}},
-			{ID: "evil", Name: "postgresql-evil-33333", Meta: map[string]string{"owner": "a tenant"}},
+			{ID: "evil", Name: "postgresql-evil-33333", OwnerAccount: "tenant", Meta: map[string]string{"owner": "a tenant"}},
 		},
 		envs: map[string]map[string]string{
 			"postgresql-plateau-91572": {"FLYNN_POSTGRES": "postgresql-plateau-91572", "FLYNN_POSTGRES_ROLE": "primary", "PGPASSWORD": "p", "FLYNN_RESOURCE_ID": "o"},

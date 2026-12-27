@@ -408,6 +408,11 @@ it refuses an instance that was promoted since the page was loaded. The controll
 has to show the user the resource, with the user's own token, before anything is
 deleted.
 
+An app that is not attached can still have the instance in its env, for example a
+copied URL. Flynn deletes no database that an app names, so the destroy is refused
+then, with the name of the app, and nothing is deleted, no backup either. Take the
+variables away there, then destroy the resource again.
+
 A failover never deletes the old primary: its volume can have writes that the
 follower did not get. The new primary serves both names, so the resource that it
 had as a follower can be destroyed first, and the URLs of the old one keep

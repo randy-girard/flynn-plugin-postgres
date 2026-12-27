@@ -180,6 +180,8 @@ func TestFollowCountsTheAutoFailoverFollowersThatExist(t *testing.T) {
 func TestDeprovisionIgnoresDeletedFollowerOnStaleProcess(t *testing.T) {
 	r := newLoginRig(t, false)
 	r.ctl.listApps = true
+	r.h.backupResources = r.ctl.ResourceListAll
+	t.Setenv("CONTROLLER_URL", "http://127.0.0.1:1") // Without a look-up of its name.
 	b := r.process(t)
 	// The controller deletes an app in the background: it is still listed.
 	r.ctl.slowDelete = true
@@ -195,6 +197,8 @@ func TestDeprovisionIgnoresDeletedFollowerOnStaleProcess(t *testing.T) {
 func TestDeprovisionDoesNotWaitForAppDeletion(t *testing.T) {
 	r := newLoginRig(t, false)
 	r.ctl.listApps = true
+	r.h.backupResources = r.ctl.ResourceListAll
+	t.Setenv("CONTROLLER_URL", "http://127.0.0.1:1") // Without a look-up of its name.
 	gone := make(chan struct{})
 	r.ctl.onDeleteApp = func(string) { <-gone }
 	defer close(gone)
