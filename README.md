@@ -479,6 +479,9 @@ by the shared `flynn/pkg/datastoreguard` (also used by the orphan follower
 cleanup): an app counts when it belongs to the instance's owner account or
 is attached to a resource that points at the instance. Another tenant's env
 that merely names the instance does not keep it.
+That cleanup deletes, 30 minutes after it was made, the copy that a failed upgrade
+left. A platform replica stays as long as its primary, also when the availability is
+`manual` again.
 
 The colon form (`flynn pg:psql`) is canonical. The space form (`flynn pg psql`)
 is a fallback.

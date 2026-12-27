@@ -1017,6 +1017,29 @@ func TestReapOrphanDropsFinishedFollower(t *testing.T) {
 	}
 }
 
+// A platform replica is nobody's resource. The reaper took it for the copy of a
+// failed upgrade 30 minutes after it was made, so with the availability system a
+// primary had no replica until the next one had all data (NEW-201).
+func TestReapOrphanKeepsThePlatformReplica(t *testing.T) {
+	old := time.Now().UTC().Add(-2 * time.Hour)
+	const primary, replica, gone = "postgresql-basin-73690", "postgresql-meadow-99423", "postgresql-cove-22222"
+	c := &fakeOrphanReaper{releases: map[string]*ct.Release{
+		"id-" + primary: {Env: map[string]string{"FLYNN_POSTGRES": primary, "FLYNN_POSTGRES_ROLE": "primary"}},
+	}}
+	for app, leader := range map[string]string{primary: "", replica: primary, gone: "postgresql-destroyed-11111"} {
+		c.apps = append(c.apps, &ct.App{ID: "id-" + app, Name: app, CreatedAt: &old, Meta: metaOf(app)})
+		if leader != "" {
+			c.releases["id-"+app] = &ct.Release{Env: map[string]string{"FLYNN_POSTGRES": app, "FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_LEADER": leader, postgres.EnvPlatformReplica: "true"}}
+		}
+	}
+	for name, resource := range map[string]string{"the primary": primary, "another one": "postgresql-other-33333"} {
+		c.resources, c.deleted = []*ct.Resource{{ID: "r", Env: map[string]string{"FLYNN_POSTGRES": resource}}}, nil
+		if deleted, err := reapOrphanPostgresApps(c); err != nil || len(deleted) != 1 || deleted[0] != gone {
+			t.Errorf("a resource names %s: deleted %v, %v", name, deleted, err)
+		}
+	}
+}
+
 type fakeAppMeta struct {
 	apps []*ct.App
 }

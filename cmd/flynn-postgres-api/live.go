@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -736,7 +737,7 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 		}
 		// A primary holds the data. Only a finished follower may be reaped, and
 		// only while its primary runs: else it can be the last copy.
-		if !orphanFollowerRelease(rel) || !primaryRuns(c, rel) {
+		if !orphanFollowerRelease(rel) || platformReplica(rel, apps) || !primaryRuns(c, rel) {
 			continue
 		}
 		if who, refErr := datastoreguard.ReferencingApp(datastoreguard.NewControllerSource(c), app.Name); refErr != nil {
@@ -759,6 +760,14 @@ func primaryRuns(c orphanReaper, rel *ct.Release) bool {
 		return missingApp(err)
 	}
 	return upRelease(jobs) != ""
+}
+
+// platformReplica is whether rel is that of a replica that the watch made for one of
+// apps. No resource names it. It goes with its primary.
+func platformReplica(rel *ct.Release, apps []*ct.App) bool {
+	return rel.Env[postgres.EnvPlatformReplica] == "true" && slices.ContainsFunc(apps, func(app *ct.App) bool {
+		return pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) && app.Name == strings.TrimSpace(rel.Env["FLYNN_POSTGRES_LEADER"])
+	})
 }
 
 func orphanFollowerRelease(rel *ct.Release) bool {
