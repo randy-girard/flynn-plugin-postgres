@@ -211,8 +211,10 @@ func (h *handler) startFailoverWatch() {
 	if h == nil || h.client == nil || h.store == nil {
 		return
 	}
+	// Both tick at the same time, so the watch can take the jobs that the sample lists.
+	ticker := time.NewTicker(autoFailoverTick)
 	go h.samplePrimaries(context.Background(), autoFailoverTick)
-	go h.failoverLeaseLoop()
+	go h.failoverLeaseLoop(ticker.C)
 }
 
 // failoverTerm is the time in which this process has the failover lease. down
@@ -230,7 +232,7 @@ func newFailoverTerm() *failoverTerm {
 	return &failoverTerm{ctx: ctx, end: end, down: newFailoverDowntime()}
 }
 
-func (h *handler) failoverLeaseLoop() {
+func (h *handler) failoverLeaseLoop(ticks <-chan time.Time) {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3000"
@@ -252,9 +254,7 @@ func (h *handler) failoverLeaseLoop() {
 			time.Sleep(time.Second)
 			continue
 		}
-		ticker := time.NewTicker(autoFailoverTick)
-		h.watchFailoverLease(hb.Addr(), leaders, ticker.C)
-		ticker.Stop()
+		h.watchFailoverLease(hb.Addr(), leaders, ticks)
 		_ = hb.Close()
 		if stream != nil {
 			_ = stream.Close()
@@ -305,8 +305,8 @@ const reapEvery = time.Minute
 // startFailoverWork starts what the lease holder does in a tick. A primary with
 // its failover target is one task, and so is each other follower: a slow one
 // does not keep the watch from seeing that another primary is gone.
-func (h *handler) startFailoverWork(term *failoverTerm) {
-	h.startSettling(term)
+func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
+	h.startSettling(term, apps)
 	mode, err := h.currentAvailability()
 	if err != nil {
 		if term.down.waits.Say("", "", h.now()) {
@@ -355,7 +355,10 @@ func (h *handler) startFailoverWork(term *failoverTerm) {
 				_ = h.ensureAutoFailoverReplica(t, g.needs)
 			}
 			for _, fol := range g.targets {
-				h.replaceIfBroken(t, fol)
+				// One on the host of the lost primary would hold up the next look.
+				if !term.down.down(fol.ID) {
+					h.replaceIfBroken(t, fol)
+				}
 			}
 		})
 	}

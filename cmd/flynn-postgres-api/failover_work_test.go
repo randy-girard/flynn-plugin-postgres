@@ -109,14 +109,22 @@ func (h *handler) sampleFailoverPrimaries() {
 	}
 }
 
+func listedApps(h *handler) []*ct.App {
+	if h.client == nil {
+		return nil
+	}
+	apps, _ := h.client.AppList()
+	return apps
+}
+
 func (h *handler) reconcileAutoFailover(down *failoverDowntime) {
 	noReaper(h)
-	h.startFailoverWork(termWith(down))
+	h.startFailoverWork(termWith(down), listedApps(h))
 	waitForWork(h)
 }
 
 func (h *handler) settleSwitches(down *failoverDowntime) {
-	h.startSettling(termWith(down))
+	h.startSettling(termWith(down), listedApps(h))
 	waitForWork(h)
 }
 
@@ -552,7 +560,7 @@ func TestReaperWaitsForCopies(t *testing.T) {
 	rig.ctl.resources = []*ct.Resource{{ID: "other", ExternalID: "other"}}
 	rig.store.Forget(fol.ID) // no other work for it
 	deleted := func() int {
-		rig.h.startFailoverWork(newFailoverTerm())
+		rig.h.startFailoverWork(newFailoverTerm(), nil)
 		waitForWork(rig.h)
 		return len(rig.opsWith("delete "))
 	}
@@ -577,7 +585,7 @@ func TestReaperStopsAfterLeaseLoss(t *testing.T) {
 	}
 	term := newFailoverTerm()
 	rig.ctl.onDeleteApp = func(string) { term.end() }
-	rig.h.startFailoverWork(term)
+	rig.h.startFailoverWork(term, nil)
 	waitForWork(rig.h)
 	if ops := rig.opsWith("delete "); len(ops) != 1 {
 		t.Fatalf("%v, want only the deletion that ran when the lease was lost (%s)", ops, fol.App)

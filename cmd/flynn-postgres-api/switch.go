@@ -811,12 +811,8 @@ func (h *handler) switchOn(app string) (*pluginkit.Switch, error) {
 // every tick. Until such a switch is settled, considerFailover leaves its
 // instances alone. One that has begun to settle goes on without the lease: it
 // has the lock.
-func (h *handler) startSettling(term *failoverTerm) {
+func (h *handler) startSettling(term *failoverTerm, apps []*ct.App) {
 	if !h.live() || h.locks == nil || h.records == nil {
-		return
-	}
-	apps, err := h.client.AppList()
-	if err != nil {
 		return
 	}
 	// Of two switches with an app in common, only the first starts now.

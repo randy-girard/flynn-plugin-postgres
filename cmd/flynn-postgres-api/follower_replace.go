@@ -486,11 +486,9 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance) {
 	if fol = h.store.Known(fol.ID); fol == nil || fol.Role != postgres.RoleFollower || h.changing(fol) {
 		return
 	}
-	if skip := h.skipFollowerReplace(fol); skip != "" {
-		return
-	}
-	recovering, _, ok := queryFollowerReplay(fol.MaintenanceURL())
-	if !ok || recovering {
+	// Nearly every follower is in recovery, and then the controller is not asked (NEW-210).
+	recovering, _, ok := queryFollowerReplay(postgres.ProbeURL(fol.MaintenanceURL(), ""))
+	if !ok || recovering || h.skipFollowerReplace(fol) != "" {
 		return
 	}
 	primary, err := h.store.Get(fol.LeaderID)

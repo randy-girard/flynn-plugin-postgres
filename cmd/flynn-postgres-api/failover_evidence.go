@@ -107,6 +107,14 @@ func (d *failoverDowntime) failedFor(id string, now time.Time) time.Duration {
 	return 0
 }
 
+// down is whether the primary of id was down at the last look.
+func (d *failoverDowntime) down(id string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.since[id]
+	return ok
+}
+
 // firstNote is true the first time msg is noted for id in this outage, so a
 // target that stays unpromotable is logged once, not every tick.
 func (d *failoverDowntime) firstNote(id, msg string) bool {
@@ -413,11 +421,12 @@ func (h *handler) startFailoverTick(term *failoverTerm) {
 		return
 	}
 	h.work.start(context.Background(), h.checks, []string{"tick"}, func(*workTask) {
+		var apps []*ct.App
 		if h.client != nil {
-			h.adoptFailoverTargets(h.client)
+			apps = h.adoptFailoverTargets(h.client)
 		}
 		if term != nil && term.ctx.Err() == nil {
-			h.startFailoverWork(term)
+			h.startFailoverWork(term, apps)
 		}
 	})
 }
@@ -429,15 +438,15 @@ func (h *handler) startFailoverTick(term *failoverTerm) {
 // both). It also brings the instances that this store has up to date, and
 // drops the ones that are gone (DATA-55): the watch must not promote a copy
 // that the other process unfollowed. Each app's release is read again only when
-// it changes.
-func (h *handler) adoptFailoverTargets(c appListReleaser) {
+// it changes. It returns all apps, for the rest of the tick.
+func (h *handler) adoptFailoverTargets(c appListReleaser) []*ct.App {
 	if h == nil || h.store == nil || c == nil {
-		return
+		return nil
 	}
 	known := h.store.All()
 	apps, err := c.AppList()
 	if err != nil || len(apps) == 0 {
-		return
+		return nil
 	}
 	h.adoptMu.Lock()
 	defer h.adoptMu.Unlock()
@@ -497,6 +506,7 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) {
 			delete(h.adoptSeen, id)
 		}
 	}
+	return apps
 }
 
 // considerFailover promotes fol when its primary's job has been gone for
@@ -517,7 +527,7 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 		h.targetWaits(down, fol, fol.LeaderID, "the plugin does not know the primary", err)
 		return
 	}
-	jobs, err := h.listAppJobs(leader.App)
+	jobs, err := h.sightings.Jobs(leader.App, func() ([]*ct.Job, error) { return h.listAppJobs(leader.App) })
 	if err != nil {
 		h.targetWaits(down, fol, leader.App, "the controller does not list the jobs of the primary", err)
 		return

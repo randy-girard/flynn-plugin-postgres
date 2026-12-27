@@ -616,7 +616,7 @@ func TestWatchStopsARetiredPrimaryThatCanStartAgain(t *testing.T) {
 	}
 	term := newFailoverTerm()
 	noReaper(r.two)
-	r.two.startFailoverWork(term)
+	r.two.startFailoverWork(term, listedApps(r.two))
 	waitForWork(r.two)
 	if jobs := r.jobs(r.leader.App); jobs != 0 {
 		t.Fatalf("the retired primary has %d jobs", jobs)
