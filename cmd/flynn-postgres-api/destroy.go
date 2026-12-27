@@ -29,6 +29,11 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 	if err != nil {
 		return false, err
 	}
+	if h.client != nil {
+		if err := d.InUse(h.client, at); err != nil {
+			return false, refusal(err)
+		}
+	}
 	own, _ := at.Find(id)
 	names, name := []string{id, d.Instance()}, id
 	if inst != nil {
@@ -78,6 +83,15 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 		backups() // The controller can drop the resource.
 	}
 	return found, nil
+}
+
+// refusal is an error of Destroy.InUse: the controller did not answer, or an app
+// needs the resource.
+func refusal(err error) error {
+	if used := (*pluginkit.InUseError)(nil); errors.As(err, &used) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errControllerUnavailable, err)
 }
 
 // instanceToRemove is the instance ref, or ErrNotFound when there is none. An

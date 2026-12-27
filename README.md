@@ -382,10 +382,21 @@ has to show the user the resource, with the user's own token, before anything is
 deleted.
 
 A failover never deletes the old primary: its volume can have writes that the
-follower did not get. The new primary serves both names, so either resource can
-be destroyed first and the URLs of the other one keep working. The old primary
-goes with its own resource or with the new primary, whichever is first. Until
-then every failover leaves one stopped instance with its volume.
+follower did not get. The new primary serves both names, so the resource that it
+had as a follower can be destroyed first, and the URLs of the old one keep
+working. The old primary goes with its own resource or with the new primary,
+whichever is first. Until then every failover leaves one stopped instance with
+its volume.
+
+An old primary whose name the new one serves stays while an app uses that name.
+The URLs with the name are of the old primary's resource, and the CLI and the
+dashboard take the URLs of a destroyed resource from the app. So the destroy is
+refused with a 409. It names the app, the variables and the new primary, and for
+each variable the `flynn addons:attach` that gives the app the URL of the new
+primary. Run those, then destroy again. The deletion of the app itself is not
+refused: the controller marks the app first (`flynn-controller.deleting`). An
+older controller sets no mark: its first attempt fails with this text, and the
+next one, a few seconds later, goes through.
 
 Destroying an instance also deletes the primaries that it retired in promotes,
 the ones that those retired, and what upgrades of any of them put aside

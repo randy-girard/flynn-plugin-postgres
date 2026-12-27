@@ -261,6 +261,7 @@ func TestTheSameDestroyTwiceTakesOnlyItsOwnResource(t *testing.T) {
 		r.promote(t, r.h, r.fol)
 		row := r.ctl.resource("res-1")
 		ids := []string{row.ExternalID, row.Env["FLYNN_POSTGRES"]}
+		r.detach()
 		r.destroy(t, r.h, "res-1")
 		r.deletes.worker(t, 0)
 		for _, id := range ids {
@@ -269,7 +270,6 @@ func TestTheSameDestroyTwiceTakesOnlyItsOwnResource(t *testing.T) {
 			}
 		}
 		r.isUp(t, r.fol.App)
-		r.detach()
 		r.destroy(t, r.h, "res-2")
 		r.wantAllGone(t, 2)
 	}
@@ -332,8 +332,8 @@ func TestDestroyAfterTwoFailovers(t *testing.T) {
 		r.promote(t, r.h, last)
 		for i, resource := range order {
 			r.isUp(t, last.App)
-			if i == 2 {
-				r.detach()
+			if i == 2 || resource == "res-1" {
+				r.detach() // The app is on the name of the first primary.
 			}
 			r.destroy(t, []*handler{r.two, r.h}[i%2], resource)
 			r.deletes.worker(t, 0)

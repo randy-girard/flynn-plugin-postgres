@@ -844,6 +844,10 @@ func writeAPIError(w http.ResponseWriter, err error) {
 		httphelper.Error(w, httphelper.JSONError{Code: httphelper.ServiceUnavailableErrorCode, Message: err.Error(), Retry: true})
 		return
 	}
+	if used := (*pluginkit.InUseError)(nil); errors.As(err, &used) {
+		httphelper.ConflictError(w, err.Error())
+		return
+	}
 	var relayed httphelper.JSONError
 	if errors.As(err, &relayed) && relayed.Retry && relayed.Code == httphelper.ServiceUnavailableErrorCode {
 		httphelper.Error(w, relayed)
