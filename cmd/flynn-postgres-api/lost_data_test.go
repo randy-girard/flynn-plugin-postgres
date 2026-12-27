@@ -760,3 +760,37 @@ func TestAnUpgradeAsksAFollowerAgain(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// clearFails is a controller that does not answer once when a note is removed.
+type clearFails struct {
+	*replaceCtl
+	failed bool
+}
+
+func (c *clearFails) UpdateAppMeta(app *ct.App) error {
+	if note, ok := app.Meta[copyMeta]; ok && note == "" && !c.failed {
+		c.failed = true
+		return errors.New("i/o timeout")
+	}
+	return c.replaceCtl.UpdateAppMeta(app)
+}
+
+// The copy is complete then. The next try goes on with it.
+func TestAReplacementWhoseNoteCannotBeRemovedStays(t *testing.T) {
+	rig, ctl, leader, fol := brokenFollowerRig(t)
+	ctl.failDeploy, rig.onRestart = nil, rig.copies
+	c := &clearFails{replaceCtl: ctl}
+	rig.h.client = c
+	if err := rig.h.recreateFollower(nil, fol, leader); err == nil || !c.failed || len(ctl.deleted) != 0 {
+		t.Fatalf("%v; asked %v, deleted %v", err, c.failed, ctl.deleted)
+	}
+	if on := urlApp(ctl.resource("res-fol").Env); on != fol.App {
+		t.Errorf("the resource names %s", on)
+	}
+	if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
+		t.Fatal(err)
+	}
+	if made := ctl.newApps(); len(made) != 1 || urlApp(ctl.resource("res-fol").Env) != made[0] || !slices.Equal(ctl.deleted, []string{fol.App}) {
+		t.Errorf("made %v, deleted %v", made, ctl.deleted)
+	}
+}
