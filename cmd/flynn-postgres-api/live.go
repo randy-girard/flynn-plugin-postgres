@@ -497,8 +497,8 @@ func stampIsolatedRole(c isolatedReleaseClient, inst *postgres.Instance, leader 
 	if !postgres.IsolatedInstanceApp(inst.App) {
 		return fmt.Errorf("postgres plugin must not rewrite tenant app %q", inst.App)
 	}
-	app, err := c.GetApp(inst.App)
-	if err != nil || app == nil {
+	app, err := pluginkit.InstanceApp(c, inst.App, postgres.IsolatedInstanceApp)
+	if err != nil {
 		return err
 	}
 	rel, err := c.GetAppRelease(app.ID)
@@ -1222,6 +1222,11 @@ func (h *handler) imageRefreshCandidates() []*postgres.Instance {
 	}
 	if h.store != nil {
 		for _, inst := range h.store.All() {
+			if h.client != nil {
+				if _, err := pluginkit.InstanceApp(h.client, inst.App, postgres.IsolatedInstanceApp); errors.Is(err, pluginkit.ErrNoInstance) {
+					continue // A tenant's app has the name now.
+				}
+			}
 			add(inst)
 		}
 	}
@@ -1304,8 +1309,8 @@ func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *pos
 	if !postgres.IsolatedInstanceApp(inst.App) {
 		return fmt.Errorf("postgres plugin must not rewrite tenant app %q", inst.App)
 	}
-	app, err := c.GetApp(inst.App)
-	if err != nil || app == nil {
+	app, err := pluginkit.InstanceApp(c, inst.App, postgres.IsolatedInstanceApp)
+	if err != nil {
 		return err
 	}
 	rel, err := c.GetAppRelease(app.ID)

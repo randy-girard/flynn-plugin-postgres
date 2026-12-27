@@ -202,11 +202,8 @@ func setInstanceReleaseEnv(c isolatedReleaseClient, app string, set map[string]s
 	if !postgres.IsolatedInstanceApp(app) {
 		return fmt.Errorf("postgres plugin must not rewrite tenant app %q", app)
 	}
-	a, err := c.GetApp(app)
-	if err != nil || a == nil {
-		if err == nil {
-			err = fmt.Errorf("app %s not found", app)
-		}
+	a, err := pluginkit.InstanceApp(c, app, postgres.IsolatedInstanceApp)
+	if err != nil {
 		return err
 	}
 	rel, err := c.GetAppRelease(a.ID)

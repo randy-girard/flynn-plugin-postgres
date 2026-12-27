@@ -316,7 +316,9 @@ the one of the old primary whose apps or name it took over. The instance goes
 with the last of them. Until then a destroyed resource is noted on the instance's
 app (`flynn-destroyed-resources`). A DELETE that is sent again counts once. When
 the note cannot be saved, or an instance cannot be marked, the destroy fails with
-a retryable 503 and deletes nothing. The dashboard's Remove takes a follower only:
+a retryable 503 and deletes nothing. An app that has the name of an instance and is
+not a system app (`flynn-system-app=true`) belongs to a tenant: the destroy fails,
+and changes nothing. The dashboard's Remove takes a follower only:
 it refuses an instance that was promoted since the page was loaded. The controller
 has to show the user the resource, with the user's own token, before anything is
 deleted.

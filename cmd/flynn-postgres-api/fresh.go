@@ -7,6 +7,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
 // Web runs two API processes, each with its own store (DATA-55). The controller
@@ -19,8 +20,9 @@ import (
 var errControllerUnavailable = errors.New("the controller did not answer")
 
 // refreshInstance is the instance ref as its release describes it now. An
-// instance whose app is gone or being deleted is ErrNotFound. One that this process is changing
-// right now is returned as the store has it.
+// instance whose app is gone or being deleted is ErrNotFound, also when a tenant's
+// app has its name now. One that this process is changing right now is returned as
+// the store has it.
 func (h *handler) refreshInstance(ref string) (*postgres.Instance, error) {
 	inst, err := h.store.Get(ref)
 	if err != nil || h.client == nil || !postgres.IsolatedInstanceApp(inst.App) || h.changing(inst) {
@@ -30,8 +32,8 @@ func (h *handler) refreshInstance(ref string) (*postgres.Instance, error) {
 }
 
 func (h *handler) readInstance(inst *postgres.Instance) (*postgres.Instance, error) {
-	app, err := h.client.GetApp(inst.App)
-	if appGone(err) || instanceDeleting(app) {
+	app, err := pluginkit.InstanceApp(h.client, inst.App, postgres.IsolatedInstanceApp)
+	if appGone(err) || errors.Is(err, pluginkit.ErrNoInstance) || instanceDeleting(app) {
 		h.forgetInstance(inst)
 		return nil, postgres.ErrNotFound
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
 	"html"
@@ -16,6 +17,7 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/dashui"
 	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 	"github.com/randy-girard/flynn/pkg/pluginkit/dashres"
 	"github.com/randy-girard/flynn/pkg/pluginui"
 )
@@ -129,7 +131,7 @@ func (h *handler) pruneGoneIsolatedInstances(insts []*postgres.Instance) []*post
 		return insts
 	}
 	return pruneGoneIsolated(h.forgetInstance, func(name string) error {
-		_, err := h.client.GetApp(name)
+		_, err := pluginkit.InstanceApp(h.client, name, postgres.IsolatedInstanceApp)
 		return err
 	}, insts)
 }
@@ -144,7 +146,7 @@ func pruneGoneIsolated(forget func(*postgres.Instance), getApp func(string) erro
 			continue
 		}
 		if postgres.IsolatedInstanceApp(inst.App) && !inst.Starting {
-			if err := getApp(inst.App); appGone(err) {
+			if err := getApp(inst.App); appGone(err) || errors.Is(err, pluginkit.ErrNoInstance) {
 				if forget != nil {
 					forget(inst)
 				}

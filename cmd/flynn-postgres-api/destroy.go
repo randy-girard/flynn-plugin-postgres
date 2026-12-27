@@ -78,15 +78,20 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 }
 
 // instanceToRemove is the instance ref, or ErrNotFound when there is none. An
-// app that has no release yet, so that nothing is known about it, counts.
+// app that has no release yet, so that nothing is known about it, counts. It is
+// pluginkit.ErrNoInstance when a tenant's app has the name: a destroy must not
+// say then that it deleted something.
 func (h *handler) instanceToRemove(ref string) (*postgres.Instance, error) {
 	inst, err := h.refreshInstance(ref)
 	if !errors.Is(err, postgres.ErrNotFound) || h.client == nil || !postgres.IsolatedInstanceApp(ref) {
 		return inst, err
 	}
 	// The store asked the controller too, but it does not say why it failed.
-	app, err := h.client.GetApp(ref)
-	if appGone(err) || instanceDeleting(app) || err == nil && !postgresApp(app) {
+	app, err := pluginkit.InstanceApp(h.client, ref, postgres.IsolatedInstanceApp)
+	if errors.Is(err, pluginkit.ErrNoInstance) {
+		return nil, err
+	}
+	if appGone(err) || instanceDeleting(app) {
 		return nil, postgres.ErrNotFound
 	}
 	if err != nil {
@@ -141,7 +146,11 @@ func (h *handler) keepInstance(inst *postgres.Instance, at pluginkit.Places, d *
 	var app *ct.App
 	if h.client != nil {
 		var err error
-		if app, err = h.client.GetApp(inst.App); err != nil && !appGone(err) {
+		app, err = pluginkit.InstanceApp(h.client, inst.App, postgres.IsolatedInstanceApp)
+		if errors.Is(err, pluginkit.ErrNoInstance) {
+			return false, err
+		}
+		if err != nil && !appGone(err) {
 			return false, fmt.Errorf("%w: read %s: %w", errControllerUnavailable, inst.App, err)
 		}
 	}
@@ -171,7 +180,11 @@ func (h *handler) removeInstance(inst *postgres.Instance, d *pluginkit.Destroy, 
 	}
 	defer release()
 	if h.client != nil && postgres.IsolatedInstanceApp(inst.App) {
-		if app, err := h.client.GetApp(inst.App); err == nil && instanceDeleting(app) {
+		app, err := pluginkit.InstanceApp(h.client, inst.App, postgres.IsolatedInstanceApp)
+		if errors.Is(err, pluginkit.ErrNoInstance) {
+			return false, err
+		}
+		if instanceDeleting(app) {
 			return false, nil // The watch asks again if that did not get far.
 		}
 		// A promote can have ended before this had the lock.
@@ -303,15 +316,13 @@ func instanceDeleting(app *ct.App) bool {
 // other in the background: a request must not wait for the teardown. An app that
 // another one points at comes after it, and the instance that the others exist
 // for is the last one. It is marked first: without its mark it is not destroyed,
-// and nothing changes. The watch asks again for what is left.
+// and nothing changes. The watch asks again for what is left. When a tenant's app
+// has the name of an instance, it deletes nothing (pluginkit.ErrNoInstance).
 func (h *handler) deleteInstanceApps(names ...string) error {
-	names = slices.DeleteFunc(names, func(name string) bool {
-		app, err := h.client.GetApp(name)
-		if err != nil {
-			return !postgres.IsolatedInstanceApp(name)
-		}
-		return !postgresApp(app)
-	})
+	names, err := pluginkit.AppsToDelete(h.client, names, postgres.IsolatedInstanceApp)
+	if err != nil {
+		return err
+	}
 	for i, name := range slices.Backward(names) {
 		err := h.markDeleting(name)
 		if err != nil && !appGone(err) && i == len(names)-1 {

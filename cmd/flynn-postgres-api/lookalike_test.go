@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -120,10 +122,10 @@ func (c *lookalikeCtl) wrote() []string {
 func TestATenantsAppIsNoRecordOfAnInstance(t *testing.T) {
 	ctl := newLookalikeCtl()
 	h := &handler{store: postgres.NewStore(), client: ctl}
-	if err := h.deleteInstanceApps("postgresql-evil-33333"); err != nil || len(ctl.wrote()) != 0 {
+	if err := h.deleteInstanceApps("postgresql-plateau-91572", "postgresql-evil-33333"); !errors.Is(err, pluginkit.ErrNoInstance) || len(ctl.wrote()) != 0 {
 		t.Errorf("%v, writes %v", err, ctl.wrote())
 	}
-	if inst, err := h.instanceToRemove("postgresql-evil-33333"); !errors.Is(err, postgres.ErrNotFound) {
+	if inst, err := h.instanceToRemove("postgresql-evil-33333"); !errors.Is(err, pluginkit.ErrNoInstance) || errors.Is(err, postgres.ErrNotFound) {
 		t.Errorf("it can be removed: %v, %v", inst, err)
 	}
 	ctl.apps[1].Meta[pluginkit.MetaSwitch] = `{"original":"postgresql-plateau-91572","temp":"postgresql-evil-33333"}`
@@ -133,6 +135,90 @@ func TestATenantsAppIsNoRecordOfAnInstance(t *testing.T) {
 	ctl.apps[1].Meta = map[string]string{deletingMeta: "2026-01-02T03:04:05Z"}
 	if err := h.redeleteInstances(); err != nil || len(ctl.wrote()) != 0 {
 		t.Errorf("deleted again: %v, writes %v", err, ctl.wrote())
+	}
+}
+
+// An instance is destroyed, and a tenant gives an own app its name, while this
+// process still has the instance in its store: it is gone.
+func TestATenantTakesTheNameOfADestroyedInstance(t *testing.T) {
+	stale := func(role postgres.Role) (*handler, *lookalikeCtl) {
+		ctl := newLookalikeCtl()
+		h := &handler{store: postgres.NewStore(), client: ctl}
+		h.store.Adopt(&postgres.Instance{ID: "gone", App: "postgresql-evil-33333", Role: role})
+		return h, ctl
+	}
+	h, ctl := stale(postgres.RolePrimary)
+	h.adoptFailoverTargets(ctl)
+	if inst := h.store.Known("postgresql-evil-33333"); inst != nil {
+		t.Errorf("the watch keeps the instance: %+v", inst)
+	}
+	h, _ = stale(postgres.RolePrimary)
+	if inst, err := h.refreshInstance("postgresql-evil-33333"); !errors.Is(err, postgres.ErrNotFound) {
+		t.Errorf("a request finds it: %+v, %v", inst, err)
+	}
+	if inst := h.store.Known("postgresql-evil-33333"); inst != nil {
+		t.Errorf("a request keeps the instance: %+v", inst)
+	}
+	h, ctl = stale(postgres.RoleFollower)
+	for _, inst := range h.imageRefreshCandidates() {
+		if inst.App != "postgresql-plateau-91572" {
+			t.Errorf("a maintenance refreshes %s", inst.App)
+		}
+	}
+	if left := h.pruneGoneIsolatedInstances(h.store.All()); len(left) != 0 {
+		t.Errorf("the dashboard shows %s", left[0].App)
+	}
+	leader := &postgres.Instance{ID: "own", App: "postgresql-plateau-91572", AppPassword: "secret", Role: postgres.RolePrimary}
+	gone := &postgres.Instance{ID: "gone", App: "postgresql-evil-33333", Role: postgres.RoleFollower, LeaderID: "own"}
+	for what, err := range map[string]error{
+		"its role":  stampIsolatedRole(&tenantCtl{ctl}, gone, leader),
+		"its login": setInstanceReleaseEnv(&tenantCtl{ctl}, gone.App, map[string]string{postgres.EnvReaderPassword: "secret"}),
+		"its image": refreshIsolatedPluginImage(&tenantCtl{ctl}, "img-new", gone, pluginkit.Backfill{Engine: "postgres"}),
+	} {
+		if !errors.Is(err, pluginkit.ErrNoInstance) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	if len(ctl.wrote()) != 0 {
+		t.Errorf("writes %v", ctl.wrote())
+	}
+}
+
+// tenantCtl records a release of a tenant's app.
+type tenantCtl struct{ *lookalikeCtl }
+
+func (c *tenantCtl) CreateRelease(app string, _ *ct.Release) error {
+	_ = c.write("release of " + app)
+	return errors.New("written")
+}
+
+// A destroy says that it did nothing, and the backups stay (NEW-193).
+func TestDestroyWithoutTheMark(t *testing.T) {
+	for name, known := range map[string]bool{"in the store": true, "not in the store": false} {
+		ctl := newLookalikeCtl()
+		h := &handler{store: postgres.NewStore(), client: ctl}
+		dropped := false
+		inst := &postgres.Instance{ID: "e", App: "postgresql-evil-33333", Role: postgres.RolePrimary}
+		if known {
+			inst = h.store.Adopt(inst)
+		}
+		w := httptest.NewRecorder()
+		h.deprovision(w, httptest.NewRequest("DELETE", "/databases?id=postgresql-evil-33333", nil), nil)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "flynn-system-app=true") {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+		if _, err := h.removeInstance(inst, nil, func() { dropped = true }, false); !errors.Is(err, pluginkit.ErrNoInstance) {
+			t.Errorf("%s: a removal says %v", name, err)
+		}
+		if cur := h.store.Known("postgresql-evil-33333"); cur != nil && cur.Role != postgres.RolePrimary {
+			t.Errorf("%s: it read the env of the tenant: %+v", name, cur)
+		}
+		if _, err := h.keepInstance(inst, nil, &pluginkit.Destroy{}, true); !errors.Is(err, pluginkit.ErrNoInstance) || errors.Is(err, errControllerUnavailable) {
+			t.Errorf("%s: a note says %v", name, err)
+		}
+		if dropped || len(ctl.wrote()) != 0 {
+			t.Errorf("%s: backups dropped %v, writes %v", name, dropped, ctl.wrote())
+		}
 	}
 }
 
