@@ -79,7 +79,9 @@ func (h *handler) destroyResource(id string, inst *postgres.Instance) (found boo
 			return true, err
 		}
 	}
-	if h.live() && (found || d.Instance() != "") {
+	// No resource has the ID, and the instance stays for one that names it: the backups
+	// are of that one (DATA-117).
+	if h.live() && (d.Instance() != "" || found && len(kept) == 0) {
 		h.deleteResourceBackups(id, name) // The controller can drop the resource.
 	}
 	return found, nil

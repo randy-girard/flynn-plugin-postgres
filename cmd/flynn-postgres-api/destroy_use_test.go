@@ -22,6 +22,7 @@ type copycatCtl struct {
 	env map[string]string
 
 	name   string // of the app, or "" for copycat
+	unread error  // of an app
 	broken string // the controller cannot write the metadata of this one
 }
 
@@ -158,4 +159,47 @@ func backupRequests(t *testing.T) *atomic.Int32 {
 	t.Cleanup(srv.Close)
 	t.Setenv("CONTROLLER_URL", srv.URL)
 	return asked
+}
+
+// The ID of a resource can say nothing any more: the instance does
+// not have it any more. The resource itself still names its instance. The controller asked
+// again with that name, and that dropped the backups of an instance that stayed (DATA-117).
+func TestDestroyByAnIDThatLeadsNowhere(t *testing.T) {
+	for name, c := range map[string]struct {
+		unread error  // the controller cannot read the instance
+		id     string // of the DELETE when the resource is gone
+		gone   bool
+	}{
+		"the ID is of nothing":     {gone: true},
+		"the controller is down":   {unread: errors.New("no database")},
+		"the resource is gone":     {id: "@old"},
+		"the same by its instance": {id: "@name"},
+	} {
+		r := removals(t, false)
+		res := r.ctl.resources[1]
+		res.ExternalID = "5f0c7a52"
+		ctl := &copycatCtl{workerCtl: r.deletes, unread: c.unread}
+		r.h.client = ctl
+		asked := backupRequests(t)
+		srv := httptest.NewServer(r.h)
+		defer srv.Close()
+		ids := resource.DeprovisionIDs(res.ExternalID, res.Env)
+		switch c.id {
+		case "@old":
+			ids[0] = "0ld0ld"
+		case "@name":
+			ids = ids[1:]
+		}
+		err := resource.DeprovisionAny(srv.URL+"/databases", ids...)
+		if (err != nil) != (c.unread != nil) || (asked.Load() > 0) != c.gone || r.marked(t, r.fol.App) != c.gone {
+			t.Errorf("%s: %v, deletes %v, asked for the backups %d times", name, err, r.marked(t, r.fol.App), asked.Load())
+		}
+	}
+}
+
+func (c *copycatCtl) GetApp(id string) (*ct.App, error) {
+	if c.unread != nil {
+		return nil, c.unread
+	}
+	return c.workerCtl.GetApp(id)
 }
