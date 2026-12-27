@@ -159,8 +159,14 @@ type cutFollowers struct {
 	// follows is how far a follower with a note of noteAhead was when it was connected at the
 	// last look.
 	follows map[string]followed
-	// compared is for which connection the data of a follower and its primary were compared.
-	compared map[string]string
+	// compared is for which connection the data of a follower and its primary were compared, and
+	// when.
+	compared map[string]compared
+}
+
+type compared struct {
+	receiver string
+	at       time.Time
 }
 
 type cutFollower struct {
@@ -180,19 +186,22 @@ func (c *cutFollowers) over(app string) {
 	delete(c.follows, app)
 }
 
-func (c *cutFollowers) wasCompared(app, receiver string) bool {
+// wasCompared tells whether that was done for the connection receiver. After lookGap it counts
+// as another one: after a restart of the follower its process can have the same number.
+func (c *cutFollowers) wasCompared(app, receiver string, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.compared[app] == receiver
+	last := c.compared[app]
+	return last.receiver == receiver && now.Sub(last.at) < lookGap
 }
 
-func (c *cutFollowers) setCompared(app, receiver string) {
+func (c *cutFollowers) setCompared(app, receiver string, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.compared == nil {
-		c.compared = map[string]string{}
+		c.compared = map[string]compared{}
 	}
-	c.compared[app] = receiver
+	c.compared[app] = compared{receiver, now}
 }
 
 // goesOn tells whether app has replayed more since the last look. It was connected then, and
@@ -653,8 +662,8 @@ func (h *handler) dropReplacement(nf *postgres.Instance) {
 	h.store.Forget(nf.ID)
 }
 
-// replaceIfBroken is one look at fol. ahead is whether its app has a note of noteAhead.
-func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead bool) {
+// replaceIfBroken is one look at fol. ahead is the note of noteAhead on its app.
+func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead string) {
 	if h == nil || h.store == nil || !h.live() || fol == nil {
 		return
 	}
@@ -665,7 +674,7 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead boo
 	// Nearly every follower is connected, and then the controller is not asked (NEW-210).
 	recovering, receiver, ok := queryFollower(fol)
 	if !ok || receiver == "" {
-		h.cut.setCompared(fol.App, "")
+		h.cut.setCompared(fol.App, "", h.now())
 	}
 	if !ok {
 		h.cut.over(fol.App)
@@ -706,13 +715,13 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead boo
 }
 
 // lookAtConnected is the look at fol while its process receiver is connected to its primary.
-func (h *handler) lookAtConnected(fol *postgres.Instance, receiver string, ahead bool) {
-	if ahead {
-		h.followsAgain(fol)
+func (h *handler) lookAtConnected(fol *postgres.Instance, receiver, ahead string) {
+	if ahead != "" {
+		h.followsAgain(fol, receiver, ahead)
 		return
 	}
 	h.cut.over(fol.App)
-	if h.cut.wasCompared(fol.App, receiver) {
+	if h.cut.wasCompared(fol.App, receiver, h.now()) {
 		return
 	}
 	primary, err := h.store.Get(fol.LeaderID)
@@ -720,7 +729,7 @@ func (h *handler) lookAtConnected(fol *postgres.Instance, receiver string, ahead
 		return
 	}
 	if _, sure := h.noteAhead(fol, primary); sure {
-		h.cut.setCompared(fol.App, receiver)
+		h.cut.setCompared(fol.App, receiver, h.now())
 	}
 }
 

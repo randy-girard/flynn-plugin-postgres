@@ -379,7 +379,7 @@ func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 
 // startFollowerChecks replaces the followers that left recovery. The failover
 // targets are checked with their primary.
-func (h *handler) startFollowerChecks(term *failoverTerm, target, ahead map[string]bool) {
+func (h *handler) startFollowerChecks(term *failoverTerm, target map[string]bool, ahead map[string]string) {
 	for _, fol := range h.store.All() {
 		if fol != nil && fol.Role == postgres.RoleFollower && !target[fol.App] {
 			h.work.start(term.ctx, h.checks, []string{fol.App}, func(t *workTask) {
@@ -483,6 +483,12 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance) error {
 	if err := h.stampIsolatedRole(&next); err != nil {
 		return err
 	}
+	if noted, err := h.noted(fol); err != nil {
+		return err
+	} else if noted {
+		h.logFailover("follower not restarted for its new primary, because it can have the only copy of changes. "+h.useOrGiveUp(fol), "app", fol.App)
+		return nil
+	}
 	after, err := h.releaseOf(fol.App)
 	if err != nil || after == nil {
 		return err
@@ -513,6 +519,19 @@ func (h *handler) rejectPlatformReplicaControl(id string) error {
 		return nil
 	}
 	return fmt.Errorf("the platform replica is managed by the cluster")
+}
+
+// notedReplica is whether id is a platform replica with a note of noteAhead.
+func (h *handler) notedReplica(id string) bool {
+	if h == nil || h.store == nil {
+		return false
+	}
+	inst, err := h.store.Get(id)
+	if err != nil || inst == nil || !inst.PlatformReplica {
+		return false
+	}
+	noted, err := h.noted(inst)
+	return err == nil && noted
 }
 
 func (h *handler) currentAvailability() (string, error) {

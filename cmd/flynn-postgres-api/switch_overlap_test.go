@@ -1287,7 +1287,7 @@ func TestCommandSettlesEveryStoredSwitch(t *testing.T) {
 		rig, two, _, fol = overlapRig(t, false)
 		promoteThenCrash(t, rig, fol)
 		next = moreFollowers(t, rig, two, mustGet(t, two.store, fol.App), false, 1)[0]
-		rig.node(next.App).replay = 6000
+		rig.node(fol.App).wal, rig.node(next.App).replay = 6000, 6000
 		rig.ctl.failDeploy = map[string]error{"shop": errors.New("no host")}
 		three := rig.otherProcess()
 		three.adoptFailoverTargets(rig.ctl)

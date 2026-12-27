@@ -255,6 +255,7 @@ func runInstanceActionTask(action, resource string, force bool) error {
 // the URLs: they carry the login).
 func printMovedApps(raw []byte) {
 	var res struct {
+		Warning        string
 		PreviousLeader *struct{ App string }
 		Rewritten      []struct {
 			App string
@@ -274,6 +275,9 @@ func printMovedApps(raw []byte) {
 		}
 		sort.Strings(keys)
 		fmt.Printf("moved %s: %s\n", a.App, strings.Join(keys, ", "))
+	}
+	if res.Warning != "" {
+		fmt.Fprintln(os.Stderr, "WARNING: "+res.Warning)
 	}
 }
 

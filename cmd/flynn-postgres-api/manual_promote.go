@@ -81,8 +81,9 @@ type promoteOptions struct {
 // it (switch.go). A failed app deploy in 4 is reported; pg:promote again
 // finishes it.
 func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.PromoteResult, error) {
-	// The failover watch promotes platform replicas; users may not.
-	if !opts.PrimaryDown {
+	// The failover watch promotes platform replicas. Users may not, only a cluster admin when
+	// one has data that its primary lacks: the job of an app cannot name it (pluginJobAllowed).
+	if !opts.PrimaryDown && !(opts.Force && h.notedReplica(id)) {
 		if err := h.rejectPlatformReplicaControl(id); err != nil {
 			return nil, err
 		}
@@ -178,6 +179,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		return nil, fmt.Errorf("promote refused: %w", err)
 	}
 	sw := &dbSwitch{kind: switchPromote, check: check, fol: fol, leader: leader, force: opts.Force}
+	var ahead error
 	failover := fol.AutoFailover || fol.PlatformReplica
 	if opts.PrimaryDown {
 		sw.kind = switchFailover
@@ -199,6 +201,9 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if err := h.refuseRunsOn(leader, fol); err != nil {
 			return nil, fmt.Errorf("promote refused: %w", err)
 		}
+		if ahead = h.onlyCopy(leader, fol); ahead != nil && !opts.Force {
+			return nil, fmt.Errorf("promote refused: each of the two can lack writes of the other. %w. Nothing was changed", ahead)
+		}
 		if opts.Force {
 			// The primary may hang, so it is not restarted first. Without its
 			// release there is no proof, and force goes on without one.
@@ -206,7 +211,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		} else if sw.leaderRelease, err = h.ensureRecords(leader, check); err != nil {
 			return nil, fmt.Errorf("promote refused: %w. Pass --force to promote without the proof that %s has every write", err, fol.App)
 		}
-		sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, opts.Force, manualCatchupTimeout)
+		sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, ahead, opts.Force, manualCatchupTimeout)
 		if err != nil {
 			return nil, err
 		}
@@ -236,6 +241,9 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	}
 	res, err := record(fol.ID)
 	if err == nil {
+		if ahead != nil {
+			res.Warning = fmt.Sprintf("%s had data that %s lacked, and the restart of the promote can have destroyed a part of them. Compare it with the dump that you made before", fol.App, leader.App)
+		}
 		h.emitPromoted(res, opts)
 		err = h.recordPromotion(res, opts)
 	}
@@ -523,13 +531,13 @@ func (h *handler) seeFinished(inst *postgres.Instance) (*postgres.Instance, erro
 }
 
 // followerCaughtUp reads the primary's WAL position and waits until the
-// follower is a standby that has replayed it.
-func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool, timeout time.Duration) (int64, bool, error) {
+// follower is a standby that has replayed it. With force it does not wait for a position that
+// the follower can never get to: ahead is onlyCopy.
+func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, ahead error, force bool, timeout time.Duration) (int64, bool, error) {
 	target, ok := readPrimaryWAL(leader.MaintenanceURL())
 	why := "primary unreadable"
-	if ok && force && otherData(leader, fol) {
-		// The follower never gets to the position of a primary that came back empty.
-		ok, why = false, "the data of the primary began on another volume"
+	if ok && force && ahead != nil {
+		ok, why = false, "the primary lacks data of the follower"
 	}
 	if !ok {
 		if !force {

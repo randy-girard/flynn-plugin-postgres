@@ -224,7 +224,7 @@ func (l liveBackups) Create(ref string) (tenantbackup.Result, error) {
 	if err != nil {
 		return tenantbackup.Result{}, err
 	}
-	target, err := l.h.backupTarget(res)
+	target, err := l.h.dumpFrom(res)
 	if errors.Is(err, tenantbackup.ErrFollower) {
 		return tenantbackup.Result{}, err
 	}
@@ -340,6 +340,35 @@ func (h *handler) backupTarget(res *ct.Resource) (tenantbackup.Target, error) {
 		OwnerAccount: res.OwnerAccount,
 		App:          inst.App,
 		Role:         string(inst.Role),
+		HostID:       h.hostFor(res, inst.App),
+		ConnURL:      inst.connURL,
+	}, nil
+}
+
+// dumpFrom is backupTarget for a dump. A follower with data that its primary lacks is dumped
+// itself: for those it is the source, and nothing else saves them before a restart. A restore
+// never writes to it.
+func (h *handler) dumpFrom(res *ct.Resource) (tenantbackup.Target, error) {
+	target, err := h.backupTarget(res)
+	if !errors.Is(err, tenantbackup.ErrFollower) {
+		return target, err
+	}
+	inst, rerr := h.releasedInstance(strings.TrimSpace(res.Env["FLYNN_POSTGRES"]))
+	if rerr != nil {
+		return target, err
+	}
+	noted, nerr := h.noted(inst.Instance)
+	if nerr != nil {
+		return target, fmt.Errorf("%w, and it is not known whether %s has data that its primary lacks: %w", err, inst.App, nerr)
+	}
+	if !noted {
+		return target, err
+	}
+	return tenantbackup.Target{
+		ResourceID:   res.ID,
+		OwnerAccount: res.OwnerAccount,
+		App:          inst.App,
+		Role:         string(postgres.RolePrimary),
 		HostID:       h.hostFor(res, inst.App),
 		ConnURL:      inst.connURL,
 	}, nil

@@ -18,9 +18,9 @@ import (
 // ask to delete before this has compared the two.
 
 // sqlDataOf is the identifier of a server's data, whether it is in recovery, how far it has
-// replayed the WAL of its primary, how far its own WAL is, and its timeline. Every role may
-// read it.
-const sqlDataOf = `SELECT system_identifier, pg_is_in_recovery()::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0), CASE WHEN pg_is_in_recovery() THEN 0 ELSE pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') END, CASE WHEN pg_is_in_recovery() THEN (SELECT timeline_id FROM pg_control_checkpoint()) ELSE ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int END FROM pg_control_system()`
+// replayed the WAL of its primary, how far its own WAL is, its timeline, and when it started.
+// Every role may read it.
+const sqlDataOf = `SELECT system_identifier, pg_is_in_recovery()::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0), CASE WHEN pg_is_in_recovery() THEN 0 ELSE pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') END, CASE WHEN pg_is_in_recovery() THEN (SELECT timeline_id FROM pg_control_checkpoint()) ELSE ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int END, extract(epoch FROM pg_postmaster_start_time())::bigint FROM pg_control_system()`
 
 // serverData says which data a server has.
 type serverData struct {
@@ -33,6 +33,8 @@ type serverData struct {
 	// timeline goes up by one with each promote. That of a standby is from its last restart
 	// point, and can be some minutes old.
 	timeline int64
+	// started is the Unix time of its start.
+	started int64
 }
 
 func readData(inst *postgres.Instance) (d serverData, err error) {
@@ -41,11 +43,11 @@ func readData(inst *postgres.Instance) (d serverData, err error) {
 		return d, err
 	}
 	f := strings.Split(firstSQLLine(out), "|")
-	if len(f) != 5 || f[0] == "" {
+	if len(f) != 6 || f[0] == "" {
 		return d, fmt.Errorf("unreadable answer %q", firstSQLLine(out))
 	}
 	d.system, d.recovery = f[0], f[1] == "1"
-	for i, to := range []*int64{&d.replayed, &d.written, &d.timeline} {
+	for i, to := range []*int64{&d.replayed, &d.written, &d.timeline, &d.started} {
 		if *to, err = strconv.ParseInt(f[2+i], 10, 64); err != nil {
 			return d, err
 		}
@@ -109,7 +111,37 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 	if now.system == had.system {
 		why = "lacks changes that " + old.App + " has"
 	}
-	return fmt.Errorf("%s stays, because %w: primary %s %s. Compare the two. To use the copy, run pg:promote --force %s. To give it up, remove %s and add a new follower", old.App, errLastCopy, primary.App, why, old.App, old.App)
+	return fmt.Errorf("%s stays, because %w: primary %s %s. Compare the two. %s", old.App, errLastCopy, primary.App, why, h.useOrGiveUp(old))
+}
+
+// useOrGiveUp says what the user can do with fol, which has data that its primary lacks. The
+// dump comes first: postgres can have written the WAL of the primary over that of fol, and the
+// next start replays it.
+func (h *handler) useOrGiveUp(fol *postgres.Instance) string {
+	if fol.PlatformReplica || h.noResource(fol) {
+		return fmt.Sprintf("It is no resource of an app, so a cluster admin has to act. A restart of %[1]s can destroy the data that only it has, and a promote restarts it: first dump it with pg_dump from leader.%[1]s.discoverd. To use the copy, run flynn -a postgres-plugin run /bin/flynn-postgres-api task promote %[1]s --force. To give it up, run flynn -a %[1]s apps:destroy", fol.App)
+	}
+	return fmt.Sprintf("A restart of %[1]s can destroy the data that only it has, and a promote restarts it: first run pg:dump %[1]s. To use the copy, run pg:promote --force %[1]s. To give it up, remove %[1]s and add a new follower", fol.App)
+}
+
+// noResource is whether no resource has the name of fol. The commands of an app cannot name it
+// then.
+func (h *handler) noResource(fol *postgres.Instance) bool {
+	list, err := h.postgresResources()
+	return err == nil && matchPostgresResource(list, fol.App) == nil
+}
+
+// onlyCopy is lostData when that is errLastCopy, and nil otherwise. A primary that cannot be
+// read says nothing about a follower with a note.
+func (h *handler) onlyCopy(primary, fol *postgres.Instance) error {
+	err := h.lostData(primary, fol)
+	if errors.Is(err, errLastCopy) {
+		return err
+	}
+	if noted, nerr := h.noted(fol); nerr == nil && noted {
+		return fmt.Errorf("%w: primary %s lacked changes that %s has. %s", errLastCopy, primary.App, fol.App, h.useOrGiveUp(fol))
+	}
+	return nil
 }
 
 // copyMeta is on the app of a copy that an upgrade or a replacement makes: its first release,
@@ -294,17 +326,6 @@ func (h *handler) refuseLastCopy(old *postgres.Instance) error {
 	return h.lostData(primary, inst)
 }
 
-// otherData is true when the data of both servers can be read and began on different volumes.
-// Their positions cannot be compared then.
-func otherData(a, b *postgres.Instance) bool {
-	of, err := readData(a)
-	if err != nil {
-		return false
-	}
-	have, err := readData(b)
-	return err == nil && of.system != have.system
-}
-
 // keepOrphan is an error when the reaper may not delete the follower app, which nothing uses.
 // Its primary runs, or a user destroyed it.
 func (h *handler) keepOrphan(app string) error {
@@ -425,8 +446,11 @@ func hasDataOf(primary *postgres.Instance, retired *ct.App) (bool, error) {
 }
 
 // aheadMeta is on the app of a follower that had more than its primary: the identifier of its
-// data. The primary came back on an older volume. It writes on, and its position passes that
-// of the follower, but it never gets the changes that only the follower has.
+// data, when its server started, and its volume when the controller knows it. The primary came back on an older volume. It writes on,
+// and its position passes that of the follower, but it never gets the changes that only the
+// follower has. Those are safe only in the server that runs: postgres writes the WAL that the
+// primary sends over the last segment of the follower, and a start replays it. So nothing here
+// restarts such a follower.
 const aheadMeta = "flynn-postgres-ahead"
 
 // wasAhead tells whether the data had of fol have changes that its primary never got. Once fol
@@ -439,7 +463,44 @@ func (h *handler) wasAhead(fol *postgres.Instance, had serverData) (bool, error)
 	if isNotFound(err) {
 		return false, nil
 	}
-	return err == nil && app.Meta[aheadMeta] == had.system, err
+	if err != nil {
+		return false, err
+	}
+	system, _, _ := splitAhead(app.Meta[aheadMeta])
+	return system == had.system, nil
+}
+
+func splitAhead(note string) (system string, started int64, volume string) {
+	system, rest, _ := strings.Cut(note, " ")
+	at, volume, _ := strings.Cut(rest, " ")
+	started, _ = strconv.ParseInt(at, 10, 64)
+	return system, started, volume
+}
+
+// volumeOf is the volume of the job of app that runs, "" when that is not known.
+func (h *handler) volumeOf(app string) string {
+	jobs, err := h.listAppJobs(app)
+	if err != nil {
+		return ""
+	}
+	for _, j := range jobs {
+		if j != nil && j.State == ct.JobStateUp && len(j.VolumeIDs) > 0 {
+			return strings.Join(j.VolumeIDs, ",")
+		}
+	}
+	return ""
+}
+
+// noted tells whether fol has a note of noteAhead.
+func (h *handler) noted(fol *postgres.Instance) (bool, error) {
+	if !h.live() || fol.Role != postgres.RoleFollower {
+		return false, nil
+	}
+	app, err := h.client.GetApp(fol.App)
+	if isNotFound(err) {
+		return false, nil
+	}
+	return err == nil && app.Meta[aheadMeta] != "", err
 }
 
 // noteAhead notes that fol has more than primary. fol can be connected: postgres sends a WAL
@@ -468,7 +529,7 @@ func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, s
 	}
 	ahead, err := h.wasAhead(fol, had)
 	if err == nil && !ahead {
-		h.setAhead(fol, had.system)
+		h.setAhead(fol, strings.TrimSpace(fmt.Sprintf("%s %d %s", had.system, had.started, h.volumeOf(fol.App))))
 	}
 	return &had, ahead
 }
@@ -507,26 +568,39 @@ func (h *handler) setAhead(fol *postgres.Instance, note string) {
 	}
 }
 
-// followsAgain removes the note of fol, which is connected, once it replays what its primary
-// writes. A follower on another history connects too, but only for a moment.
-func (h *handler) followsAgain(fol *postgres.Instance) {
+// followsAgain removes note, that of fol, once it replays what its primary writes. It is
+// connected by the process receiver. A follower on another history connects too, but only for
+// a moment. After a start of its server it can replay the WAL of its primary with a part of its
+// own data gone. Then the note stays, and the user has to decide, unless it has a new volume:
+// that has a new copy of the primary.
+func (h *handler) followsAgain(fol *postgres.Instance, receiver, note string) {
 	has, err := readData(fol)
 	if err != nil {
 		h.cut.over(fol.App)
 		return
 	}
-	if h.cut.goesOn(fol.App, has.replayed, h.now()) {
-		h.setAhead(fol, "")
+	if !h.cut.goesOn(fol.App, has.replayed, h.now()) {
+		return
 	}
-}
-
-// aheadApps are the names of the apps with such a note.
-func aheadApps(apps []*ct.App) map[string]bool {
-	names := map[string]bool{}
-	for _, app := range apps {
-		if app != nil && app.Meta[aheadMeta] != "" {
-			names[app.Name] = true
+	if _, started, volume := splitAhead(note); started != has.started {
+		if h.cut.wasCompared(fol.App, receiver, h.now()) {
+			return
+		}
+		h.cut.setCompared(fol.App, receiver, h.now())
+		if now := h.volumeOf(fol.App); volume == "" || now == "" || now == volume {
+			return
 		}
 	}
-	return names
+	h.setAhead(fol, "")
+}
+
+// aheadApps are these notes by the names of their apps.
+func aheadApps(apps []*ct.App) map[string]string {
+	notes := map[string]string{}
+	for _, app := range apps {
+		if app != nil && app.Meta[aheadMeta] != "" {
+			notes[app.Name] = app.Meta[aheadMeta]
+		}
+	}
+	return notes
 }

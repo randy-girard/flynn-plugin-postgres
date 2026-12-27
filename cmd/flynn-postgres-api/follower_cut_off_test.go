@@ -211,3 +211,19 @@ func TestTheCountOfTheCopiesIsNotLost(t *testing.T) {
 		t.Error("the copy gets its place without a count")
 	}
 }
+
+// One answer fails, and that is the one with the count.
+func TestACopyWaitsForTheCountOfTheLastOnes(t *testing.T) {
+	r := newCutOffRig(t)
+	if err := r.h.setAppMeta(r.fol.App, copiesMeta, "9 "+r.now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	r.watch(followerCutOff)
+	ctl := &metaCtl{replaceCtl: r.ctl, app: r.fol.App, fails: 1}
+	r.h.client = ctl
+	r.watch(3 * autoFailoverTick)
+	if ctl.fails != 0 {
+		t.Fatal("nobody asked for the count")
+	}
+	r.stays("the count was not read")
+}

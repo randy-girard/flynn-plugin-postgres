@@ -680,6 +680,12 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 		return true, "unreadable receive/replay position"
 	}
 	if replay >= target {
+		// Nobody knows then which writes of the primary it has.
+		if noted, err := h.noted(fol); err != nil {
+			return true, "the controller does not tell whether it has data that its primary lacked"
+		} else if noted {
+			return true, "it has data that its primary lacked, so each of the two can lack writes of the other. " + h.useOrGiveUp(fol)
+		}
 		return false, ""
 	}
 	if recv > replay {

@@ -302,3 +302,78 @@ func TestTheNoteOfAFollowerThatHadMoreNeedsItsLock(t *testing.T) {
 		}
 	}
 }
+
+// Another process had the lease for an hour. The follower started again meanwhile, and its new
+// connection has the same process number.
+func TestAConnectionWithTheSameNumberIsComparedAgain(t *testing.T) {
+	r := newCutOffRig(t)
+	leader, fol := r.node(r.leader.App), r.node(r.fol.App)
+	leader.wal, fol.replay, fol.severed = 4500, 4500, false
+	r.watch(3 * autoFailoverTick)
+	r.now = r.now.Add(time.Hour)
+	leader.wal = 4000
+	r.watch(autoFailoverTick)
+	if r.note() == "" {
+		t.Error("no note")
+	}
+}
+
+// metaCtl counts what is written to the metadata of app, and fails its next reads.
+type metaCtl struct {
+	*replaceCtl
+	app          string
+	wrote, fails int
+}
+
+func (c *metaCtl) GetApp(id string) (*ct.App, error) {
+	if id == c.app && c.fails > 0 {
+		c.fails--
+		return nil, errors.New("503")
+	}
+	return c.replaceCtl.GetApp(id)
+}
+
+func (c *metaCtl) UpdateAppMeta(app *ct.App) error {
+	if app.Name == c.app {
+		c.wrote++
+	}
+	return c.replaceCtl.UpdateAppMeta(app)
+}
+
+// The note is written once. While it cannot be read it can be there, so it is not written over.
+func TestTheNoteIsWrittenOnce(t *testing.T) {
+	r := olderVolume(t)
+	ctl := &metaCtl{replaceCtl: r.ctl, app: r.fol.App, fails: 1}
+	r.h.client = ctl
+	r.watch(autoFailoverTick)
+	if ctl.wrote != 0 {
+		t.Errorf("written %d times without knowing the old one", ctl.wrote)
+	}
+	r.watch(5 * autoFailoverTick)
+	if ctl.wrote != 1 || r.note() == "" {
+		t.Errorf("written %d times: %q", ctl.wrote, r.note())
+	}
+}
+
+// Between two looks that belong together the follower did not answer. It can have started again.
+func TestAReadErrorBetweenTwoLooksKeepsTheNote(t *testing.T) {
+	r := olderVolume(t)
+	fol := r.node(r.fol.App)
+	r.watch(autoFailoverTick)
+	fol.severed, r.node(r.leader.App).wal = false, 6000
+	r.watch(autoFailoverTick)
+	run := runSQL
+	defer func() { runSQL = run }()
+	runSQL = func(connURL, query string) (string, error) {
+		if query == sqlDataOf {
+			return "", errors.New("the server starts")
+		}
+		return run(connURL, query)
+	}
+	r.watch(autoFailoverTick)
+	runSQL, fol.replay = run, 4600
+	r.watch(autoFailoverTick)
+	if r.note() == "" {
+		t.Error("the note is gone after one look")
+	}
+}

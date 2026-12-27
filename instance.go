@@ -243,6 +243,8 @@ type PromoteResult struct {
 	Promoted       *Instance
 	PreviousLeader *Instance
 	Rewritten      []Attachment
+	// Warning is what the user has to check.
+	Warning string `json:",omitempty"`
 }
 
 // Store is the in-memory state machine. It does not start Postgres.

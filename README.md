@@ -477,17 +477,45 @@ more (app metadata `flynn-postgres-ahead`), and the follower counts as the last 
 as the note is there. The plugin removes the note when the follower replays again what the
 primary writes, for example after the primary got its own volume back. It writes the note
 only when it sees both servers while the primary is behind. It looks every 5 seconds, and
-compares a connected follower with its primary once for each connection: postgres can send WAL
-to a follower that is ahead of it.
+compares a connected follower with its primary once for each connection, and again every 5
+minutes: postgres can send WAL to a follower that is ahead of it.
+
+The changes that only such a follower has are safe only while its server runs. Postgres
+writes the WAL that the primary sends over the last WAL segment of the follower, and the
+next start replays it. After that a part of the changes, or all of them, are gone, or the
+server does not start any more. So:
+
+1. Dump the follower before anything restarts it: `pg:dump <follower>`. This is the one
+   follower that `pg:dump` accepts. `pg:restore` refuses it as any other follower.
+2. To use the copy, run `pg:promote --force <follower>`. It restarts the follower. Then
+   compare it with the dump. The follower does not have what the primary wrote since it
+   came back.
+3. To give the changes up, remove the follower and add a new one.
+
+The plugin does not restart a follower with this note. `pg:maintenance` and an update of the
+plugin leave it on its image and say so, `pg:upgrade` is refused, and a promote or a failover
+to another follower records the new primary but does not restart it. A reboot or a loss of its
+host, a crash of its server, `pg:unfollow`, and a deploy or a scale of its app do restart it.
+When it replays the WAL of the primary after such a restart, it can have a mix of the data of
+both. The note stays then, and no failover goes to it: remove it and add a new one. A
+follower that starts on a new, empty volume copies its primary, and loses the note.
+
+The platform replica of a primary can have such a note too. No app can name it, so a cluster
+admin does this: `pg_dump` from `leader.<replica>.discoverd`, then
+`flynn -a postgres-plugin run /bin/flynn-postgres-api task promote <replica> --force`. To
+give it up: `flynn -a <replica> apps:destroy`. The plugin makes a new one.
 
 A failover or a promote is another case. A second follower can have more than the promoted
-one. It cannot follow that one, so it is cut off and replaced, and what only it had is lost.
+one, and what only it had is lost with the failover. The plugin writes into the release of
+each other follower how far it was at the promote (`FLYNN_POSTGRES_REPOINTED_AT`), and what
+it has up to there gives no note. When such a follower is cut off, it is replaced. But a
+promote does not begin a new timeline. So postgres can also let it connect, and after a
+restart it follows with a mix of the data of both. The plugin does not see that.
 
-`pg:upgrade` and `pg:maintenance` are refused in both cases, and nothing is changed. They
-are also refused while the primary or a follower cannot be read: start such a follower or
-remove it, and try again. A follower that is still being made does not count. To use the
-copy, run `pg:promote --force <follower>`. To give it up, remove the follower and add a new
-one.
+`pg:upgrade` and `pg:maintenance` are refused for a primary with an empty volume and for one
+that lacks changes of a follower, and nothing is changed. They are also refused while the
+primary or a follower cannot be read: start such a follower or remove it, and try again. A
+follower that is still being made does not count.
 
 The copy that an upgrade or a replacement makes need not run for this. Its app has a note
 (meta `flynn-postgres-copy`) of what the primary had when the copy began. When the copy is
@@ -601,10 +629,10 @@ is a fallback.
 | `flynn pg:create <name>` | Create a logical database on this instance |
 | `flynn pg:follow [--runtime <name>] [--auto-failover]` | Create a streaming read-only follower |
 | `flynn pg:wait` | Print live copy progress and block until follower lag is zero |
-| `flynn pg:promote [--force] <follower>` | Switchover: refuse unless the follower has the primary's position, stop and retire the primary, restart the follower as the primary, verify it accepts a write, then move the primary's apps to it (`--force`: the primary cannot be read; unreceived writes are lost) |
+| `flynn pg:promote [--force] <follower>` | Switchover: refuse unless the follower has the primary's position, stop and retire the primary, restart the follower as the primary, verify it accepts a write, then move the primary's apps to it (`--force`: the primary cannot be read, or lacks changes that the follower has; unreceived writes are lost) |
 | `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL |
 | `flynn pg:upgrade` | Follow, wait with live progress, promote, then recreate followers |
-| `flynn pg:dump` | When remote object storage is configured, write each logical database there and print the timestamp. While the cluster blobstore is still the built-in store, the dashboard Backup tab downloads and restores a file instead. Pass the instance name when the app has more than one Postgres resource |
+| `flynn pg:dump` | When remote object storage is configured, write each logical database there and print the timestamp. While the cluster blobstore is still the built-in store, the dashboard Backup tab downloads and restores a file instead. Pass the instance name when the app has more than one Postgres resource. A follower is refused, except one that has [changes that its primary lost](#a-primary-that-lost-its-data) |
 | `flynn pg:backups [<resource>]` | List backup timestamps. Pass the instance name when the app has more than one Postgres resource |
 | `flynn pg:restore [<timestamp>]` | Restore the newest listed timestamp, or the one you name. Pass the instance name before the timestamp when the app has more than one Postgres resource |
 | `flynn pg:psql` | Open psql against this instance |
@@ -721,7 +749,9 @@ or `flynn pg:dump` / `flynn pg:restore` against this instance. Scheduled dumps r
 The backup reads the primary that serves the resource's name, with that
 instance's own credentials. After an auto-failover that is the promoted
 replica, and the resource keeps its backups. A follower, and an old primary
-retired by a promotion, is refused: back up the primary.
+retired by a promotion, is refused: back up the primary. A follower that has
+[changes that its primary lost](#a-primary-that-lost-its-data) can be dumped with
+`pg:dump <follower>`. The daily schedule does not do that.
 
 A backup and a restore from a backup of one resource exclude each other: while
 one runs, the other is refused. After a promotion two resources can name one

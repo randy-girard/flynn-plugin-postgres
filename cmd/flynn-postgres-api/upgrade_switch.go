@@ -53,7 +53,7 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance, before ...func()
 		if sw.leaderRelease, err = h.ensureRecords(leader, check); err != nil {
 			return err
 		}
-		if sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, false, upgradeCatchupTimeout); err != nil {
+		if sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, nil, false, upgradeCatchupTimeout); err != nil {
 			return err
 		}
 		sw.promoted = promotedCopy(fol, leader, false)
