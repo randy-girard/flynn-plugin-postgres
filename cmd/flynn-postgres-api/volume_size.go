@@ -38,7 +38,11 @@ func instanceVolumeSize(c any, inst *postgres.Instance, leaderApp string) (int64
 		GetAppRelease(string) (*ct.Release, error)
 	}
 	if g, ok := c.(releaser); ok {
-		if rel, err := g.GetAppRelease(leaderApp); err == nil && rel != nil {
+		rel, err := g.GetAppRelease(leaderApp)
+		if err != nil && !isNotFound(err) {
+			return 0, fmt.Errorf("%w: read the volume size of %s: %w", errControllerUnavailable, leaderApp, err)
+		}
+		if err == nil && rel != nil {
 			return pluginkit.FollowerVolume(size, rel), nil
 		}
 	}

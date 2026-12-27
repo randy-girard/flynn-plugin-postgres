@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -199,5 +200,27 @@ func TestStartFollowerLargerRuntimeKeepsItsOwnSize(t *testing.T) {
 	want := func() int64 { r, _ := ctl.cat.Find(dbruntime.EnginePostgres, "large"); return r.Disk }()
 	if vols := ctl.lastVolumes(t); len(vols) != 1 || vols[0].Size != want {
 		t.Fatalf("follower volumes %#v, want size %d", vols, want)
+	}
+}
+
+// unreadableLeader is a controller that does not tell the release of an app.
+type unreadableLeader struct {
+	*sizeCtl
+	err error
+}
+
+func (c unreadableLeader) GetAppRelease(string) (*ct.Release, error) { return nil, c.err }
+
+// When the size of the leader is not known, no follower is made: its volume could be too
+// small for the data, and a volume does not grow.
+func TestAFollowerIsNotMadeWithoutTheSizeOfItsLeader(t *testing.T) {
+	inst := &postgres.Instance{App: "postgresql-pond-11111", Role: postgres.RoleFollower, Disk: fiveGiB}
+	size, err := instanceVolumeSize(unreadableLeader{newSizeCtl(t, true), errors.New("503")}, inst, "leader")
+	if !errors.Is(err, errControllerUnavailable) || !strings.Contains(err.Error(), "leader") {
+		t.Errorf("size %d, %v", size, err)
+	}
+	size, err = instanceVolumeSize(unreadableLeader{newSizeCtl(t, true), controller.ErrNotFound}, inst, "leader")
+	if err != nil || size != fiveGiB {
+		t.Errorf("the leader is gone: size %d, %v", size, err)
 	}
 }
