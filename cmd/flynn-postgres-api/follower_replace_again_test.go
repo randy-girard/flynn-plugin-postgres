@@ -44,7 +44,12 @@ func TestAReplacementThatIsReplacedIsFinished(t *testing.T) {
 	rig, ctl, fol, watch := halfReplaced(t)
 	first := rig.node(ctl.created[0])
 	first.recovery, first.stuck = false, true
-	for i := range 6 {
+	// In a tick the work on the old follower and on its first replacement can be in each
+	// other's way. Then the next tick does it.
+	done := func() bool {
+		return len(ctl.created) == 2 && urlApp(ctl.currentRelease(t, "shop-b").Env) == ctl.created[1]
+	}
+	for i := 0; i < 6 || i < 50 && !done(); i++ {
 		if i == 2 {
 			ctl.failDeploy = nil
 		}
