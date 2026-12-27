@@ -176,6 +176,12 @@ func TestServerExportRefusesWhatCannotBeLoaded(t *testing.T) {
 			t.Errorf("%s: %v, %d bytes", tc.name, err, b.Len())
 		}
 	}
+	// pg_dump finds this one.
+	src := startServer(t).Resource("forced")
+	pgtest.Exec(t, src, "CREATE TABLE t (id int)", "ALTER TABLE t ENABLE ROW LEVEL SECURITY", "ALTER TABLE t FORCE ROW LEVEL SECURITY")
+	if err := runAppCopy(context.Background(), "export", src, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "row-level security") {
+		t.Errorf("forced row level security: %v", err)
+	}
 	// It stays after the test if the slot is not taken from it.
 	s.Admin("db_src4", "ALTER SUBSCRIPTION feed SET (slot_name = NONE)", "DROP SUBSCRIPTION feed")
 }
@@ -317,20 +323,20 @@ func TestServerCopySaysWhatItLeavesOut(t *testing.T) {
 		"ALTER ROLE analyst IN DATABASE db_src SET work_mem TO '9MB'",
 		// The main database of a new resource is there already.
 		"CREATE DATABASE other", "CREATE TABLE t (id int)")
-	s.Admin("postgres", "ALTER DATABASE db_src SET log_statement TO 'all'")
+	s.Admin("postgres", "ALTER DATABASE db_src SET log_statement TO 'all'", "ALTER DATABASE db_src SET app.jwt_secret TO 'topsecret'", "CREATE ROLE \"bell\a\x1b[2J\nWARNING: x\"")
 	logged := logAppCopy(t)
 	var b bytes.Buffer
 	if err := runAppCopy(context.Background(), "export", src, nil, &b); err != nil {
 		t.Fatal(err)
 	}
-	if got := logged.String(); !strings.Contains(got, "analyst") || !strings.Contains(got, "statement_timeout") || strings.Contains(got, "31s") || strings.Contains(got, "ro_") || strings.Count(got, "WARNING: ") != 2 {
+	if got := logged.String(); !strings.Contains(got, "analyst") || !strings.Contains(got, "statement_timeout") || strings.Contains(got, "31s") || strings.Contains(got, "ro_") || strings.Count(got, "\n") != 2 || strings.ContainsAny(got, "\a\x1b") || !strings.Contains(got, "bell") {
 		t.Errorf("the export says:\n%s", got)
 	}
 	logged.Reset()
 	if err := runAppCopy(context.Background(), "import", dst, &b, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if got := logged.String(); !strings.Contains(got, "db_dst: ") || !strings.Contains(got, "log_statement") || !strings.Contains(got, "analyst") || strings.Count(got, "WARNING: ") != 2 {
+	if got := logged.String(); !strings.Contains(got, "db_dst: ") || !strings.Contains(got, "log_statement") || !strings.Contains(got, "app.jwt_secret") || strings.Contains(got, "topsecret") || !strings.Contains(got, "analyst") || strings.Count(got, "WARNING: ") != 3 {
 		t.Errorf("the import says:\n%s", got)
 	}
 }

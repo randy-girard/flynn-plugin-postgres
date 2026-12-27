@@ -323,3 +323,18 @@ func TestManifestExportAndImport(t *testing.T) {
 		t.Errorf("%d of the 2 actions", found)
 	}
 }
+
+func TestSettingNameHasNoValue(t *testing.T) {
+	for sql, want := range map[string]string{
+		`ALTER DATABASE "db" SET "app.jwt_secret" TO 'x TO y'`:             `the setting "app.jwt_secret"`,
+		`ALTER ROLE CURRENT_USER IN DATABASE "db" SET work_mem TO '1 IS '`: "the setting work_mem",
+		`ALTER DATABASE "db" CONNECTION LIMIT 7`:                           "the option CONNECTION LIMIT",
+		`ALTER DATABASE "db" IS_TEMPLATE true`:                             "the option IS_TEMPLATE",
+		`COMMENT ON DATABASE "db" IS 'secret'`:                             "the comment",
+		`ALTER DATABASE secret`:                                            "a setting",
+	} {
+		if got := settingName(sql); got != want {
+			t.Errorf("%s: %s", sql, got)
+		}
+	}
+}

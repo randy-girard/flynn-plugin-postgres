@@ -856,7 +856,8 @@ commands of `flynn pg`.
   function in a language such as C, an event trigger, a publication of all tables or
   of a schema, a subscription, or a policy for a named user. Drop what the app does
   not need, or export with `--skip-databases` and have an administrator copy the
-  database.
+  database. A table with `FORCE ROW LEVEL SECURITY` also fails the export: its owner
+  does not see every row.
 - The main database of a new instance has the extensions `pgcrypto` and `uuid-ossp` in
   `public`, and an app can neither move nor drop them there. The export fails when that
   database has one of them in another schema, or a function of its own in `public` with
@@ -874,6 +875,8 @@ commands of `flynn pg`.
   there are any. The app's login owns everything in the copy and may do what it might
   in the source: a `REVOKE` from it and `ALTER DEFAULT PRIVILEGES` are kept. A `GRANT`
   to a user that is not there is skipped with a warning.
+- Not in the copy: privileges on the database itself (`REVOKE TEMPORARY ON DATABASE`)
+  and a comment on an extension.
 - The import job writes the dump of a database to its `/data` volume before it loads
   it. That volume has 20 GiB, so a database whose dump is larger cannot be imported.
 - The new instance has the default runtime. An app job cannot read the free disk

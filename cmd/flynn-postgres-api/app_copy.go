@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn/pkg/tenantbackup"
@@ -107,7 +109,19 @@ var importWait = 10 * time.Minute
 var appCopyLog io.Writer = os.Stderr
 
 func warnAppCopy(format string, args ...any) {
-	fmt.Fprintf(appCopyLog, "WARNING: "+format+"\n", args...)
+	text := strings.ReplaceAll(fmt.Sprintf(format, args...), "\n", " ")
+	fmt.Fprintf(appCopyLog, "WARNING: %s\n", printable(text))
+}
+
+// printable replaces what a terminal takes as a command: a name in a database can have
+// any character.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // runAppCopy writes the resource of connURL to out, or loads it from in.
@@ -315,6 +329,23 @@ func (d *appDump) finish(ctx context.Context, connURL string) error {
 	return nil
 }
 
+var settingRE = regexp.MustCompile(`^[A-Z_ ]+ "[^"]+" (?:SET ("(?:[^"]|"")+"|\S+) TO|CONNECTION LIMIT|IS_TEMPLATE|IS) `)
+
+// settingName is what the statement sql of postgres.DumpDatabase makes, without its
+// value: an app can keep a secret in a setting.
+func settingName(sql string) string {
+	m := settingRE.FindStringSubmatch(sql)
+	switch {
+	case m != nil && m[1] != "":
+		return "the setting " + m[1]
+	case m != nil && strings.HasSuffix(m[0], " IS "):
+		return "the comment"
+	case m != nil:
+		return "the option " + strings.TrimSpace(m[0][strings.LastIndex(m[0], `"`)+1:])
+	}
+	return "a setting"
+}
+
 // makeSetting warns about a setting that the server refuses: only an administrator
 // can make some.
 func makeSetting(ctx context.Context, connURL, database, sql string) error {
@@ -325,7 +356,11 @@ func makeSetting(ctx context.Context, connURL, database, sql string) error {
 	if err := runPG(ctx, cmd, nil, io.Discard); pgConnectionFailed(err) {
 		return err
 	} else if err != nil {
-		warnAppCopy("%s: a setting of the source is left out: %s: %s", database, sql, err)
+		reason := "this server does not take its value"
+		if strings.Contains(err.Error(), "permission denied") {
+			reason = "only an administrator can make it"
+		}
+		warnAppCopy("%s: %s of the source is left out: %s", database, settingName(sql), reason)
 	}
 	return nil
 }
