@@ -39,6 +39,7 @@ const (
 	switchUnfollow = "unfollow"
 	switchRestart  = "restart"
 	switchReplace  = "replacement"
+	switchRefresh  = "refresh" // of a follower
 )
 
 const (
@@ -686,10 +687,12 @@ func (h *handler) opened(s *pluginkit.Switch) (bool, error) {
 	if s.Note[noteKept] == "true" {
 		return true, nil
 	}
-	if s.Note[noteKind] == switchReplace {
+	switch {
+	case s.Note[noteKind] == switchReplace:
 		return h.replacementRuns(s)
-	}
-	if s.Note[noteRecords] != "true" {
+	case s.Note[noteKind] == switchRefresh:
+		return h.wantsJob(s.New.App, s.Next)
+	case s.Note[noteRecords] != "true":
 		return h.everStarted(s.New.App, s.Next)
 	}
 	rec, _, err := h.records.Get(switchService(s))
@@ -717,6 +720,10 @@ func (h *handler) clientsUsed(s *pluginkit.Switch) (used bool, err error) {
 	if s.Note[noteKept] == "true" {
 		return true, nil
 	}
+	if s.Note[noteKind] == switchRefresh {
+		// The scheduler starts it, when it does not run yet.
+		return h.wantsJob(s.New.App, s.Next)
+	}
 	if s.Note[noteKind] == switchReplace {
 		// A follower has no writes of its own. The new one stays if it runs.
 		return h.replacementRuns(s)
@@ -741,13 +748,18 @@ func (h *handler) clientsUsed(s *pluginkit.Switch) (used bool, err error) {
 	return false, err
 }
 
-func (h *handler) everStarted(app, release string) (bool, error) {
+// wantsJob tells whether the scheduler runs app on release, or will.
+func (h *handler) wantsJob(app, release string) (bool, error) {
 	f, err := h.client.GetFormation(app, release)
-	if err != nil && !errors.Is(err, controller.ErrNotFound) {
-		return false, err
+	if errors.Is(err, controller.ErrNotFound) {
+		return false, nil
 	}
-	if err == nil && f != nil && f.Processes[postgres.ProcessName] > 0 {
-		return true, nil
+	return err == nil && f != nil && f.Processes[postgres.ProcessName] > 0, err
+}
+
+func (h *handler) everStarted(app, release string) (bool, error) {
+	if wants, err := h.wantsJob(app, release); err != nil || wants {
+		return wants, err
 	}
 	jobs, err := h.client.JobList(app)
 	for _, j := range jobs {
@@ -967,7 +979,7 @@ func (h *handler) liveInstance(id string) (*postgres.Instance, error) {
 // finishSwitch does what follows a switch whose own job is gone.
 func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 	kind := s.Note[noteKind]
-	if kind == switchRestart {
+	if kind == switchRestart || kind == switchRefresh {
 		return nil
 	}
 	fol, err := h.liveInstance(s.New.App)

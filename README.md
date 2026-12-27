@@ -730,6 +730,11 @@ new follower behind, the answer names it, and no other one is made. The plugin
 removes it 30 minutes after it was made, unless something uses it. Run maintenance
 again then.
 
+A follower is stopped and started again on the new image. When the controller does
+not start it there, it runs on its old image again and the answer says why. When the
+plugin itself stops in between, its next start or the other plugin process ends the
+restart, on the new image if that was started already.
+
 ### Engine version
 
 The image ships PostgreSQL 16.16. `flynn pg:info` and the dashboard show the

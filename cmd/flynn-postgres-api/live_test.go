@@ -86,6 +86,12 @@ func (f *fakeInstanceControl) JobList(string) ([]*ct.Job, error) {
 	return nil, nil
 }
 
+func (f *fakeInstanceControl) UpdateApp(*ct.App) error { return nil }
+
+func (f *fakeInstanceControl) GetFormation(string, string) (*ct.Formation, error) {
+	return nil, ct.ErrNotFound
+}
+
 func (f *fakeInstanceControl) JobListActive() ([]*ct.Job, error) {
 	return nil, nil
 }
@@ -102,7 +108,7 @@ func TestRefreshIsolatedPluginImageUpdatesArtifact(t *testing.T) {
 		current: map[string]string{"a1": "old"},
 	}
 	inst := &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: postgres.EngineVersion()}
-	if err := refreshIsolatedPluginImage(ctrl, "img-new", inst, pluginkit.Backfill{Engine: "postgres"}); err != nil {
+	if err := refreshIsolatedPluginImage(ctrl, instanceAdoption(), "img-new", inst, pluginkit.Backfill{Engine: "postgres"}); err != nil {
 		t.Fatal(err)
 	}
 	if ctrl.current["a1"] == "old" {
@@ -140,7 +146,7 @@ func TestRefreshIsolatedPluginImageRejectsReleaseShowURI(t *testing.T) {
 		}},
 		current: map[string]string{"a1": "old"},
 	}
-	err := refreshIsolatedPluginImage(ctrl, uri, &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: postgres.EngineVersion()}, pluginkit.Backfill{Engine: "postgres"})
+	err := refreshIsolatedPluginImage(ctrl, instanceAdoption(), uri, &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: postgres.EngineVersion()}, pluginkit.Backfill{Engine: "postgres"})
 	if err == nil || !strings.Contains(err.Error(), "artifact") {
 		t.Fatalf("release:show URI must not be stored as an artifact id, got %v", err)
 	}
@@ -217,7 +223,7 @@ func TestRefreshIsolatedPluginImageSkipsMatchingImage(t *testing.T) {
 		}},
 		current: map[string]string{"a1": "cur"},
 	}
-	err := refreshIsolatedPluginImage(ctrl, "img-new", &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: postgres.EngineVersion()}, pluginkit.Backfill{Engine: "postgres"})
+	err := refreshIsolatedPluginImage(ctrl, instanceAdoption(), "img-new", &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: postgres.EngineVersion()}, pluginkit.Backfill{Engine: "postgres"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +233,7 @@ func TestRefreshIsolatedPluginImageSkipsMatchingImage(t *testing.T) {
 }
 
 func TestRefreshIsolatedPluginImageSkipsTenantApp(t *testing.T) {
-	err := refreshIsolatedPluginImage(&fakeInstanceControl{}, "img-new", &postgres.Instance{App: "app-one"}, pluginkit.Backfill{Engine: "postgres"})
+	err := refreshIsolatedPluginImage(&fakeInstanceControl{}, instanceAdoption(), "img-new", &postgres.Instance{App: "app-one"}, pluginkit.Backfill{Engine: "postgres"})
 	if err == nil || !strings.Contains(err.Error(), "tenant") {
 		t.Fatalf("got %v", err)
 	}
@@ -243,7 +249,7 @@ func TestRefreshIsolatedPluginImageSkipsEngineBehind(t *testing.T) {
 		}},
 		current: map[string]string{"a1": "old"},
 	}
-	err := refreshIsolatedPluginImage(ctrl, "img-new", &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: "15"}, pluginkit.Backfill{Engine: "postgres"})
+	err := refreshIsolatedPluginImage(ctrl, instanceAdoption(), "img-new", &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: "15"}, pluginkit.Backfill{Engine: "postgres"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +516,7 @@ func TestRefreshIsolatedPluginImageAddsMetricsPort(t *testing.T) {
 		current: map[string]string{"a1": "old"},
 	}
 	inst := &postgres.Instance{App: "postgresql-basin-73690", EngineVersion: postgres.EngineVersion()}
-	if err := refreshIsolatedPluginImage(ctrl, "img-new", inst, pluginkit.Backfill{Engine: "postgres"}); err != nil {
+	if err := refreshIsolatedPluginImage(ctrl, instanceAdoption(), "img-new", inst, pluginkit.Backfill{Engine: "postgres"}); err != nil {
 		t.Fatal(err)
 	}
 	rel, err := ctrl.GetAppRelease("a1")

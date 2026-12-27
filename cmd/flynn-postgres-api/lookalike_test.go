@@ -178,7 +178,7 @@ func TestATenantTakesTheNameOfADestroyedInstance(t *testing.T) {
 	for what, err := range map[string]error{
 		"its role":  stampIsolatedRole(&tenantCtl{ctl}, gone, leader),
 		"its login": setInstanceReleaseEnv(&tenantCtl{ctl}, gone.App, map[string]string{postgres.EnvReaderPassword: "secret"}),
-		"its image": refreshIsolatedPluginImage(&tenantCtl{ctl}, "img-new", gone, pluginkit.Backfill{Engine: "postgres"}),
+		"its image": refreshIsolatedPluginImage(&tenantCtl{ctl}, instanceAdoption(), "img-new", gone, pluginkit.Backfill{Engine: "postgres"}),
 	} {
 		if !errors.Is(err, pluginkit.ErrNoInstance) {
 			t.Errorf("%s: %v", what, err)

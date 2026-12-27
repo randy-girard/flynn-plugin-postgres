@@ -861,14 +861,6 @@ func (h *handler) autoFailoverPlacementTags(inst, leader *postgres.Instance) (ma
 	}, nil
 }
 
-type isolatedImageClient interface {
-	GetApp(string) (*ct.App, error)
-	GetAppRelease(string) (*ct.Release, error)
-	CreateRelease(string, *ct.Release) error
-	ScaleAppRelease(string, string, ct.ScaleOptions) error
-	SetAppRelease(string, string) error
-}
-
 // isolatedImageStale is whether an instance has to move to imageID, also when
 // it is there but lacks what a new instance gets (fill). On another engine line
 // it is an upgrade that does that.
@@ -1284,14 +1276,15 @@ func (h *handler) refreshPrimaryInPlace(inst *postgres.Instance) error {
 	return h.restartOnImage(inst, fill, check)
 }
 
-// refreshInstanceImage is refreshIsolatedPluginImage with the engine version of
-// the release recorded in the store. It does nothing during a switch of inst.
+// refreshInstanceImage is refreshIsolatedPluginImage of a follower, with the engine
+// version of the release recorded in the store. It does nothing during a switch of
+// inst.
 func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 	fill, err := h.backfill()
 	if err != nil {
 		return err
 	}
-	_, release, err := h.claim(inst.App)
+	check, release, err := h.claim(inst.App)
 	if err != nil {
 		return err
 	}
@@ -1299,7 +1292,7 @@ func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 	if err := h.refuseStored(inst.App); err != nil {
 		return err
 	}
-	if err := refreshIsolatedPluginImage(h.client, h.rolloutImageID(), inst, fill); err != nil {
+	if err := refreshIsolatedPluginImage(h.client, h.settleAdoption(check), h.rolloutImageID(), inst, fill); err != nil {
 		return err
 	}
 	h.store.SetEngineVersion(inst.App, inst.EngineVersion)
@@ -1310,8 +1303,10 @@ func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 // current plugin squashfs without a logical engine upgrade, with what it lacks
 // (fill). plugin:update
 // --rebuild only restarts postgres-plugin; this is what picks up
-// the GET /metrics/log endpoint in already-provisioned databases.
-func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *postgres.Instance, fill pluginkit.Backfill) error {
+// the GET /metrics/log endpoint in already-provisioned databases. When it does not
+// start there it runs on its old release again, and the watch ends a restart whose
+// process died (switchRefresh).
+func refreshIsolatedPluginImage(c pluginkit.AppController, ad pluginkit.Adoption, imageID string, inst *postgres.Instance, fill pluginkit.Backfill) error {
 	if c == nil || inst == nil || strings.TrimSpace(imageID) == "" {
 		return nil
 	}
@@ -1333,37 +1328,19 @@ func refreshIsolatedPluginImage(c isolatedImageClient, imageID string, inst *pos
 	if !isolatedImageStale(rel, imageID, inst.EngineVersion, fill) {
 		return nil
 	}
-	next := *rel
-	next.ID = ""
-	next.ArtifactIDs = []string{imageID}
-	next.Env = make(map[string]string, len(rel.Env)+1)
-	for k, v := range rel.Env {
-		next.Env[k] = v
+	ad.Note = map[string]string{noteKind: switchRefresh}
+	ad.Prepare = func(rel *ct.Release, _ pluginkit.Identity) error {
+		rel.ArtifactIDs = []string{imageID}
+		rel.Env["ENGINE_VERSION"] = postgres.EngineVersion()
+		rel.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
+		stampInstanceMetricsPort(rel.Env)
+		fill.Apply(rel)
+		return nil
 	}
-	next.Env["ENGINE_VERSION"] = postgres.EngineVersion()
-	next.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
-	stampInstanceMetricsPort(next.Env)
-	fill.Apply(&next)
-	if err := c.CreateRelease(app.ID, &next); err != nil {
-		return err
-	}
-	zeros := map[string]int{postgres.ProcessName: 0}
-	for name := range rel.Processes {
-		zeros[name] = 0
-	}
-	stopTimeout := 60 * time.Second
-	if err := c.ScaleAppRelease(app.ID, rel.ID, ct.ScaleOptions{
-		Processes: zeros,
-		Timeout:   &stopTimeout,
-	}); err != nil {
-		return err
-	}
-	if err := c.ScaleAppRelease(app.ID, next.ID, instanceScaleOptions()); err != nil {
-		return err
-	}
-	if err := c.SetAppRelease(app.ID, next.ID); err != nil {
+	err = ad.Promote(c, pluginkit.Identity{}, pluginkit.Identity{App: inst.App})
+	if err != nil && !errors.Is(err, pluginkit.ErrKept) {
 		return err
 	}
 	inst.EngineVersion = postgres.EngineVersion()
-	return nil
+	return ad.Done(c, app.ID)
 }
