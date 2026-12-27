@@ -238,6 +238,21 @@ func TestExportFailsForWhatTheLoginCannotRead(t *testing.T) {
 			t.Errorf("%s fails: %v", sql, err)
 		}
 	}
+	// The app took the last connection between the queries and pg_dump.
+	busy := withFakePG(t, "maindb")
+	refused := 0
+	busy.fail = func(args string) error {
+		if strings.HasPrefix(args, "pg_dump") && refused < 3 {
+			refused++
+			return errors.New(`pg_dump: exit status 1: pg_dump: error: connection to server failed: FATAL:  too many connections for role "app"`)
+		}
+		return nil
+	}
+	var copied bytes.Buffer
+	if err := runAppCopy(context.Background(), "export", appCopyURL, nil, &copied); err != nil || refused != 3 || !strings.Contains(copied.String(), "dump of maindb") {
+		t.Errorf("refused %d times, %v", refused, err)
+	}
+
 	f := withFakePG(t, "maindb", "secrets")
 	f.fail = func(args string) error {
 		if strings.HasPrefix(args, "pg_dump") && strings.Contains(args, "/secrets") {

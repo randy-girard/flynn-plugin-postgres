@@ -120,10 +120,25 @@ func queryRows(ctx context.Context, connURL, database, sql string) ([]string, er
 		return nil, err
 	}
 	var out bytes.Buffer
-	if err := runPG(ctx, cmd, nil, &out); err != nil {
+	if err := whenFree(ctx, func() error { out.Reset(); return runPG(ctx, cmd, nil, &out) }); err != nil {
 		return nil, err
 	}
 	return strings.FieldsFunc(out.String(), func(r rune) bool { return r == 0 }), nil
+}
+
+// whenFree is whenConnected for the login of an app that runs: the app can use every
+// connection that the login may have.
+func whenFree(ctx context.Context, fn func() error) error {
+	err := connectAgain(ctx, time.Now().Add(connectRetryTimeout), noFreeConnection, fn)
+	if noFreeConnection(err) {
+		return fmt.Errorf("the app uses every connection that its login may have. Try again when it uses fewer, or scale it to 0 for this: %w", err)
+	}
+	return err
+}
+
+func noFreeConnection(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "too many connections for role") || strings.Contains(err.Error(), "too many connections for database") ||
+		strings.Contains(err.Error(), "too many clients already") || strings.Contains(err.Error(), "remaining connection slots are reserved"))
 }
 
 // canExport is an error if a new resource could not load database.
@@ -197,6 +212,11 @@ func (*appDump) ListDatabases(ctx context.Context, connURL string) ([]string, er
 		return nil, err
 	}
 	return queryRows(ctx, connURL, db, appDatabasesSQL)
+}
+
+// DumpDatabase waits for a connection. pg_dump has written nothing without one.
+func (d *appDump) DumpDatabase(ctx context.Context, connURL, database string, w io.Writer) error {
+	return whenFree(ctx, func() error { return d.execDump.DumpDatabase(ctx, connURL, database, w) })
 }
 
 // RestoreDatabase also gives database the encoding, the collation and the settings

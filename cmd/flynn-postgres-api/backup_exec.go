@@ -213,9 +213,14 @@ var (
 // whenConnected runs fn again while the server refuses its connection: the
 // login has 20 of them, and the app that waited for the restore wants them all.
 func whenConnected(ctx context.Context, deadline time.Time, fn func() error) error {
+	return connectAgain(ctx, deadline, pgConnectionFailed, fn)
+}
+
+// connectAgain runs fn again while it returns an error for which refused is true.
+func connectAgain(ctx context.Context, deadline time.Time, refused func(error) bool, fn func() error) error {
 	for {
 		err := fn()
-		if err == nil || !pgConnectionFailed(err) || time.Now().After(deadline) {
+		if err == nil || !refused(err) || time.Now().After(deadline) {
 			return err
 		}
 		select {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +199,49 @@ func TestServerExportRefusesNothingElse(t *testing.T) {
 	}
 	if got := pgtest.Exec(t, dst, "SELECT total(upper(s)::int), span(1, 2) @> 1.5::float8 FROM spans"); got != "7|t" {
 		t.Errorf("the aggregate and the range: %q", got)
+	}
+}
+
+// An app can use all the connections of its login.
+func TestServerExportWaitsForAConnection(t *testing.T) {
+	s := startServer(t)
+	src := s.Resource("src")
+	was := connectRetryTimeout
+	t.Cleanup(func() { connectRetryTimeout = was })
+	take := func(seconds string) (free func()) {
+		var apps []*exec.Cmd
+		for range 20 {
+			c := exec.Command("psql", src, "-c", "SELECT pg_sleep("+seconds+")")
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			apps = append(apps, c)
+		}
+		for range 100 {
+			if s.Admin("postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename = 'app_src'") == "20" {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		return func() {
+			s.Admin("postgres", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'app_src'")
+			for _, c := range apps {
+				_ = c.Wait()
+			}
+		}
+	}
+	free := take("2")
+	if err := runAppCopy(context.Background(), "export", src, nil, io.Discard); err != nil {
+		t.Errorf("the app needed its connections for 2 seconds: %v", err)
+	}
+	free()
+
+	connectRetryTimeout = 300 * time.Millisecond
+	free = take("60")
+	defer free()
+	err := runAppCopy(context.Background(), "export", src, nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "too many connections") || !strings.Contains(err.Error(), "scale it to 0") {
+		t.Errorf("no free connection: %v", err)
 	}
 }
 

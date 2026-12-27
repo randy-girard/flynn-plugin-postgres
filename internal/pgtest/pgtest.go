@@ -151,10 +151,10 @@ func (s *Server) url(login, db string) string {
 	return fmt.Sprintf("postgres://%s@127.0.0.1:%s/%s?sslmode=disable", login, s.port, db)
 }
 
-// Admin runs statements as the superuser.
-func (s *Server) Admin(db string, sql ...string) {
+// Admin runs statements as the superuser. It returns what Exec does.
+func (s *Server) Admin(db string, sql ...string) string {
 	s.t.Helper()
-	Exec(s.t, s.url("postgres", db), sql...)
+	return Exec(s.t, s.url("postgres", db), sql...)
 }
 
 // Exec runs statements at url and returns the rows, with | between the columns.
