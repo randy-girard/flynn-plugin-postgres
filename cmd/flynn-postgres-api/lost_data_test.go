@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -620,5 +622,144 @@ func TestAReplacementInItsPlaceHasNoNote(t *testing.T) {
 	}
 	if app, err := ctl.GetApp(made[0]); err != nil || app.Meta[copyMeta] != "" {
 		t.Errorf("%+v %v", app, err)
+	}
+}
+
+// failsOnce makes the first read of the data of app fail for which when is true.
+func (r *promoteRig) failsOnce(app string, when func() bool) (failed *atomic.Bool) {
+	failed = &atomic.Bool{}
+	read := runSQL
+	runSQL = func(connURL, query string) (string, error) {
+		if at, _ := r.at(connURL); query == sqlDataOf && at == app && when() && failed.CompareAndSwap(false, true) {
+			return "", errors.New("connection reset")
+		}
+		return read(connURL, query)
+	}
+	return failed
+}
+
+// The copy is complete when a server does not answer once. The next try goes on with it.
+func TestAReplacementThatCannotBeCheckedKeepsTheCopy(t *testing.T) {
+	rig, ctl, leader, fol := brokenFollowerRig(t)
+	ctl.failDeploy, rig.onRestart = nil, rig.copies
+	failed := rig.failsOnce(leader.App, func() bool { return len(ctl.newApps()) == 1 })
+	if err := rig.h.recreateFollower(nil, fol, leader); !errors.Is(err, errDataUnknown) || !failed.Load() {
+		t.Fatalf("%v", err)
+	}
+	if len(ctl.deleted) != 0 {
+		t.Errorf("deleted %v", ctl.deleted)
+	}
+	if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
+		t.Fatal(err)
+	}
+	if made := ctl.newApps(); len(made) != 1 || urlApp(ctl.resource("res-fol").Env) != made[0] || !slices.Equal(ctl.deleted, []string{fol.App}) {
+		t.Errorf("made %v, deleted %v", made, ctl.deleted)
+	}
+}
+
+// failsOver makes another follower of leader the primary. leader does not answer then.
+func (r *promoteRig) failsOver(leader *postgres.Instance) {
+	r.t.Helper()
+	next, _, err := r.store.Provision(postgres.ProvisionRequest{App: "shop-a", Follow: leader.App})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	*r.node(next.App) = pgNode{up: true, wal: 5000}
+	r.ctl.addApp(next.App, map[string]string{"FLYNN_POSTGRES": next.App, "FLYNN_POSTGRES_ROLE": "primary"})
+	if _, err := r.store.PromoteKeepingService(next.ID); err != nil {
+		r.t.Fatal(err)
+	}
+	r.node(leader.App).unreadable = true
+	for _, name := range r.store.FollowerApps(next.ID) {
+		// Who starts a follower looks at its primary again once it has a release.
+		if err := r.h.retargetFollowerJob(r.store.Known(name)); err != nil && !isNotFound(err) {
+			r.t.Fatal(err)
+		}
+	}
+}
+
+// The primary that is asked is the present one.
+func TestAFailoverDuringAReplacement(t *testing.T) {
+	t.Run("the copy runs", func(t *testing.T) {
+		rig, ctl, leader, fol := brokenFollowerRig(t)
+		ctl.failDeploy = nil
+		over := false
+		rig.onRestart = func(app string, rel *ct.Release) {
+			rig.copies(app, rel)
+			if made := ctl.newApps(); !over && len(made) == 1 && app == made[0] {
+				over = true
+				rig.failsOver(leader)
+			}
+		}
+		if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
+			t.Fatal(err)
+		}
+		if made := ctl.newApps(); len(made) != 1 || urlApp(ctl.resource("res-fol").Env) != made[0] {
+			t.Errorf("made %v, the resource names %s", made, urlApp(ctl.resource("res-fol").Env))
+		}
+	})
+	t.Run("the apps move, and cannot", func(t *testing.T) {
+		rig, ctl, leader, fol := brokenFollowerRig(t)
+		ctl.failDeploy, rig.onRestart = nil, rig.copies
+		ctl.onPut = func(*ct.Resource) {
+			if ctl.failPut == nil {
+				ctl.failPut = errors.New("no row")
+				rig.failsOver(leader)
+			}
+		}
+		err := rig.h.recreateFollower(nil, fol, leader)
+		made := ctl.newApps()
+		if err == nil || len(made) != 1 || !slices.Equal(ctl.deleted, made) {
+			t.Errorf("%v; made %v, deleted %v", err, made, ctl.deleted)
+		}
+	})
+}
+
+// What stays is still known: the next try, and a promote by the user, need it.
+func TestAKeptCopyIsStillKnown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		breaks func(r *promoteRig, leader string)
+		stays  bool
+	}{
+		"the primary has the data":    {func(*promoteRig, string) {}, false},
+		"the primary lost them":       {(*promoteRig).losesItsData, true},
+		"the primary does not answer": {func(r *promoteRig, leader string) { r.node(leader).unreadable = true }, true},
+	} {
+		rig, leader, fol := lostRig(t)
+		rig.ctl.resources = rig.ctl.resources[:1]
+		tc.breaks(rig, leader.App)
+		rig.h.dropReplacement(fol)
+		_, err := rig.ctl.GetApp(fol.App)
+		if known := rig.store.Known(fol.ID) != nil; known != tc.stays || (err == nil) != tc.stays {
+			t.Errorf("%s: known %v, app %v", name, known, err)
+		}
+	}
+}
+
+// Once the primary is away, a copy that is not complete can be all that is left.
+func TestAnUnfinishedCopyStaysWhileThePrimaryIsAway(t *testing.T) {
+	for _, away := range []bool{true, false} {
+		rig, leader, fol := lostRig(t)
+		rig.ctl.resources = rig.ctl.resources[:1]
+		rig.node(leader.App).unreadable, rig.node(fol.App).unreadable = away, true
+		rig.h.jobs = func(string) ([]*ct.Job, error) { return []*ct.Job{{State: ct.JobStateStarting}}, nil }
+		cause := errors.New("too slow")
+		err := rig.h.dropCopy(fol, leader, cause)
+		if !errors.Is(err, cause) || strings.Contains(err.Error(), fol.App+" stays") != away {
+			t.Errorf("away %v: %v", away, err)
+		}
+		if _, err := rig.ctl.GetApp(fol.App); (err == nil) != away {
+			t.Errorf("away %v: %v", away, err)
+		}
+	}
+}
+
+// One answer that is lost does not refuse an upgrade.
+func TestAnUpgradeAsksAFollowerAgain(t *testing.T) {
+	rig, leader, fol := lostRig(t)
+	upgradeReadWait = 5 * time.Second // The rig sets it back.
+	failed := rig.failsOnce(fol.App, func() bool { return true })
+	if err := rig.h.refuseUpgradeOfLostData(leader); err != nil || !failed.Load() {
+		t.Errorf("%v", err)
 	}
 }
