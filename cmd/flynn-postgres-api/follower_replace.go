@@ -247,6 +247,9 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 		if err := h.setAppMeta(nf.App, copyMeta, ""); err != nil {
 			return err // The next try goes on from here too.
 		}
+		if err := check(); err != nil {
+			return err
+		}
 		_, err = h.moveAttachedApps(t, old, nf)
 		primary = h.primaryOf(old, primary) // A failover may have changed it while the apps moved.
 	}

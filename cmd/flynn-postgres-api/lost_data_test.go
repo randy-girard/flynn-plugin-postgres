@@ -322,6 +322,25 @@ func TestReplacementKeepsTheOnlyCopy(t *testing.T) {
 	}
 }
 
+// The lock ends while the replacement loses its mark, and another process can promote the old
+// follower from then on. No app leaves that one.
+func TestAReplacementWithoutItsLockMovesNoApp(t *testing.T) {
+	for _, lost := range []bool{true, false} {
+		rig, ctl, leader, fol := brokenFollowerRig(t)
+		ctl.failDeploy = nil
+		rig.h.client = marksSeen{rig.h.client, func(app *ct.App, key string) {
+			if lost && key == copyMeta && app.Name != fol.App && app.Meta[key] == "" {
+				rig.discoverd.Expire(switchLocks, "10.0.0.1:3000")
+			}
+		}}
+		err := rig.h.recreateFollower(nil, fol, leader)
+		on := urlApp(ctl.resource("res-fol").Env)
+		if (err != nil) != lost || (on == fol.App) != lost || (len(ctl.deleted) == 0) != lost {
+			t.Errorf("lost %t: %v, the resource names %s, deleted %v", lost, err, on, ctl.deleted)
+		}
+	}
+}
+
 // The API process died in the switch, and the watch undoes it.
 func TestAnUndoneUpgradeKeepsTheOnlyCopy(t *testing.T) {
 	for _, lost := range []bool{true, false} {
