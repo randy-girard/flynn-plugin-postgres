@@ -664,7 +664,9 @@ func keepNewestFollower(apps []*ct.App, releases map[string]*ct.Release, keep ma
 	}
 }
 
-func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
+// reapOrphanPostgresApps deletes the followers that nothing uses. An error of keep keeps the
+// one with that name.
+func reapOrphanPostgresApps(c orphanReaper, keepIf ...func(app string) error) ([]string, error) {
 	if c == nil {
 		return nil, nil
 	}
@@ -745,6 +747,9 @@ func reapOrphanPostgresApps(c orphanReaper) ([]string, error) {
 		} else if who != "" {
 			continue
 		}
+		if slices.ContainsFunc(keepIf, func(keep func(string) error) bool { return keep(app.Name) != nil }) {
+			continue
+		}
 		if _, err := c.DeleteApp(app.ID); err != nil && !missingApp(err) {
 			return deleted, err
 		}
@@ -802,7 +807,7 @@ func (h *handler) reapOrphanInstances(t *workTask) {
 		return
 	}
 	c := leasedClient{h.client, t}
-	deleted, err := reapOrphanPostgresApps(c)
+	deleted, err := reapOrphanPostgresApps(c, h.keepOrphan)
 	reaper := retiredReaper
 	reaper.Serving = h.retiredReplaced
 	retired, rerr := reaper.Reap(c)
@@ -996,7 +1001,7 @@ func (h *handler) startImageSwap(inst *postgres.Instance, opts postgres.UpgradeO
 		return err
 	}
 	if left != "" {
-		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it. Then try again", left, int(orphanFollowerGrace.Minutes()))
+		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it or it can have the only copy of the data. Then try again", left, int(orphanFollowerGrace.Minutes()))
 	}
 	claimed := false
 	if err := h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }); err != nil {

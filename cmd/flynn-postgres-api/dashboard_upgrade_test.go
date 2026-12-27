@@ -44,7 +44,7 @@ func buttonRig(t *testing.T) (rig *promoteRig, two *handler, leader, fol *postgr
 // stopped, for 7 days. The upgrade deleted it at once (NEW-200).
 func TestTheUpgradeButtonKeepsTheOldInstance(t *testing.T) {
 	rig, _, leader, _, _ := buttonRig(t)
-	rig.onRestart = func(app string, _ *ct.Release) { rig.node(app).replay = 6000 }
+	rig.onRestart = func(app string, rel *ct.Release) { rig.copies(app, rel) }
 	msg, err := press(rig.h, url.Values{"action": {"upgrade"}, "instance": {leader.App}})
 	if err != nil {
 		t.Fatal(err)

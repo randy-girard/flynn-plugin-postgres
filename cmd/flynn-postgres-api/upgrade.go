@@ -36,6 +36,11 @@ func (h *handler) afterFollow() func(*postgres.Instance) error {
 }
 
 func (h *handler) afterDrop() func(*postgres.Instance) error {
+	return h.dropIf(func(*postgres.Instance) error { return nil })
+}
+
+// dropIf deletes an instance that is no primary, that no app uses and that check lets go.
+func (h *handler) dropIf(check func(*postgres.Instance) error) func(*postgres.Instance) error {
 	return func(old *postgres.Instance) error {
 		if h == nil || !h.live() || old == nil || strings.TrimSpace(old.App) == "" {
 			return nil
@@ -50,6 +55,9 @@ func (h *handler) afterDrop() func(*postgres.Instance) error {
 		}
 		if err == nil {
 			err = h.refuseWritable(old.App)
+		}
+		if err == nil {
+			err = check(old)
 		}
 		if err != nil {
 			if h.log != nil {
@@ -90,13 +98,14 @@ func oldApp(inst *postgres.Instance) string {
 }
 
 func (h *handler) upgradeOptions(mode postgres.ReplicationMode, runtime string) postgres.UpgradeOptions {
+	guard := &upgradeGuard{h: h}
 	return postgres.UpgradeOptions{
 		Mode:         mode,
 		Runtime:      runtime,
 		AfterFollow:  h.afterFollow(),
-		Switch:       h.upgradeSwitch,
+		Switch:       guard.switchOver,
 		AfterPromote: h.afterPromote(),
-		AfterDrop:    h.afterDrop(),
+		AfterDrop:    guard.drop,
 		Replaceable:  h.replaceable,
 		AfterReplace: h.afterReplace(),
 	}

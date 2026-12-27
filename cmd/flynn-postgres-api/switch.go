@@ -949,7 +949,7 @@ func (h *handler) dropUndoneCopy(s *pluginkit.Switch) {
 			return
 		}
 	}
-	if h.afterDrop()(&postgres.Instance{App: s.Temp}) == nil {
+	if h.dropIf(h.refuseLastCopy)(&postgres.Instance{App: s.Temp}) == nil {
 		h.store.Forget(s.Temp)
 	}
 }
@@ -1104,7 +1104,7 @@ func (h *handler) refuseLater(inst *postgres.Instance, s *pluginkit.Switch) erro
 
 // retiredReplaced is RetiredReaper.Serving: does current do the work of
 // retired? A retired primary goes only when current is the primary and accepts
-// a write now.
+// a write now, and has the data of the retired one.
 func (h *handler) retiredReplaced(current, retired *ct.App) (bool, error) {
 	old, err := h.client.GetAppRelease(retired.ID)
 	if err != nil {
@@ -1124,8 +1124,10 @@ func (h *handler) retiredReplaced(current, retired *ct.App) (bool, error) {
 	if inst == nil {
 		return false, nil
 	}
-	_, err = runSQL(inst.MaintenanceURL(), sqlWriteProbe)
-	return err == nil, nil
+	if _, err := runSQL(inst.MaintenanceURL(), sqlWriteProbe); err != nil {
+		return false, nil
+	}
+	return hasDataOf(inst, retired)
 }
 
 func (h *handler) logSwitch(msg string, ctx ...any) {

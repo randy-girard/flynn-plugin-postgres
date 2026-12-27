@@ -377,13 +377,11 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 	s.markUpgrade(leaderID, TaskWaiting, "", fol.ID)
 	if opts.AfterFollow != nil {
 		if err := opts.AfterFollow(fol); err != nil {
-			s.dropUpgradeFollower(fol, opts)
-			return nil, err
+			return nil, s.dropUpgradeFollower(fol, opts, err)
 		}
 	}
 	if err := s.Wait(ctx, fol.ID); err != nil {
-		s.dropUpgradeFollower(fol, opts)
-		return nil, err
+		return nil, s.dropUpgradeFollower(fol, opts, err)
 	}
 	s.markUpgrade(leaderID, TaskPromoting, "", fol.ID)
 	if opts.Switch != nil {
@@ -395,15 +393,14 @@ func (s *Store) Upgrade(ctx context.Context, id string, opts UpgradeOptions) (*U
 			return nil, err
 		}
 		if err != nil {
-			s.dropUpgradeFollower(fol, opts)
-			return nil, err
+			return nil, s.dropUpgradeFollower(fol, opts, err)
 		}
 		s.recordSwitch(fol, previous)
 	}
 	promo, err := s.Switchover(fol.ID)
 	if err != nil {
 		if opts.Switch == nil {
-			s.dropUpgradeFollower(fol, opts)
+			err = s.dropUpgradeFollower(fol, opts, err)
 		}
 		return nil, err
 	}
@@ -479,13 +476,11 @@ func (s *Store) replaceUpgradeFollower(ctx context.Context, old, primary *Instan
 	}
 	if opts.AfterFollow != nil {
 		if err := opts.AfterFollow(nf); err != nil {
-			s.dropUpgradeFollower(nf, opts)
-			return err
+			return s.dropUpgradeFollower(nf, opts, err)
 		}
 	}
 	if err := s.Wait(ctx, nf.ID); err != nil {
-		s.dropUpgradeFollower(nf, opts)
-		return err
+		return s.dropUpgradeFollower(nf, opts, err)
 	}
 	if opts.AfterReplace != nil {
 		name := old.App
@@ -496,7 +491,7 @@ func (s *Store) replaceUpgradeFollower(ctx context.Context, old, primary *Instan
 				// nf has taken over. What failed came after that.
 				s.Forget(old.ID)
 			} else if !errors.Is(replaceErr, ErrKeepCopy) {
-				s.dropUpgradeFollower(nf, opts)
+				replaceErr = s.dropUpgradeFollower(nf, opts, replaceErr)
 			}
 			return replaceErr
 		}
@@ -569,18 +564,19 @@ func (s *Store) keepFollowers(followers []*Instance, from, to *Instance) {
 }
 
 // dropUpgradeFollower removes a replica this upgrade created and did not
-// promote or attach. The app must not stay behind as a system app.
-func (s *Store) dropUpgradeFollower(fol *Instance, opts UpgradeOptions) {
+// promote or attach. The app must not stay behind as a system app. It returns cause, and says
+// so when it stays: it was promoted, or it can have the only copy of the data.
+func (s *Store) dropUpgradeFollower(fol *Instance, opts UpgradeOptions, cause error) error {
 	if fol == nil {
-		return
+		return cause
 	}
 	if opts.AfterDrop != nil {
 		if err := opts.AfterDrop(fol); err != nil {
-			// It is still there, for example because it was promoted.
-			return
+			return fmt.Errorf("%w (the copy %s is not deleted: %w)", cause, fol.App, err)
 		}
 	}
 	s.Forget(fol.ID)
+	return cause
 }
 
 func (s *Store) markUpgrade(leaderID, status, errMsg, followerID string) {

@@ -213,7 +213,7 @@ func TestMaintenanceSaysThatASwapRuns(t *testing.T) {
 	rig, ctl, leader, fol := newOldRig(t, "img-before")
 	maintain(t, rig.h, fol.App)
 	ctl.resources = ctl.resources[:1]
-	if tasks, skipped, _ := maintain(t, rig.h, leader.App); tasks != 0 || !strings.Contains(skipped, leader.App+": "+fol.App+", which was made to take its place, is still there. The plugin removes it 30 minutes after it was made, unless something uses it. Then try again") {
+	if tasks, skipped, _ := maintain(t, rig.h, leader.App); tasks != 0 || !strings.Contains(skipped, leader.App+": "+fol.App+", which was made to take its place, is still there. The plugin removes it 30 minutes after it was made, unless something uses it or it can have the only copy of the data. Then try again") {
 		t.Errorf("a copy: %d tasks, skipped %q", tasks, skipped)
 	}
 	// Another process took the swap after the look at the locks.
@@ -284,9 +284,7 @@ func TestAPromoteIsFinishedAfterASwap(t *testing.T) {
 	}
 	rig.ctl.failDeploy = nil
 	rig.onRestart = func(app string, rel *ct.Release) {
-		if rel.Env["FLYNN_POSTGRES_ROLE"] == "follower" {
-			rig.node(app).replay = 6000 // It has caught up.
-		}
+		rig.copies(app, rel)
 	}
 	was, _ := rig.ctl.GetApp(fol.App)
 	task, err := rig.h.startUpgrade(fol.ID, rig.h.imageRefreshOptions(fol))

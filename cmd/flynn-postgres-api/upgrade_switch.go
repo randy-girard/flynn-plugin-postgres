@@ -80,7 +80,8 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance) error {
 }
 
 // replaceable tells whether old, a follower as it was before an upgrade, still
-// follows primary, the new one. If it does not, the store gets its real role.
+// follows primary, the new one, and whether primary has its data. If it does not follow it,
+// the store gets its real role.
 func (h *handler) replaceable(old, primary *postgres.Instance) error {
 	if !h.live() {
 		return nil
@@ -113,7 +114,7 @@ func (h *handler) replaceable(old, primary *postgres.Instance) error {
 		return fmt.Errorf("%w: %s is the primary now. It may run the version from before; run pg:upgrade %s to upgrade it", postgres.ErrPrimaryLeft, up.LeaderID, up.LeaderID)
 	case gone:
 	case fol.Role == postgres.RoleFollower && slices.Contains([]string{up.App, up.ID, up.StableService(), primary.ID}, fol.LeaderID):
-		return nil
+		return h.lostDataSoon(up, fol, lostDataWait)
 	default:
 		h.store.Refresh(fol)
 	}

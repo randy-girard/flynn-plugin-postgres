@@ -522,12 +522,17 @@ func (h *handler) seeFinished(inst *postgres.Instance) (*postgres.Instance, erro
 // follower is a standby that has replayed it.
 func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool, timeout time.Duration) (int64, bool, error) {
 	target, ok := readPrimaryWAL(leader.MaintenanceURL())
+	why := "primary unreadable"
+	if ok && force && otherData(leader, fol) {
+		// The follower never gets to the position of a primary that came back empty.
+		ok, why = false, "the data of the primary began on another volume"
+	}
 	if !ok {
 		if !force {
 			return 0, false, fmt.Errorf("promote refused: cannot read primary %s's WAL position, so %s cannot be shown to have its last writes; nothing was changed. Retry when the primary answers, or pass --force to promote anyway (writes %s has not received are lost)", leader.App, fol.App, fol.App)
 		}
 		if h.log != nil {
-			h.log.Warn("FORCED PROMOTE: primary unreadable; writes the follower has not received are lost", "primary", leader.App, "follower", fol.App)
+			h.log.Warn("FORCED PROMOTE: "+why+"; writes the follower has not received are lost", "primary", leader.App, "follower", fol.App)
 		}
 		recovering, _, fok := readReplicaRecovery(fol.MaintenanceURL())
 		if !fok {

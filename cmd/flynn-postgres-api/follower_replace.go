@@ -87,7 +87,11 @@ func (h *handler) startUpgrade(id string, opts postgres.UpgradeOptions) (*postgr
 			return nil, err
 		}
 		opts.Finished = lock.Release
-		if err := h.refuseStored(inst.App); err != nil {
+		err = h.refuseStored(inst.App)
+		if err == nil {
+			err = h.refuseUpgradeOfLostData(inst)
+		}
+		if err != nil {
 			lock.Release()
 			return nil, err
 		}
@@ -202,6 +206,9 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 	if err != nil || old == nil {
 		return err
 	}
+	if err := h.lostData(primary, old); err != nil {
+		return err
+	}
 	nf, err := h.startedReplacement(old, primary)
 	if err != nil {
 		return err
@@ -230,13 +237,16 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 			return fmt.Errorf("%s, the replacement of %s, is not streaming", nf.App, old.App)
 		}
 	}
-	if _, err := h.moveAttachedApps(t, old, nf); err != nil {
-		// A failover may have changed the primary while the apps moved.
-		if cur := h.store.Known(old.ID); cur != nil {
-			if now := h.store.Known(cur.LeaderID); now != nil {
-				primary = now
-			}
-		}
+	primary = h.primaryOf(old, primary)
+	err = h.lostData(primary, old) // it can be another one since the copy began
+	if errors.Is(err, errDataUnknown) {
+		return err // The copy is complete. The next try goes on from here.
+	}
+	if err == nil {
+		_, err = h.moveAttachedApps(t, old, nf)
+		primary = h.primaryOf(old, primary) // A failover may have changed it while the apps moved.
+	}
+	if err != nil {
 		if named, listErr := h.namedReplacement(old, primary); listErr == nil && named == nil {
 			return h.dropCopy(nf, primary, err) // Nothing moved.
 		}
@@ -252,6 +262,16 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 	dropErr := h.afterDrop()(old)
 	h.store.Forget(old.ID)
 	return dropErr
+}
+
+// primaryOf is the primary of fol now: a failover can have changed it. It was primary.
+func (h *handler) primaryOf(fol, primary *postgres.Instance) *postgres.Instance {
+	if cur := h.store.Known(fol.ID); cur != nil {
+		if now := h.store.Known(cur.LeaderID); now != nil {
+			return now
+		}
+	}
+	return primary
 }
 
 // replacedResourcesMeta is on the app of a follower that is being replaced:
@@ -472,9 +492,14 @@ func (h *handler) dropCopy(nf, primary *postgres.Instance, cause error) error {
 	return cause
 }
 
+// dropReplacement deletes nf, unless it can have the only copy: its primary can lose the data
+// when nf has them. The reaper deletes it once the primary has them.
 func (h *handler) dropReplacement(nf *postgres.Instance) {
 	h.replacing.Delete(nf.App)
-	_ = h.afterDrop()(nf)
+	err := h.dropIf(h.refuseLastCopy)(nf)
+	if errors.Is(err, errLastCopy) || errors.Is(err, errDataUnknown) {
+		return
+	}
 	h.store.Forget(nf.ID)
 }
 

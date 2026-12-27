@@ -429,7 +429,7 @@ follower against it. The primary serves while the copy is made. The switch:
 
 If a step fails, the names go back, the old primary is started again, and the
 task fails with the reason. The copy is deleted only when the old primary
-accepts writes again. From the moment the new primary is open to clients it
+accepts writes again and has the data of the copy. From the moment the new primary is open to clients it
 stays, because they may have written to it: when an app then does not deploy, or
 a follower cannot be recreated, the rest still runs, and the task fails and
 names each problem.
@@ -441,6 +441,26 @@ promote one, or a failover goes to one, the upgrade stops there: the task fails
 and says to run `pg:upgrade` for that instance, which can still be on the image
 from before. Until a new follower has its place the old one stays what a failover
 promotes.
+
+### A primary that lost its data
+
+A primary whose host was lost can come back with an empty volume. Its follower has the only
+copy of the data then. `initdb` gives each new database another system identifier, and every
+copy keeps the one of its primary. So a follower and a primary with different identifiers
+have different data. A primary with the same identifier that is behind what the follower
+has replayed lost changes, for example because its volume is an older one.
+
+`pg:upgrade` and `pg:maintenance` are refused in both cases, and nothing is changed. They
+are also refused while the primary or a follower cannot be read: start such a follower or
+remove it, and try again. A follower that is still being made does not count. To use the
+copy, run `pg:promote --force <follower>`. To give it up, remove the follower and add a new
+one.
+
+The plugin asks again before it deletes an instance that no user asked to delete: a follower
+that it replaces, the copy of an upgrade that failed, an unused copy, and the old primary of
+an upgrade. What can be the last copy stays, and the task or the plugin's log says so.
+
+### The task of an upgrade
 
 The command follows the task in the API process that runs it (the leader of
 `postgres-plugin`), also after the switch. `pg:maintenance` does the same. Only that
@@ -497,10 +517,11 @@ and standby`. `pg:promote --force <follower>` makes it the primary.
 
 The retired app stays stopped with its data for 7 days, then the plugin deletes
 it, but only while the app that has its name now is a primary that accepts a
-write. Destroying the resource deletes it too, and a cluster admin can free its
+write and has data with the same system identifier. Destroying the resource deletes it too, and a cluster admin can free its
 disk earlier with `flynn -a <name>-retired1 apps:destroy`. Scaling it up does
 not start PostgreSQL (role `deposed`). An image refresh (`pg:maintenance`)
-switches in the same way, and deletes the old primary at the end instead.
+switches in the same way, and deletes the old primary at the end instead, when the
+new one still has what the old one had.
 
 A new follower takes over the old follower's name and is scaled back up to its
 original process count; if that switch fails, both apps are restored to their
@@ -759,8 +780,8 @@ because the runtimes could not be read. Run maintenance again then.
 A primary on an older image is replaced by a new follower, also when one of its
 other followers is on the current image already. When an earlier run left such a
 new follower behind, the answer names it, and no other one is made. The plugin
-removes it 30 minutes after it was made, unless something uses it. Run maintenance
-again then.
+removes it 30 minutes after it was made, unless something uses it or it can have the only
+copy of the data. Run maintenance again then.
 
 A follower is stopped and started again on the new image. When the controller does
 not start it there, it runs on its old image again and the answer says why. When the

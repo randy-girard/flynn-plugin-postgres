@@ -1,0 +1,398 @@
+package main
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/randy-girard/flynn-plugin-postgres"
+	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
+)
+
+// NEW-223: a primary that came back on an empty volume, and a follower or a copy that has
+// the only data.
+
+// lostRig is overlapRig with a follower that has the data. New copies have those of the
+// primary.
+func lostRig(t *testing.T) (rig *promoteRig, leader, fol *postgres.Instance) {
+	t.Helper()
+	rig, _, leader, fol = overlapRig(t, false)
+	rig.store.SetLiveProgress(nil)
+	rig.onRestart = func(app string, rel *ct.Release) { rig.copies(app, rel) }
+	return rig, leader, fol
+}
+
+// copies gives a new follower the data of its primary.
+func (r *promoteRig) copies(app string, rel *ct.Release) {
+	if from := r.ctl.serving(rel.Env["FLYNN_POSTGRES_LEADER"]); from != "" && rel.Env["FLYNN_POSTGRES_ROLE"] == "follower" {
+		src, n := r.node(from), r.node(app)
+		r.mu.Lock()
+		n.system, n.replay = src.system, src.wal
+		r.mu.Unlock()
+	}
+}
+
+// losesItsData gives the instance app a new, empty volume.
+func (r *promoteRig) losesItsData(app string) {
+	n := r.node(app)
+	r.mu.Lock()
+	n.system, n.wal, n.replay = "-new", 100, 0
+	r.mu.Unlock()
+}
+
+func (r *promoteRig) upgrades(leader *postgres.Instance, opts postgres.UpgradeOptions) (*postgres.Task, error) {
+	r.t.Helper()
+	task, err := r.h.startUpgrade(leader.ID, opts)
+	if err != nil {
+		return nil, err
+	}
+	eventually(r.t, "the upgrade does not end", func() bool {
+		task, err = r.store.GetTask(task.ID)
+		return err != nil || task.Status == postgres.TaskDone || task.Status == postgres.TaskFailed
+	})
+	return task, err
+}
+
+func (r *promoteRig) keeps(what, id string) {
+	r.t.Helper()
+	if _, err := r.ctl.GetApp(id); err != nil {
+		r.t.Errorf("%s had the only copy of the data, and is deleted", what)
+	}
+}
+
+func TestNoUpgradeOfAPrimaryThatLostItsData(t *testing.T) {
+	for name, tc := range map[string]struct {
+		breaks func(r *promoteRig, leader, fol string)
+		want   string
+	}{
+		"an empty volume":            {func(r *promoteRig, leader, _ string) { r.losesItsData(leader) }, "empty volume"},
+		"an empty volume, far ahead": {func(r *promoteRig, leader, _ string) { r.losesItsData(leader); r.node(leader).wal = 90000 }, "empty volume"},
+		"an older volume":            {func(r *promoteRig, leader, _ string) { r.node(leader).wal = 4999 }, "lacks changes"},
+		"an unreadable primary":      {func(r *promoteRig, leader, _ string) { r.node(leader).unreadable = true }, "not known"},
+		"a primary in recovery":      {func(r *promoteRig, leader, _ string) { r.node(leader).recovery = true }, "in recovery"},
+		"an unreadable follower":     {func(r *promoteRig, _, fol string) { r.node(fol).unreadable = true }, "not known"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig, leader, fol := lostRig(t)
+			tc.breaks(rig, leader.App, fol.App)
+			before := len(rig.ctl.apps)
+			for _, opts := range []postgres.UpgradeOptions{rig.h.imageRefreshOptions(leader), rig.h.upgradeOptions(postgres.ModeLogical, "")} {
+				// Twice: the first try gives its lock back.
+				for range 2 {
+					task, err := rig.upgrades(leader, opts)
+					if err == nil || errors.Is(err, postgres.ErrUpgradeInProgress) || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "nothing was changed") {
+						t.Fatalf("%+v %v", task, err)
+					}
+				}
+			}
+			rig.keeps(fol.App, "id-"+fol.App)
+			if len(rig.ctl.apps) != before || rig.jobs(leader.App) != 1 {
+				t.Errorf("%d apps, before %d; ops %v", len(rig.ctl.apps), before, rig.ops)
+			}
+		})
+	}
+}
+
+// Maintenance says why it leaves the database alone.
+func TestMaintenanceKeepsAFollowerThatHasTheOnlyCopy(t *testing.T) {
+	rig, leader, fol := lostRig(t)
+	rig.ctl.releases[rig.ctl.current[leader.App]].ArtifactIDs = []string{"an older image"}
+	rig.losesItsData(leader.App)
+	done := rig.h.refreshIsolatedImagesOnly(map[string]struct{}{leader.App: {}})
+	swapWatches.Wait()
+	if said := strings.Join(done.Skipped(nil), "\n"); !strings.Contains(said, "pg:promote --force "+fol.App) {
+		t.Errorf("%q", said)
+	}
+	rig.keeps(fol.App, "id-"+fol.App)
+}
+
+// The user can do what the message says.
+func TestPromoteOfTheOnlyCopy(t *testing.T) {
+	for _, wal := range []int64{100, 90000} {
+		rig, leader, fol := lostRig(t)
+		rig.losesItsData(leader.App)
+		rig.node(leader.App).wal, rig.node(fol.App).severed = wal, true
+		if rec := rig.post("/databases/"+fol.ID+"/promote", `{"force":true}`); rec.Code != http.StatusOK {
+			t.Fatalf("%d: %d %s", wal, rec.Code, rec.Body)
+		}
+		if on := rig.shopOn(); on != fol.App {
+			t.Errorf("%d: the app uses %s", wal, on)
+		}
+	}
+}
+
+// These have nothing that the primary lacks.
+func TestUpgradeGoesThroughWithAFollowerThatIsWell(t *testing.T) {
+	for name, setup := range map[string]func(r *promoteRig, fol string){
+		"up to date": func(*promoteRig, string) {},
+		"lagging":    func(r *promoteRig, fol string) { n := r.node(fol); n.replay, n.severed = 10, true },
+		"has replayed nothing yet": func(r *promoteRig, fol string) {
+			n := r.node(fol)
+			n.replay, n.severed = 0, true
+		},
+		// Its base backup runs, and it cannot be read.
+		"still being made": func(r *promoteRig, fol string) {
+			r.node(fol).unreadable = true
+			r.h.jobs = func(app string) ([]*ct.Job, error) {
+				jobs, err := r.ctl.JobList(app)
+				if app == fol {
+					for _, j := range jobs {
+						j.State = ct.JobStateStarting
+					}
+				}
+				return jobs, err
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig, leader, fol := lostRig(t)
+			setup(rig, fol.App)
+			task, err := rig.upgrades(leader, rig.h.imageRefreshOptions(leader))
+			if err != nil || task.Status != postgres.TaskDone {
+				t.Fatalf("%+v %v; ops %v", task, err, rig.ops)
+			}
+			for _, old := range []string{leader.App, fol.App} {
+				if _, err := rig.ctl.GetApp("id-" + old); err == nil {
+					t.Errorf("the old %s stays", old)
+				}
+			}
+		})
+	}
+}
+
+// The primary loses its data while the upgrade runs. The copy was made after that.
+func TestAnUpgradeKeepsAFollowerThatHasTheOnlyCopy(t *testing.T) {
+	rig, leader, fol := lostRig(t)
+	once := true
+	rig.onRestart = func(app string, rel *ct.Release) {
+		if once && app != leader.App {
+			once = false
+			rig.losesItsData(leader.App)
+		}
+		rig.copies(app, rel)
+	}
+	task, err := rig.upgrades(leader, rig.h.imageRefreshOptions(leader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != postgres.TaskFailed || !strings.Contains(task.Error, "only copy") {
+		t.Errorf("%+v", task)
+	}
+	rig.keeps(fol.App, "id-"+fol.App)
+}
+
+// The copy of the upgrade is complete, and then the primary loses its data.
+func TestAnAbortedUpgradeKeepsTheOnlyCopy(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	var copied string
+	rig.onRestart = func(app string, rel *ct.Release) {
+		rig.copies(app, rel)
+		if copied == "" {
+			copied = app
+			rig.losesItsData(leader.App)
+		}
+	}
+	task, err := rig.upgrades(leader, rig.h.imageRefreshOptions(leader))
+	if err != nil || copied == "" {
+		t.Fatalf("%v, copy %q", err, copied)
+	}
+	if task.Status != postgres.TaskFailed || !strings.Contains(task.Error, "the copy "+copied+" is not deleted: "+copied+" stays, because it can have the only copy") {
+		t.Errorf("%+v", task)
+	}
+	rig.keeps(copied, copied)
+	if rig.jobs(leader.App) != 1 || rig.jobs(copied) != 1 {
+		t.Errorf("ops %v", rig.ops)
+	}
+
+	// Nothing uses the copy, and the reaper keeps it as long as the primary lacks its data.
+	long := time.Now().Add(-2 * orphanFollowerGrace)
+	rig.ctl.apps[copied].CreatedAt = &long
+	rig.h.reapOrphanInstances(nil)
+	rig.keeps(copied, copied)
+	rig.node(leader.App).unreadable = true
+	rig.h.reapOrphanInstances(nil)
+	rig.keeps(copied, copied)
+	*rig.node(leader.App) = pgNode{up: true, wal: 5000}
+	rig.h.reapOrphanInstances(nil)
+	if _, err := rig.ctl.GetApp(copied); err == nil {
+		t.Error("the copy stays although the primary has its data")
+	}
+}
+
+// A copy that did not get far has nothing to lose, whatever the primary says.
+func TestAnAbortedUpgradeDeletesAnUnfinishedCopy(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	rig.h.jobs = func(app string) ([]*ct.Job, error) {
+		if app == leader.App {
+			return rig.ctl.JobList(app)
+		}
+		return []*ct.Job{{State: ct.JobStateStarting}}, nil
+	}
+	var copied string
+	rig.onRestart = func(app string, _ *ct.Release) {
+		if copied == "" {
+			copied = app
+			rig.node(app).unreadable = true
+			rig.node(leader.App).unreadable = true
+		}
+	}
+	task, err := rig.upgrades(leader, rig.h.imageRefreshOptions(leader))
+	if err != nil || task.Status != postgres.TaskFailed {
+		t.Fatalf("%+v %v", task, err)
+	}
+	if _, err := rig.ctl.GetApp(copied); err == nil {
+		t.Errorf("%s stays", copied)
+	}
+}
+
+// The new primary loses its data before the old one is deleted.
+func TestAnUpgradeKeepsTheOldPrimaryWhenTheNewOneLostItsData(t *testing.T) {
+	for name, lose := range map[string]func(*promoteRig, string){
+		"an empty volume": (*promoteRig).losesItsData,
+		"an older volume": func(r *promoteRig, app string) { r.node(app).wal = 4000 },
+		"unreadable":      func(r *promoteRig, app string) { r.node(app).unreadable = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig, leader := upgradeRig(t)
+			opts := rig.h.imageRefreshOptions(leader)
+			after := opts.AfterPromote
+			opts.AfterPromote = func(res *postgres.PromoteResult) error {
+				now, err := rig.ctl.GetApp(res.Promoted.App)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lose(rig, rig.ctl.key(now.ID))
+				return after(res)
+			}
+			_, _, err := rig.runUpgrade(leader, opts)
+			if err == nil {
+				t.Error("no error")
+			}
+			rig.keeps(leader.App, "id-"+leader.App)
+		})
+	}
+}
+
+// A follower that left recovery is replaced, unless it has the only copy.
+func TestReplacementKeepsTheOnlyCopy(t *testing.T) {
+	for name, when := range map[string]string{"before": "before", "while the copy runs": "copy", "unreadable": "unreadable"} {
+		t.Run(name, func(t *testing.T) {
+			rig, ctl, leader, fol := brokenFollowerRig(t)
+			ctl.failDeploy = nil
+			rig.onRestart = func(app string, rel *ct.Release) {
+				rig.copies(app, rel)
+				if when == "copy" {
+					rig.losesItsData(leader.App)
+				}
+			}
+			switch when {
+			case "before":
+				rig.losesItsData(leader.App)
+			case "unreadable":
+				rig.node(leader.App).unreadable = true
+			}
+			err := rig.h.recreateFollower(nil, fol, leader)
+			if !errors.Is(err, errLastCopy) && !errors.Is(err, errDataUnknown) {
+				t.Errorf("%v", err)
+			}
+			if len(ctl.deleted) != 0 {
+				t.Errorf("deleted %v", ctl.deleted)
+			}
+			if want := map[string]int{"copy": 1}[when]; len(ctl.newApps()) != want {
+				t.Errorf("made %v", ctl.newApps())
+			}
+			if on := urlApp(ctl.resource("res-fol").Env); on != fol.App {
+				t.Errorf("the resource names %s", on)
+			}
+		})
+	}
+}
+
+// The API process died in the switch, and the watch undoes it.
+func TestAnUndoneUpgradeKeepsTheOnlyCopy(t *testing.T) {
+	for _, lost := range []bool{true, false} {
+		rig, leader := upgradeRig(t)
+		var copied string
+		opts := rig.h.imageRefreshOptions(leader)
+		sw := opts.Switch
+		opts.Switch = func(fol, leader *postgres.Instance) error {
+			copied = fol.App
+			_ = sw(fol, leader)
+			return postgres.ErrKeepCopy
+		}
+		rig.onRestart = func(app string, rel *ct.Release) {
+			rig.copies(app, rel)
+			if app != leader.App && rel.Env["FLYNN_POSTGRES_ROLE"] == "primary" {
+				rig.node(app).up = false // it never opens
+				rig.records.SetDown(true)
+			}
+		}
+		_, _, _ = rig.runUpgrade(leader, opts)
+		if len(rig.marked()) != 1 {
+			t.Fatalf("fixture: marked %v", rig.marked())
+		}
+		rig.records.SetDown(false)
+		rig.change(leader.App, func(rec *postgres.InstanceRecord) { rec.Open = false })
+		rig.onRestart = func(app string, rel *ct.Release) {
+			switch {
+			case app != leader.App:
+				n := rig.node(app)
+				n.system, n.replay = "", 5000
+			case lost:
+				rig.losesItsData(app)
+			}
+		}
+		rig.h.settleSwitches(newFailoverDowntime())
+		if now, err := rig.ctl.GetApp(leader.App); err != nil || now.ID != "id-"+leader.App || len(rig.marked()) != 0 {
+			t.Fatalf("fixture: not undone: %+v %v", now, err)
+		}
+		if _, err := rig.ctl.GetApp("id-" + copied); (err == nil) != lost {
+			t.Errorf("the primary lost its data: %v; the copy: %v", lost, err)
+		}
+	}
+}
+
+func TestOnlyTheNewestDataMakeARetiredPrimaryUseless(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(r *promoteRig, current string, old *ct.App)
+		want  bool
+	}{
+		"the same data":         {func(*promoteRig, string, *ct.App) {}, true},
+		"an empty volume":       {func(r *promoteRig, current string, _ *ct.App) { r.losesItsData(current) }, false},
+		"put aside before this": {func(_ *promoteRig, _ string, old *ct.App) { delete(old.Meta, dataMeta) }, true},
+	} {
+		rig, leader := upgradeRig(t)
+		if _, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, "")); err != nil {
+			t.Fatal(err)
+		}
+		current, _ := rig.ctl.GetApp(leader.App)
+		old := rig.ctl.apps[leader.App]
+		if old.Meta[dataMeta] == "" {
+			t.Errorf("%s: %v", name, old.Meta)
+		}
+		tc.setup(rig, strings.TrimPrefix(current.ID, "id-"), old)
+		old.Meta[pluginkit.MetaRetiredAt] = time.Now().Add(-pluginkit.RetiredGrace - time.Hour).Format(time.RFC3339)
+		rig.h.reapOrphanInstances(nil)
+		if _, err := rig.ctl.GetApp(old.ID); (err != nil) != tc.want {
+			t.Errorf("%s: deleted %v, want %v", name, err != nil, tc.want)
+		}
+	}
+}
+
+func TestReadDataNeedsAWholeAnswer(t *testing.T) {
+	orig := runSQL
+	defer func() { runSQL = orig }()
+	for _, out := range []string{"", "1|0|0", "|0|0|0", "1|0|x|0", "1|0|0|", "1|0|0|0|0"} {
+		runSQL = func(string, string) (string, error) { return out, nil }
+		if d, err := readData(&postgres.Instance{}); err == nil {
+			t.Errorf("%q is %+v", out, d)
+		}
+	}
+	runSQL = func(string, string) (string, error) { return "7723840906984800290|1|42|0\n", nil }
+	if d, err := readData(&postgres.Instance{}); err != nil || d != (serverData{"7723840906984800290", true, 42, 0}) {
+		t.Errorf("%+v %v", d, err)
+	}
+}

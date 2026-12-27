@@ -70,7 +70,7 @@ func upgradeAtReplacement(t *testing.T, auto bool) (rig *promoteRig, two *handle
 		if app == fol.App || rel.Env["FLYNN_POSTGRES_ROLE"] != "follower" {
 			return
 		}
-		rig.node(app).replay = 6000
+		rig.copies(app, rel)
 		if now, _ := rig.ctl.GetApp(leader.App); now != nil && now.ID != "id-"+leader.App {
 			once.Do(func() { copying <- app; <-done })
 		}
@@ -84,7 +84,6 @@ func upgradeAtReplacement(t *testing.T, auto bool) (rig *promoteRig, two *handle
 	case <-time.After(20 * time.Second):
 		t.Fatal("no replacement of the follower was started")
 	}
-	rig.node(fol.App).replay = 6000
 	return rig, two, leader, fol, nf, func() *postgres.Task {
 		close(done)
 		for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {

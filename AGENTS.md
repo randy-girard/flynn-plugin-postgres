@@ -34,7 +34,10 @@ and the replacement of a follower at the end of an upgrade, goes through `cmd/fl
 primary that is `Open` in its `InstanceRecord` (`record.go`, written by
 `cmd/flynn-postgres` before it registers); never delete the last copy; a new step
 must survive a crash (`TestOtherProcessSettlesACrashedSwitch` stops at each
-controller write). When the new primary stays and only the rest fails, the switch
+controller write). Before a step deletes an instance that no user asked to delete, or
+begins an upgrade, it compares the data (`lost_data.go`, NEW-223): `lostData` for a
+follower or a copy, `dropIf(h.refuseLastCopy)` when only its release names the primary.
+A server that cannot be read is an error (`errDataUnknown`) and no permission. When the new primary stays and only the rest fails, the switch
 stays stored for another try (`errUnfinished`); it must not keep a failover away.
 `cli.job_token` is true (NEW-88): `flynn pg:<task>` runs
 `/bin/flynn-postgres-api task ...` as a plugin CLI job with

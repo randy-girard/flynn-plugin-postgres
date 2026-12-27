@@ -108,7 +108,7 @@ func TestACopyHasTheLimitsOfItsLeader(t *testing.T) {
 		}},
 		"the copy that an upgrade puts there": {make: func(t *testing.T, rig *promoteRig, leader *postgres.Instance) {
 			rig.store.SetLiveProgress(nil) // a copy is complete when its job has started
-			rig.onRestart = func(app string, _ *ct.Release) { rig.node(app).replay = 6000 }
+			rig.onRestart = func(app string, rel *ct.Release) { rig.copies(app, rel) }
 			task, err := rig.h.startUpgrade(leader.ID, rig.h.upgradeOptions(postgres.ModeLogical, leader.Runtime))
 			must(t, err)
 			upgradeEnds(t, rig.store, task.ID)

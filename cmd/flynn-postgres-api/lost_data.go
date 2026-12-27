@@ -1,0 +1,289 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/randy-girard/flynn-plugin-postgres"
+	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
+)
+
+// A primary whose host was lost can come back on an empty volume. Its follower has the
+// only copy of the data then (NEW-223). So nothing deletes an instance that a user did not
+// ask to delete before this has compared the two.
+
+// sqlDataOf is the identifier of a server's data, whether it is in recovery, how far it has
+// replayed the WAL of its primary, and how far its own WAL is. Every role may read it.
+const sqlDataOf = `SELECT system_identifier, pg_is_in_recovery()::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0), CASE WHEN pg_is_in_recovery() THEN 0 ELSE pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') END FROM pg_control_system()`
+
+// serverData says which data a server has.
+type serverData struct {
+	// system is the identifier that initdb gave them. Every copy is a base backup and keeps
+	// it, also the copy of an upgrade. An empty volume gets another one.
+	system   string
+	recovery bool
+	// replayed and written are WAL positions.
+	replayed, written int64
+}
+
+func readData(inst *postgres.Instance) (d serverData, err error) {
+	out, err := runSQL(inst.MaintenanceURL(), sqlDataOf)
+	if err != nil {
+		return d, err
+	}
+	f := strings.Split(firstSQLLine(out), "|")
+	if len(f) != 4 || f[0] == "" {
+		return d, fmt.Errorf("unreadable answer %q", firstSQLLine(out))
+	}
+	d.system, d.recovery = f[0], f[1] == "1"
+	if d.replayed, err = strconv.ParseInt(f[2], 10, 64); err == nil {
+		d.written, err = strconv.ParseInt(f[3], 10, 64)
+	}
+	return d, err
+}
+
+// readPrimaryData is readData, and an error for a server that takes no writes.
+func readPrimaryData(primary *postgres.Instance) (serverData, error) {
+	d, err := readData(primary)
+	if err == nil && d.recovery {
+		err = errors.New("it is in recovery")
+	}
+	return d, err
+}
+
+// has tells whether a primary with the data d has all that was replayed from its data had.
+func (d serverData) has(had serverData) bool {
+	return d.system == had.system && d.written >= had.replayed
+}
+
+// errDataUnknown is the answer when one of the two servers cannot be read.
+var errDataUnknown = errors.New("it is not known whether the primary still has the data")
+
+// errLastCopy is the answer when old can have the only copy.
+var errLastCopy = errors.New("it can have the only copy of the data")
+
+// lostData is an error when old, a follower or another copy of primary, can have the only
+// copy of the data: those of primary began on another volume, or lack WAL that old has. When
+// one of the two cannot be read it is errDataUnknown: old stays, and the caller tries again
+// later. A copy that never served has nothing to lose.
+func (h *handler) lostData(primary, old *postgres.Instance) error {
+	if !h.live() {
+		return nil
+	}
+	// The follower first: what it has replayed, a primary that is well had before.
+	had, err := readData(old)
+	if err != nil {
+		if h.neverServed(old.App) {
+			return nil
+		}
+		return fmt.Errorf("%w, so %s stays: read %s: %w", errDataUnknown, old.App, old.App, err)
+	}
+	now, err := readPrimaryData(primary)
+	if err != nil {
+		return fmt.Errorf("%w, so %s stays: read %s: %w", errDataUnknown, old.App, primary.App, err)
+	}
+	if now.has(had) {
+		return nil
+	}
+	why := "began on another, empty volume"
+	if now.system == had.system {
+		why = "lacks changes that " + old.App + " has"
+	}
+	return fmt.Errorf("%s stays, because %w: primary %s %s. Compare the two. To use the copy, run pg:promote --force %s. To give it up, remove %s and add a new follower", old.App, errLastCopy, primary.App, why, old.App, old.App)
+}
+
+// neverServed is true for an instance whose first copy has not ended, or that is gone.
+func (h *handler) neverServed(app string) bool {
+	jobs, err := h.listAppJobs(app)
+	if err != nil {
+		return isNotFound(err)
+	}
+	if len(jobs) == 0 {
+		_, err := h.client.GetApp(app)
+		return isNotFound(err)
+	}
+	return pluginkit.NeverUp(jobs)
+}
+
+// Tests shorten them.
+var (
+	// lostDataWait is how long an upgrade that has replaced the primary waits for an answer
+	// of a follower, or of the new primary.
+	lostDataWait = time.Minute
+	// upgradeReadWait is how long the start of an upgrade waits for one. A request waits
+	// for it.
+	upgradeReadWait = 5 * time.Second
+)
+
+// lostDataSoon is lostData, and asks again for wait when a server does not answer.
+func (h *handler) lostDataSoon(primary, old *postgres.Instance, wait time.Duration) error {
+	return untilKnown(wait, func() error { return h.lostData(primary, old) })
+}
+
+func untilKnown(wait time.Duration, ask func() error) error {
+	for deadline := time.Now().Add(wait); ; time.Sleep(manualPoll) {
+		if err := ask(); !errors.Is(err, errDataUnknown) || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
+// refuseUpgradeOfLostData is an error when a follower of primary can have the only copy of
+// the data. An upgrade copies primary, and each follower from that copy.
+func (h *handler) refuseUpgradeOfLostData(primary *postgres.Instance) error {
+	names, err := h.refreshFollowers(primary)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		fol, err := h.store.Get(name)
+		if errors.Is(err, postgres.ErrNotFound) {
+			fol, err = h.liveInstance(name)
+		}
+		if isNotFound(err) {
+			continue
+		}
+		if err == nil {
+			err = h.lostDataSoon(primary, fol, upgradeReadWait)
+		}
+		if err != nil {
+			return fmt.Errorf("the upgrade of %s is refused, and nothing was changed: %w", primary.App, err)
+		}
+	}
+	return nil
+}
+
+// refuseLastCopy is lostData for a copy that is to go because nothing uses it: its release
+// names its primary.
+func (h *handler) refuseLastCopy(old *postgres.Instance) error {
+	inst, err := h.liveInstance(old.App)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w, so %s stays: %w", errDataUnknown, old.App, err)
+	}
+	if h.neverServed(inst.App) {
+		return nil
+	}
+	primary, err := h.liveInstance(inst.LeaderID)
+	// A promote put a deposed primary aside. It names the one that has its data now.
+	for range 8 {
+		if err != nil || primary.Role != postgres.RoleDeposed || primary.LeaderID == "" || primary.LeaderID == primary.App {
+			break
+		}
+		primary, err = h.liveInstance(primary.LeaderID)
+	}
+	if err != nil {
+		return fmt.Errorf("%w, so %s stays: read its primary %s: %w", errDataUnknown, inst.App, inst.LeaderID, err)
+	}
+	return h.lostData(primary, inst)
+}
+
+// otherData is true when the data of both servers can be read and began on different volumes.
+// Their positions cannot be compared then.
+func otherData(a, b *postgres.Instance) bool {
+	of, err := readData(a)
+	if err != nil {
+		return false
+	}
+	have, err := readData(b)
+	return err == nil && of.system != have.system
+}
+
+// keepOrphan is an error when the reaper may not delete the follower app, which nothing uses.
+// Its primary runs, or a user destroyed it.
+func (h *handler) keepOrphan(app string) error {
+	err := h.refuseLastCopy(&postgres.Instance{App: app})
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		h.logFailover("an instance that nothing uses is not deleted", "app", app, "reason", err)
+	}
+	return err
+}
+
+// upgradeGuard keeps what an upgrade would delete as long as it can be the last copy.
+type upgradeGuard struct {
+	h *handler
+	// next is the new primary, previous the ID of the old one, and data what the old one
+	// had when it was stopped.
+	next     *postgres.Instance
+	previous string
+	data     serverData
+}
+
+// dataMeta is on the app of a primary that an upgrade put aside: the identifier of its data.
+// Nobody can ask it any more, because it is stopped.
+const dataMeta = "flynn-postgres-data"
+
+// switchOver is upgradeSwitch. The primary can have lost its data since the copy was made:
+// then it is not put aside, and drop keeps the copy.
+func (g *upgradeGuard) switchOver(fol, leader *postgres.Instance) error {
+	h := g.h
+	if !h.live() {
+		return h.upgradeSwitch(fol, leader)
+	}
+	if err := h.lostData(leader, fol); err != nil {
+		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: %w", leader.App, err)
+	}
+	data, err := readPrimaryData(leader)
+	if err != nil {
+		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: read it: %w", leader.App, err)
+	}
+	if err := h.upgradeSwitch(fol, leader); err != nil {
+		return err
+	}
+	data.replayed = data.written
+	g.next, g.previous, g.data = fol, leader.ID, data
+	if err := h.noteData(leader.App, data.system); err != nil {
+		h.logSwitch("the retired primary is not marked with the identifier of its data", "app", leader.App, "err", err)
+	}
+	return nil
+}
+
+func (h *handler) noteData(name, system string) error {
+	app, err := h.client.GetApp(name)
+	if err != nil {
+		return err
+	}
+	next := *app
+	next.Meta = cloneEnv(app.Meta)
+	next.Meta[dataMeta] = system
+	return h.client.UpdateAppMeta(&next)
+}
+
+// drop deletes the old primary, or a copy that did not get to its place.
+func (g *upgradeGuard) drop(inst *postgres.Instance) error {
+	return g.h.dropIf(func(inst *postgres.Instance) error {
+		return untilKnown(lostDataWait, func() error {
+			if g.previous == "" || inst.ID != g.previous {
+				return g.h.refuseLastCopy(inst)
+			}
+			now, err := readPrimaryData(g.next)
+			if err != nil {
+				return fmt.Errorf("%w, so %s stays: read %s: %w", errDataUnknown, inst.App, g.next.App, err)
+			}
+			if !now.has(g.data) {
+				return fmt.Errorf("%s stays, because %w: the new primary %s lost what it had at the switch", inst.App, errLastCopy, g.next.App)
+			}
+			return nil
+		})
+	})(inst)
+}
+
+// hasDataOf tells whether primary still has the data of retired, which an upgrade put aside.
+// One that an older plugin put aside does not say which it has.
+func hasDataOf(primary *postgres.Instance, retired *ct.App) (bool, error) {
+	want := retired.Meta[dataMeta]
+	if want == "" {
+		return true, nil
+	}
+	now, err := readPrimaryData(primary)
+	return err == nil && now.system == want, err
+}
