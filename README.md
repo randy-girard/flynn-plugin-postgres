@@ -949,6 +949,11 @@ routes still need the plugin key. See Flynn's [plugin docs](https://github.com/r
 
 ### Running maintenance
 
+Run it after each update of the plugin. An instance keeps its old image until then, so a
+fix in the image, also one for security, does not reach it before. Images from before
+December 2026 can show a password of the instance in the arguments of a process on its host. Maintenance does not change the passwords of an instance. To replace
+them, make a new resource and copy the data into it.
+
 `flynn pg:maintenance [--all] [<instances>]` upgrades the resources attached
 to the current app (with one, the name is optional) and `flynn-host
 pg:maintenance <name>|<list>|--all` any resource on the cluster. Both run
