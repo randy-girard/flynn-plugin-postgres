@@ -82,7 +82,7 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 		}
 		var noted bool
 		if had, noted = h.copyNote(old.App); !noted {
-			return fmt.Errorf("%w, so %s stays: read %s: %w. Start it again. Or, when %s has all the data, remove %s on the Followers page of the dashboard", errDataUnknown, old.App, old.App, err, primary.App, old.App)
+			return fmt.Errorf("%w, so %s stays: read %s: %w. Start it again, or remove it when %s has all the data. When it is no resource of an app, a cluster admin can do that: flynn -a %s apps:destroy", errDataUnknown, old.App, old.App, err, primary.App, old.App)
 		}
 	}
 	now, err := readPrimaryData(primary)

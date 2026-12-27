@@ -587,15 +587,12 @@ func TestADeadCopyDoesNotBlockTheNextUpgrade(t *testing.T) {
 	if err := rig.h.keepOrphan(copied); !errors.Is(err, errDataUnknown) {
 		t.Errorf("after another release: %v", err)
 	}
-	// The refusal says what the user can do, and that works.
-	if err := rig.h.refuseUpgradeOfLostData(leader); err == nil || !strings.Contains(err.Error(), "remove "+copied+" on the Followers page") {
+	// The refusal says what can be done.
+	if err := rig.h.refuseUpgradeOfLostData(leader); err == nil || !strings.Contains(err.Error(), "flynn -a "+copied+" apps:destroy") {
 		t.Errorf("the next upgrade: %v", err)
 	}
-	if err := rig.h.removeFollower(copied); err != nil {
+	if _, err := rig.ctl.DeleteApp(copied); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := rig.ctl.GetApp(copied); !isNotFound(err) {
-		t.Errorf("the removed copy: %v", err)
 	}
 	if err := rig.h.refuseUpgradeOfLostData(leader); err != nil {
 		t.Errorf("the upgrade after that: %v", err)

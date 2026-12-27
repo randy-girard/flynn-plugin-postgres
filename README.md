@@ -466,8 +466,8 @@ copy had just before the switch. So when the new image crashes, the copy is dele
 primary still has that data, and the next upgrade is not refused. The note counts only for
 the first release of the copy. A copy without a note that counts, for example one that an
 older plugin made or one that got another primary, stays while it cannot be read. When the
-primary has all the data, an admin of the app that owns the database can remove the copy on
-the **Followers** page of the dashboard.
+primary has all the data, a cluster admin can remove the copy with
+`flynn -a <copy> apps:destroy`. It is no resource, so nobody else can.
 
 The plugin asks again before it deletes an instance that no user asked to delete: a follower
 that it replaces, the copy of an upgrade that failed, an unused copy, and the old primary of
@@ -801,8 +801,8 @@ A primary on an older image is replaced by a new follower, also when one of its
 other followers is on the current image already. When an earlier run left such a
 new follower behind, the answer names it, and no other one is made. The plugin
 removes it 30 minutes after it was made, unless something uses it or it can have the only
-copy of the data. Run maintenance again then. When it stays and its data are not needed,
-remove it on the **Followers** page of the dashboard.
+copy of the data. Run maintenance again then. When it stays and its data are not needed, a
+cluster admin can remove it with `flynn -a <copy> apps:destroy`.
 
 A follower is stopped and started again on the new image. When the controller does
 not start it there, it runs on its old image again and the answer says why. When the

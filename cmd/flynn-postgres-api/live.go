@@ -1007,7 +1007,7 @@ func (h *handler) startImageSwap(inst *postgres.Instance, opts postgres.UpgradeO
 		return err
 	}
 	if left != "" {
-		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it or it can have the only copy of the data. Then try again. When it stays and its data are not needed, remove it on the Followers page of the dashboard", left, int(orphanFollowerGrace.Minutes()))
+		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it or it can have the only copy of the data. Then try again. When it stays and its data are not needed, a cluster admin can remove it: flynn -a %s apps:destroy", left, int(orphanFollowerGrace.Minutes()), left)
 	}
 	claimed := false
 	if err := h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }); err != nil {
