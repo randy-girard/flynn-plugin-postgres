@@ -139,6 +139,9 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive, owner str
 	if err := os.WriteFile(listPath, []byte(postgres.RestoreTOCList(toc.String(), exts)), 0600); err != nil {
 		return err
 	}
+	if owner != "" {
+		renamePublic(ctx, connURL, database, exts)
+	}
 	var missing []string
 	for _, ext := range exts {
 		var args []string
@@ -159,8 +162,8 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive, owner str
 	}
 	var wrong []string
 	for _, ext := range elsewhere {
-		// Every database has pg_stat_statements from the administrator, so the source
-		// cannot be changed. The load fails if a view needs it where it was.
+		// The source cannot be changed for pg_stat_statements. The load fails if a view
+		// needs it where it was.
 		if owner == "" || ext.name == "pg_stat_statements" {
 			missing = append(missing, ext.where)
 		} else {
@@ -207,6 +210,22 @@ func restoreFile(ctx context.Context, connURL, database, dir, archive, owner str
 }
 
 const extensionSchemasSQL = `SELECT unnest(ARRAY[e.extname, n.nspname]) FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace`
+
+// renamePublic does to an empty database what the app did to the source: only a new name
+// for the schema public takes pg_stat_statements, which belongs to the administrator, to
+// another schema. If the server refuses it, movedExtensions finds the extension.
+func renamePublic(ctx context.Context, connURL, database string, exts []postgres.DumpExtension) {
+	for _, ext := range exts {
+		if ext.Name != "pg_stat_statements" || ext.Schema == "public" {
+			continue
+		}
+		// One argument is one transaction.
+		cmd, err := postgres.PsqlStatement(connURL, database, "-c", `ALTER SCHEMA public RENAME TO "`+strings.ReplaceAll(ext.Schema, `"`, `""`)+`"; CREATE SCHEMA public`)
+		if err == nil {
+			runPG(ctx, cmd, nil, io.Discard)
+		}
+	}
+}
 
 type movedExtension struct{ name, where string }
 

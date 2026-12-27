@@ -460,14 +460,30 @@ func TestServerCopyOfARenamedPublicSchema(t *testing.T) {
 	rename := []string{"CREATE TABLE old (id int)", "ALTER SCHEMA public RENAME TO legacy", "CREATE SCHEMA public", "CREATE TABLE new (id int)"}
 	pgtest.Exec(t, src, "CREATE DATABASE other")
 	pgtest.Exec(t, inDatabase(src, "other"), rename...)
+	pgtest.Exec(t, inDatabase(src, "other"), "CREATE VIEW slow AS SELECT queryid FROM legacy.pg_stat_statements", "CREATE VIEW pg_stat_statements AS SELECT 'own' AS whose")
 	logged := logAppCopy(t)
 	if err := copyResource(t, src, dst); err != nil {
 		t.Fatal(err)
 	}
-	if got := pgtest.Exec(t, inDatabase(dst, "other"), "SELECT count(*) FROM legacy.old, public.new"); got != "0" {
+	if got := pgtest.Exec(t, inDatabase(dst, "other"), "SELECT count(*), (SELECT whose FROM public.pg_stat_statements), to_regclass('public.slow'), has_schema_privilege('pg_monitor', 'legacy', 'USAGE') FROM legacy.old, public.new"); got != "0|own|slow|t" {
 		t.Error(got)
 	}
-	if got := logged.String(); !strings.Contains(got, "WARNING: other: the extension pg_stat_statements ") || strings.Count(got, "WARNING: ") != 1 {
+	if got := logged.String(); got != "" {
+		t.Errorf("warnings: %q", got)
+	}
+
+	// The schema cannot be renamed there.
+	pgtest.Exec(t, inDatabase(src, "other"), "DROP VIEW slow, pg_stat_statements")
+	var b bytes.Buffer
+	if err := (&appDump{}).DumpDatabase(context.Background(), src, "other", &b); err != nil {
+		t.Fatal(err)
+	}
+	dst2 := dstServer.Resource("dst2")
+	pgtest.Exec(t, dst2, "CREATE SCHEMA legacy")
+	if err := (&appDump{}).RestoreDatabase(context.Background(), dst2, "db_dst2", &b); err != nil {
+		t.Fatal(err)
+	}
+	if got := logged.String(); !strings.Contains(got, "WARNING: db_dst2: the extension pg_stat_statements is in the schema public here") || strings.Count(got, "WARNING: ") != 1 {
 		t.Errorf("warnings: %q", got)
 	}
 
