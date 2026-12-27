@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -208,6 +209,38 @@ func (c *cutFollowers) see(app string, replayed int64, now time.Time) time.Durat
 	return now.Sub(cut.since)
 }
 
+// copiesMeta is on the app of a follower that replaced one: how many copies in a row were made
+// for it, and when it got its place. Each one can be cut off too, and a copy reads the whole
+// primary.
+const copiesMeta = "flynn-postgres-copies"
+
+const (
+	// copyWaitMax is the longest time between two of them, and copiesOver how long the last
+	// one has to stay for the count to start anew.
+	copyWaitMax = 6 * time.Hour
+	copiesOver  = 24 * time.Hour
+)
+
+func copiesOf(app *ct.App) (n int, last time.Time) {
+	if app != nil {
+		count, at, _ := strings.Cut(app.Meta[copiesMeta], " ")
+		if t, err := time.Parse(time.RFC3339, at); err == nil {
+			n, _ = strconv.Atoi(count)
+			return max(n, 0), t
+		}
+	}
+	return 0, last
+}
+
+// nextCopy is when a follower that is cut off may be replaced.
+func nextCopy(app *ct.App) time.Time {
+	n, last := copiesOf(app)
+	if n == 0 {
+		return last
+	}
+	return last.Add(min(followerCutOff<<min(n, 10), copyWaitMax))
+}
+
 // Waits between two tries to replace the same follower. A try copies the whole
 // database, or deploys a tenant app that failed to deploy before.
 const (
@@ -330,7 +363,7 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 	}
 	if err == nil {
 		// It goes on, and keeps its release.
-		if err := h.dropNote(nf); err != nil {
+		if err := h.takePlace(nf, old); err != nil {
 			return err // The next try goes on from here too.
 		}
 		if err := check(); err != nil {
@@ -636,6 +669,9 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead boo
 			return
 		}
 		if h.cut.see(fol.App, has.replayed, h.now()) < followerCutOff {
+			return
+		}
+		if app, err := h.client.GetApp(fol.App); err != nil || h.now().Before(nextCopy(app)) {
 			return
 		}
 	}

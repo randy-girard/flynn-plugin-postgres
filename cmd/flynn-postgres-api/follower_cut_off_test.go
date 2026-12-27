@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -161,5 +162,52 @@ func TestAFollowerThatReplaysItsOwnWALStays(t *testing.T) {
 	r.watch(followerCutOff + 2*autoFailoverTick)
 	if len(r.ctl.created) != 1 {
 		t.Errorf("created %v, want one replacement", r.ctl.created)
+	}
+}
+
+// Each new follower is cut off too, for example because the primary writes more than it keeps
+// while one restarts. Each copy reads the whole primary, so they get rarer. The new follower
+// is another app.
+func TestCopiesOfAFollowerGetRarer(t *testing.T) {
+	r := newCutOffRig(t)
+	start := r.now
+	var at []time.Duration
+	look := func(d time.Duration, cut bool) {
+		for end := r.now.Add(d); r.now.Before(end); r.now = r.now.Add(time.Minute) {
+			n := len(r.ctl.created)
+			r.h.replaceBrokenFollowers()
+			if len(r.ctl.created) > n {
+				at = append(at, r.now.Sub(start))
+				r.node(r.ctl.created[n]).severed = cut
+			}
+		}
+	}
+	look(24*time.Hour, true)
+	var want []time.Duration
+	for _, m := range []time.Duration{10, 30, 70, 150, 310, 630, 990, 1350} {
+		want = append(want, m*time.Minute)
+	}
+	if !slices.Equal(at, want) {
+		t.Fatalf("copies at %v, want %v", at, want)
+	}
+	last := r.node(r.ctl.created[len(want)-1])
+	last.severed = false
+	look(24*time.Hour, false)
+	last.severed = true
+	start, at = r.now, nil
+	look(time.Hour, true)
+	if !slices.Equal(at, []time.Duration{10 * time.Minute, 30 * time.Minute}) {
+		t.Errorf("after a day that was well: copies at %v", at)
+	}
+}
+
+// While the controller does not say how many copies there were, no other one is made.
+func TestTheCountOfTheCopiesIsNotLost(t *testing.T) {
+	r := newCutOffRig(t)
+	r.h.client = &noFollowerCtl{r.ctl, r.fol.App}
+	r.watch(2 * followerCutOff)
+	r.stays("no answer of the controller")
+	if err := r.h.takePlace(r.leader, r.fol); err == nil {
+		t.Error("the copy gets its place without a count")
 	}
 }

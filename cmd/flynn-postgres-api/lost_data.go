@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -181,8 +182,8 @@ func (h *handler) noteAgainLocked(inst *postgres.Instance) {
 	}
 }
 
-// dropNote removes the note of nf, which is to have the place of another instance.
-func (h *handler) dropNote(nf *postgres.Instance) error {
+// takePlace removes the note of nf, which is to have the place of old, and counts the copy.
+func (h *handler) takePlace(nf, old *postgres.Instance) error {
 	if !h.live() {
 		return nil
 	}
@@ -191,7 +192,18 @@ func (h *handler) dropNote(nf *postgres.Instance) error {
 		return err
 	}
 	defer release()
-	return h.setAppMeta(nf.App, copyMeta, "")
+	was, err := h.client.GetApp(old.App)
+	if err != nil && !isNotFound(err) {
+		return err
+	}
+	n, last := copiesOf(was)
+	if h.now().Sub(last) > copiesOver {
+		n = 0
+	}
+	return h.setAppMetas(nf.App, map[string]string{
+		copyMeta:   "",
+		copiesMeta: fmt.Sprintf("%d %s", n+1, h.now().UTC().Format(time.RFC3339)),
+	})
 }
 
 // neverServed is true for an instance whose first copy has not ended, or that is gone.
@@ -360,6 +372,10 @@ func (g *upgradeGuard) switchOver(fol, leader *postgres.Instance) error {
 }
 
 func (h *handler) setAppMeta(name, key, value string) error {
+	return h.setAppMetas(name, map[string]string{key: value})
+}
+
+func (h *handler) setAppMetas(name string, metas map[string]string) error {
 	if h.client == nil {
 		return nil
 	}
@@ -369,7 +385,7 @@ func (h *handler) setAppMeta(name, key, value string) error {
 	}
 	next := *app
 	next.Meta = cloneEnv(app.Meta)
-	next.Meta[key] = value
+	maps.Copy(next.Meta, metas)
 	return h.client.UpdateAppMeta(&next)
 }
 
