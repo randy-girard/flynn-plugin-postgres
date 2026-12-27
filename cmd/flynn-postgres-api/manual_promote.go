@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -275,11 +277,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	}
 	res, err := record(fol.ID)
 	if err == nil {
-		if sw.onlyCopy {
-			res.Warning = fmt.Sprintf("%s had data that %s lacked, and the restart of the promote can have destroyed a part of them. Compare it with the dump that you made before", fol.App, leader.App)
-		} else if sw.ahead != nil {
-			res.Warning = fmt.Sprintf("%s did not follow %s, so it can lack what was written since %s was promoted. %s is stopped, and its volume keeps that", fol.App, leader.App, leader.App, leader.App)
-		}
+		res.Warning = h.missing(sw)
 		h.emitPromoted(res, opts)
 		opts.Note = sw.note
 		err = h.recordPromotion(res, opts)
@@ -296,6 +294,37 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		return res, err
 	}
 	return res, errors.Join(err, instanceAdoption().Done(h.client, leader.App))
+}
+
+// missing is what the user has to know about the data that the new primary can lack, "" when it
+// has every write.
+func (h *handler) missing(sw *dbSwitch) string {
+	fol, leader := sw.fol.App, sw.leader.App
+	var said []string
+	switch {
+	case sw.onlyCopy:
+		said = append(said, fmt.Sprintf("%s had data that %s lacked, and the restart of the promote can have destroyed a part of them. Compare it with the dump that you made before", fol, leader))
+	case sw.ahead != nil:
+		said = append(said, fmt.Sprintf("%s did not follow %s, so it can lack what was written since %s was promoted. %s is stopped, and its volume keeps that", fol, leader, leader, leader))
+	case sw.unproved:
+		said = append(said, fmt.Sprintf("Nothing shows that %s has every write, so it can lack the last ones of %s. %s is stopped, and its volume keeps them", fol, leader, leader))
+	}
+	for _, key := range slices.Sorted(maps.Keys(sw.note)) {
+		app, ok := strings.CutPrefix(key, noteHadMorePrefix)
+		if !ok {
+			continue
+		}
+		had := "had received more than " + fol
+		if strings.HasSuffix(sw.note[key], " 0") {
+			had = "did not answer, so it can have received more than " + fol
+		}
+		other := h.store.Known(app)
+		if other == nil {
+			other = &postgres.Instance{App: app}
+		}
+		said = append(said, fmt.Sprintf("The follower %s %s. After %d minutes a new copy of the data replaces it. To use its data instead, run %s before that", app, had, int(followerCutOff.Minutes()), forcedPromote(other)))
+	}
+	return strings.Join(said, ". ")
 }
 
 // runSwitch makes sw.fol a primary under its own name. kept is the error of a

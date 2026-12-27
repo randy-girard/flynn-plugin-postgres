@@ -225,7 +225,9 @@ replaced it, whichever is destroyed first; see
 `--force` goes on without the proof of steps 1 and 2: writes the follower has
 not received are lost, and the plugin logs that. It is for a primary that is
 gone or hangs. A primary that answers is still read first, and a follower that
-is behind it is refused.
+is behind it is refused. A primary with no free connection counts as one that does
+not answer. The command ends with a `WARNING` when nothing shows that the new primary has
+every write, and when another follower had more; the JSON result has it in `Warning`.
 
 The plugin promotes the replica of the availability `system` itself, and `pg:promote` is
 refused for it. When its primary is lost for good and the plugin does not promote it, for

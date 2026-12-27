@@ -73,3 +73,42 @@ func TestAForcedPromoteOfThePlatformsReplica(t *testing.T) {
 		}
 	}
 }
+
+// The answer of a forced promote said nothing when the new primary could lack writes, or when
+// another follower had more. Only the log of the plugin did.
+func TestAForcedPromoteSaysWhatCanBeMissing(t *testing.T) {
+	for _, severed := range []bool{false, true} {
+		o := platformOutage(t)
+		o.node(o.leader.App).full = true // it runs, and every connection is in use
+		o.node(o.fol.App).severed = severed
+		res, err := o.h.promoteFollower(o.fol.ID, promoteOptions{Force: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(res.Warning, "Nothing shows that "+o.fol.App+" has every write") && strings.Contains(res.Warning, o.leader.App+" is stopped"); got != severed || !severed && res.Warning != "" {
+			t.Errorf("behind %v: warning %q", severed, res.Warning)
+		}
+	}
+	for _, more := range []int64{4000, 9000} {
+		o := platformOutage(t)
+		user := o.addFollower(o.leader, false)
+		o.ctl.apps[user.App].Meta = map[string]string{"flynn-system-app": "true"}
+		o.node(user.App).replay = more // the promoted one is at 5000
+		o.ticks(o.h, true, 3*autoFailoverTick)
+		o.kill()
+		o.ticks(o.h, true, 3*autoFailoverGrace)
+		res, err := o.h.promoteFollower(o.fol.ID, promoteOptions{Force: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.PreviousLeader == nil {
+			t.Fatal("not the state to test: the watch promoted it")
+		}
+		if !strings.Contains(res.Warning, o.fol.App+" has every write, so it can lack") {
+			t.Errorf("the primary is gone: warning %q", res.Warning)
+		}
+		if got := strings.Contains(res.Warning, user.App+" had received more") && strings.Contains(res.Warning, "pg:promote --force "+user.App); got != (more == 9000) {
+			t.Errorf("a follower at %d: warning %q", more, res.Warning)
+		}
+	}
+}

@@ -119,8 +119,8 @@ type dbSwitch struct {
 	// whether nobody else has those of fol, and stopped whether it does not run.
 	ahead             error
 	onlyCopy, stopped bool
-	// force goes on without the proof that fol has every write.
-	force bool
+	// force goes on without the proof that fol has every write, and unproved is whether it did.
+	force, unproved bool
 	// crashing are the jobs of a leader in a crash loop from right before it was
 	// stopped.
 	crashing []*ct.Job
@@ -693,6 +693,8 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 			sw.target, sw.haveTarget = end+1, true
 		} else if !sw.force {
 			return err
+		} else {
+			sw.unproved = true
 		}
 	} else if sw.crashing != nil {
 		end, err := h.crashTarget(sw)
@@ -719,6 +721,7 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 	if sw.applied, lacks = h.waitApplied(sw.fol, 0, false); lacks != nil {
 		return lacks
 	}
+	sw.unproved = true
 	h.logSwitch("FORCED PROMOTE: the follower lacks writes of the primary, they are lost", "primary", sw.leader.App, "follower", sw.fol.App, "err", err)
 	return nil
 }
