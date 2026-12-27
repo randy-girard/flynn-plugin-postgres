@@ -873,9 +873,11 @@ commands of `flynn pg`.
 - The main database of a new instance has the extensions `pgcrypto` and `uuid-ossp` in
   `public`, and an app can neither move nor drop them there. The export fails when that
   database has one of them in another schema, or a function of its own in `public` with
-  the name and arguments of one of theirs. If the app renamed the schema `public`, give
-  it that name again. If the app made the extension itself, change what uses it, then
-  drop it and create it in `public`. Give a function of its own another name.
+  the name and arguments of one of theirs. If the app renamed the schema `public`,
+  rename or drop the one that it made in its place, then give the old one its name
+  back (`ALTER SCHEMA ... RENAME TO public`). If the app made the extension itself,
+  change what uses it, then drop it and create it in `public`. Give a function of its
+  own another name.
 - A database keeps its encoding, collation and settings (`ALTER DATABASE ... SET`).
   The main database of a new instance exists before the import, so it keeps the
   collation that it has: the import warns when the source had another one, and

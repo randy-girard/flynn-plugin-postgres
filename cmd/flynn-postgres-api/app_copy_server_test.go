@@ -471,10 +471,16 @@ func TestServerCopyOfARenamedPublicSchema(t *testing.T) {
 		t.Errorf("warnings: %q", got)
 	}
 
-	pgtest.Exec(t, src, rename...)
+	pgtest.Exec(t, src, rename[:2]...)
+	const first, back = "rename or drop the schema public that is there now", "(ALTER SCHEMA legacy RENAME TO public)"
 	err := runAppCopy(context.Background(), "export", src, nil, io.Discard)
-	if err == nil || strings.Count(err.Error(), "ALTER SCHEMA legacy RENAME TO public") != 2 || strings.Contains(err.Error(), "CREATE EXTENSION") || strings.Contains(err.Error(), "pg_stat_statements") {
+	if err == nil || strings.Count(err.Error(), back) != 2 || strings.Contains(err.Error(), first) || strings.Contains(err.Error(), "CREATE EXTENSION") || strings.Contains(err.Error(), "pg_stat_statements") {
 		t.Errorf("a renamed schema: %v", err)
+	}
+	pgtest.Exec(t, src, rename[2:]...)
+	err = runAppCopy(context.Background(), "export", src, nil, io.Discard)
+	if err == nil || strings.Count(err.Error(), back) != 2 || strings.Count(err.Error(), first) != 2 {
+		t.Errorf("a renamed schema and a new one: %v", err)
 	}
 	pgtest.Exec(t, src, "ALTER SCHEMA public RENAME TO app", "ALTER SCHEMA legacy RENAME TO public")
 	if err := runAppCopy(context.Background(), "export", src, nil, io.Discard); err != nil {
@@ -484,19 +490,46 @@ func TestServerCopyOfARenamedPublicSchema(t *testing.T) {
 
 // The login can give a database to another role, and has its own privileges there.
 func TestServerCopyOfADatabaseOfAnotherRole(t *testing.T) {
-	s, dstServer := startServer(t), startServer(t)
-	src, dst := s.Resource("src"), dstServer.Resource("dst")
-	pgtest.Exec(t, src, "CREATE ROLE team", "GRANT team TO app_src", "CREATE DATABASE other")
-	pgtest.Exec(t, inDatabase(src, "other"), "CREATE TABLE audit (id int)", "REVOKE UPDATE ON audit FROM current_user",
-		"ALTER ROLE app_src IN DATABASE other SET work_mem TO '9MB'", "ALTER ROLE team IN DATABASE other SET work_mem TO '7MB'", "ALTER DATABASE other OWNER TO team")
-	logged := logAppCopy(t)
-	if err := copyResource(t, src, dst); err != nil {
-		t.Fatal(err)
-	}
-	if got := pgtest.Exec(t, inDatabase(dst, "other"), "SELECT has_table_privilege('audit', 'UPDATE'), has_table_privilege('audit', 'INSERT'), current_setting('work_mem')"); got != "f|t|9MB" {
-		t.Errorf("privileges and setting: %s", got)
-	}
-	if got := logged.String(); !strings.Contains(got, "the settings of the users team for") || strings.Contains(got, "app_src") {
-		t.Errorf("warnings: %q", got)
+	for _, given := range []string{"db_src", "other"} {
+		s, dstServer := startServer(t), startServer(t)
+		src, dst := s.Resource("src"), dstServer.Resource("dst")
+		pgtest.Exec(t, src, "CREATE ROLE team", "GRANT team TO app_src", "CREATE DATABASE other")
+		for _, db := range []string{"db_src", "other"} {
+			pgtest.Exec(t, inDatabase(src, db), "CREATE TABLE audit (id int)", "REVOKE UPDATE ON audit FROM current_user",
+				"ALTER ROLE app_src IN DATABASE "+db+" SET work_mem TO '9MB'", "ALTER ROLE team IN DATABASE "+db+" SET work_mem TO '7MB'")
+		}
+		pgtest.Exec(t, src, "ALTER DATABASE "+given+" OWNER TO team")
+		logged := logAppCopy(t)
+		if err := copyResource(t, src, dst); err != nil {
+			t.Fatal(err)
+		}
+		for _, db := range []string{"db_dst", "other"} {
+			if got := pgtest.Exec(t, inDatabase(dst, db), "SELECT has_table_privilege('audit', 'UPDATE'), has_table_privilege('audit', 'INSERT'), current_setting('work_mem')"); got != "f|t|9MB" {
+				t.Errorf("%s of team: privileges and setting in %s: %s", given, db, got)
+			}
+		}
+		if got := logged.String(); strings.Count(got, "the settings of the users team for") != 2 || strings.Contains(got, "app_src") {
+			t.Errorf("%s of team: warnings: %q", given, got)
+		}
+		if given == "db_src" {
+			continue
+		}
+
+		// An export of an older plugin does not have the login: it is the owner of the
+		// main database, which comes first.
+		old, dst2 := &appDump{}, dstServer.Resource("dst2")
+		dstServer.Admin("postgres", "DROP DATABASE other")
+		for _, db := range [][2]string{{"db_src", "db_dst2"}, {"other", "other"}} {
+			var b bytes.Buffer
+			if err := old.DumpDatabase(context.Background(), src, db[0], &b); err != nil {
+				t.Fatal(err)
+			}
+			if err := old.RestoreDatabase(context.Background(), dst2, db[1], &b); err != nil {
+				t.Fatal(err)
+			}
+			if got := pgtest.Exec(t, inDatabase(dst2, db[1]), "SELECT has_table_privilege('audit', 'UPDATE'), current_setting('work_mem')"); got != "f|9MB" {
+				t.Errorf("an older export: privileges and setting in %s: %s", db[1], got)
+			}
+		}
 	}
 }

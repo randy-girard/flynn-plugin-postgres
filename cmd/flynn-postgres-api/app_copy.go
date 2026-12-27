@@ -71,7 +71,8 @@ ORDER BY 1`
 // No other database has them at first.
 const notInMainSQL = `SELECT format('the extension %s in the schema %s, and a new resource has it in public. ', e.extname, n.nspname) || CASE WHEN pg_has_role(e.extowner, 'USAGE')
 	THEN format('Change what uses it, then drop it and create it there (CREATE EXTENSION %I SCHEMA public)', e.extname)
-	ELSE format('It belongs to the administrator and cannot be dropped, so give the schema its name back (ALTER SCHEMA %I RENAME TO public)', n.nspname) END
+	ELSE 'It belongs to the administrator and cannot be dropped, so ' || CASE WHEN to_regnamespace('public') IS NULL THEN '' ELSE 'rename or drop the schema public that is there now, then ' END ||
+		format('give this one its name back (ALTER SCHEMA %I RENAME TO public)', n.nspname) END
 FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname IN ('pgcrypto', 'uuid-ossp') AND n.nspname <> 'public'
 UNION ALL SELECT format('the function %s, and a new resource has the one of the extension pgcrypto or uuid-ossp', p.oid::regprocedure) FROM pg_proc p
 WHERE p.pronamespace = to_regnamespace('public') AND p.proname || '(' || oidvectortypes(p.proargtypes) || ')' IN (` + instanceFunctions + `)
@@ -142,8 +143,9 @@ func runAppCopy(ctx context.Context, verb, connURL string, in io.Reader, out io.
 		Check: func(ctx context.Context, database string) error {
 			return canExport(ctx, connURL, database, database == main)
 		},
-		Ready: func(ctx context.Context) error { return waitForInstance(ctx, connURL, main) },
-		Empty: func(ctx context.Context, database string) error { return databaseIsEmpty(ctx, connURL, database) },
+		Source: func(login string) { d.login = login },
+		Ready:  func(ctx context.Context) error { return waitForInstance(ctx, connURL, main) },
+		Empty:  func(ctx context.Context, database string) error { return databaseIsEmpty(ctx, connURL, database) },
 	}
 	if verb == "import" {
 		if err := s.Import(ctx, in); err != nil {
@@ -158,6 +160,11 @@ func runAppCopy(ctx context.Context, verb, connURL string, in io.Reader, out io.
 	for _, what := range left {
 		warnAppCopy("the export does not have %s", what)
 	}
+	login, err := queryRows(ctx, connURL, main, "SELECT current_user")
+	if err != nil {
+		return err
+	}
+	s.Login = strings.Join(login, "")
 	return s.Export(ctx, out)
 }
 
@@ -258,8 +265,8 @@ type appDump struct {
 	execDump
 	// last are the settings to make when every database is loaded.
 	last []lastSetting
-	// login is the one of the source: the owner of its main database, which is the
-	// first in an export.
+	// login is the one of the source. The export of an older plugin does not have it:
+	// then it is the owner of the main database, which comes first.
 	login string
 }
 
