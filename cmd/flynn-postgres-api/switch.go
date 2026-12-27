@@ -96,6 +96,9 @@ type dbSwitch struct {
 	haveTarget bool
 	// force goes on without the proof that fol has every write.
 	force bool
+	// crashing are the jobs of a leader in a crash loop from right before it was
+	// stopped.
+	crashing []*ct.Job
 }
 
 // claim takes the lock of each app until release. check fails when one of them
@@ -627,6 +630,12 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 		} else if !sw.force {
 			return err
 		}
+	} else if sw.crashing != nil {
+		end, err := h.crashTarget(sw)
+		if err != nil {
+			return fmt.Errorf("read how far primary %s was when it stopped: %w", sw.leader.App, err)
+		}
+		sw.target = end
 	}
 	err := h.waitApplied(sw.fol, sw.target, sw.haveTarget)
 	if err == nil || !sw.force {

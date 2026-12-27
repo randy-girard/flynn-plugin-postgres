@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -175,6 +176,113 @@ func readsPosition(leader *postgres.Instance) pluginkit.Read {
 	}
 }
 
+// considerCrashLoop promotes fol when its primary leader starts and ends again and again
+// (NEW-150). Such a primary has a job for most of the time, so it never counts as down.
+// pluginkit.Sightings.CrashFailover has the rule, and says which primaries it leaves out.
+//
+// What can get lost is what leader acknowledged and fol did not receive: in the seconds
+// between the last position that a process read and the end of that run, and in later runs
+// that were too short for a sample.
+func (h *handler) considerCrashLoop(t *workTask, down *failoverDowntime, fol, leader *postgres.Instance, jobs []*ct.Job) {
+	down.forget(fol.ID)
+	note := fol.ID + " crash loop"
+	if pluginkit.CrashNote(&ct.App{}, jobs, h.now()) == "" {
+		down.forget(note)
+	}
+	if !pluginkit.CrashLoops(jobs) || leader.Role != postgres.RolePrimary {
+		return
+	}
+	if s, err := h.switchOn(leader.App); err != nil || s != nil {
+		return // Somebody restarts or replaces it.
+	}
+	target, err := h.crashPosition(leader, fol, jobs)
+	why := ""
+	switch {
+	case errors.Is(err, pluginkit.ErrNoCrashLoop), errors.Is(err, pluginkit.ErrAnswered):
+		return
+	case errors.Is(err, pluginkit.ErrNoSighting):
+		why = "no position of the primary from shortly before the end of its last longer run is known; run pg:promote --force to promote anyway"
+	case err != nil:
+		why = err.Error()
+	default:
+		_, why = h.failoverTargetBehind(fol, target)
+	}
+	if why != "" {
+		if down.firstNote(note, why) {
+			h.logFailover("the primary is in a crash loop, and its follower is not promoted", "primary", leader.App, "target", fol.App, "reason", why)
+		}
+		return
+	}
+	if t.moveTo(h.promotes) == nil {
+		h.failOver(down, note, fol, leader, promoteOptions{PrimaryDown: true, Crashing: true, Target: target, Task: t}, "reason", "crash loop")
+	}
+}
+
+// crashNote is what pg:info says about an instance that ends again and again.
+func (h *handler) crashNote(name string) string {
+	jobs, err := h.listAppJobs(name)
+	if err != nil || h.client == nil {
+		return ""
+	}
+	app, err := h.client.GetApp(name)
+	if err != nil {
+		return ""
+	}
+	return pluginkit.CrashNote(app, jobs, h.now())
+}
+
+// crashPosition is the last known position of the primary leader when it is in a crash
+// loop, and nobody restarts, changes or replaces it.
+func (h *handler) crashPosition(leader, fol *postgres.Instance, jobs []*ct.Job) (int64, error) {
+	seen, err := h.sightings.CrashFailover(h.client, leader.App, fol.App, jobs, h.releasesInUse, h.now(), failoverSampleMaxAge)
+	return h.positionAtStop(leader.App, jobs, seen, err)
+}
+
+// positionAtStop is the position of seen. When the primary app, which had jobs, shut down
+// cleanly and postgres has not started since, that stop says exactly how far it was.
+func (h *handler) positionAtStop(app string, jobs []*ct.Job, seen pluginkit.Sighting, err error) (int64, error) {
+	if err != nil && !errors.Is(err, pluginkit.ErrNoSighting) {
+		return 0, err
+	}
+	if i := slices.IndexFunc(jobs, func(j *ct.Job) bool { return j != nil && jobOccupies(j.State) }); i >= 0 {
+		if end, ok := h.stoppedTarget(app, jobs[i].ReleaseID); ok {
+			return end, nil
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(seen.Position, 10, 64)
+}
+
+// beginCrashFailover asks the primary leader once more right before the failover stops it,
+// and records the failover. It returns the position that fol must have, and the jobs of
+// leader.
+func (h *handler) beginCrashFailover(leader, fol *postgres.Instance) (int64, []*ct.Job, error) {
+	at := h.now()
+	jobs, err := h.listAppJobs(leader.App)
+	if err != nil {
+		return 0, nil, err
+	}
+	h.look(leader, jobs, at)
+	target, err := h.crashPosition(leader, fol, jobs)
+	if err != nil {
+		return 0, nil, err
+	}
+	return target, jobs, pluginkit.MarkCrashFailover(h.client, fol.App, h.now())
+}
+
+// crashTarget is the position that the follower must have when the failover has stopped
+// the primary of sw. That one can have run once more since beginCrashFailover.
+func (h *handler) crashTarget(sw *dbSwitch) (int64, error) {
+	jobs, err := h.listAppJobs(sw.leader.App)
+	if err != nil {
+		return 0, err
+	}
+	seen, err := h.sightings.CrashStopped(sw.leader.App, sw.crashing, jobs, h.now(), failoverSampleMaxAge)
+	return h.positionAtStop(sw.leader.App, sw.crashing, seen, err)
+}
+
 // refuseRunsOn is an error while the primary leader runs although the controller lists its
 // job as down. Nothing can stop it then, so fol must not take its place, not even when
 // the user forces that.
@@ -260,7 +368,11 @@ func readPosition(connURL string) (string, error) {
 	out, err := runSQL(connURL, sqlWalBytes)
 	if err != nil {
 		if runsWithoutAnswer.MatchString(err.Error()) {
-			return "", fmt.Errorf("%w: %w", pluginkit.ErrNoPosition, err)
+			runs := pluginkit.ErrNoPosition
+			if startsAgain.MatchString(err.Error()) {
+				runs = pluginkit.ErrStarting
+			}
+			return "", fmt.Errorf("%w: %w", runs, err)
 		}
 		if strings.Contains(err.Error(), "timeout expired") {
 			// libpq had a connection, or waited for one.
@@ -274,6 +386,9 @@ func readPosition(connURL string) (string, error) {
 }
 
 var runsWithoutAnswer = regexp.MustCompile(`FATAL: +(too many connections|sorry, too many clients|remaining connection slots|the database system is)`)
+
+// startsAgain is said by one that takes no writes yet.
+var startsAgain = regexp.MustCompile(`FATAL: +the database system is (starting up|in recovery mode|not yet accepting connections)`)
 
 // startFailoverTick starts one watch tick and returns. Every process adopts the
 // failover targets it did not create; only the lease holder acts (term is nil in the
@@ -391,7 +506,7 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 		return
 	}
 	if occupied(jobs) {
-		down.forget(fol.ID)
+		h.considerCrashLoop(t, down, fol, leader, jobs)
 		return
 	}
 	now := h.now()
@@ -444,19 +559,24 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 	if stillDown, known := primaryObservedDown(h, leader.App); !known || !stillDown {
 		return
 	}
-	res, err := h.promoteFollower(fol.ID, promoteOptions{PrimaryDown: true, Target: target, Task: t})
+	h.failOver(down, fol.ID, fol, leader, promoteOptions{PrimaryDown: true, Target: target, Task: t}, "primary_down_for", downFor.Truncate(time.Second))
+}
+
+// failOver promotes fol in place of leader. note is what its failure is noted for.
+func (h *handler) failOver(down *failoverDowntime, note string, fol, leader *postgres.Instance, opts promoteOptions, why ...any) {
+	res, err := h.promoteFollower(fol.ID, opts)
 	if errors.Is(err, errLeaseLost) {
 		return
 	}
 	if err != nil {
-		if down.firstNote(fol.ID, "promote failed") {
+		if down.firstNote(note, "promote failed") {
 			h.logFailover("failover promote failed", "primary", leader.App, "target", fol.App, "err", err)
 		}
 		return
 	}
-	down.forget(fol.ID)
+	down.forget(note)
 	if res != nil && res.Promoted != nil {
-		h.logFailover("failover promoted", "primary", leader.App, "target", res.Promoted.App, "primary_down_for", downFor.Truncate(time.Second))
+		h.logFailover("failover promoted", append([]any{"primary", leader.App, "target", res.Promoted.App}, why...)...)
 	}
 }
 

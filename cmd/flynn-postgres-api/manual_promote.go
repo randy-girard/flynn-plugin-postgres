@@ -46,6 +46,9 @@ type promoteOptions struct {
 	// replayed it. Only an auto-failover follower or platform replica.
 	PrimaryDown bool
 	Target      int64
+	// Crashing is a PrimaryDown whose primary is in a crash loop (NEW-150): its job
+	// waits for the next start.
+	Crashing bool
 	// Task is the watch's task. It must still have the lease when the promote
 	// starts to change something.
 	Task *workTask
@@ -171,7 +174,9 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if !failover {
 			return nil, fmt.Errorf("promote refused: %s is not an auto-failover follower; nothing was changed", fol.App)
 		}
-		if down, known := primaryObservedDown(h, leader.App); !known {
+		if opts.Crashing {
+			// beginCrashFailover asks.
+		} else if down, known := primaryObservedDown(h, leader.App); !known {
 			return nil, fmt.Errorf("promote refused: the controller does not tell whether primary %s is still down; nothing was changed", leader.App)
 		} else if !down {
 			return nil, fmt.Errorf("promote refused: primary %s is not down any more; nothing was changed", leader.App)
@@ -203,10 +208,13 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		return nil, fmt.Errorf("promote of %s: %w; nothing was changed", fol.App, err)
 	}
 	sw.promoted = promotedCopy(fol, leader, failover)
-	if opts.PrimaryDown {
-		if err := h.refuseRunning(leader); err != nil {
-			return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
-		}
+	if opts.Crashing {
+		sw.target, sw.crashing, err = h.beginCrashFailover(leader, fol)
+	} else if opts.PrimaryDown {
+		err = h.refuseRunning(leader)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
 	}
 	kept, err := h.runSwitch(sw)
 	if err != nil {

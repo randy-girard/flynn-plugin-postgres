@@ -44,6 +44,8 @@ type pgNode struct {
 	severed bool
 	// full: the tenants use every connection.
 	full bool
+	// recovers: it runs, and says that it starts.
+	recovers bool
 	// unnamed: discoverd does not have the node. It still runs at its address.
 	unnamed bool
 }
@@ -322,7 +324,9 @@ func (c *promoteCtl) GetApp(ref string) (*ct.App, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if a := c.apps[c.key(ref)]; a != nil {
-		return copyApp(a), nil
+		app := copyApp(a)
+		app.ReleaseID = c.current[c.key(ref)]
+		return app, nil
 	}
 	return nil, controller.ErrNotFound
 }
@@ -345,6 +349,11 @@ func (c *promoteCtl) UpdateApp(app *ct.App) error {
 }
 
 func (c *promoteCtl) UpdateAppMeta(app *ct.App) error {
+	if c.failUpdate != nil {
+		if err := c.failUpdate(app); err != nil {
+			return err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	a := c.apps[c.key(app.ID)]
@@ -682,6 +691,9 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 		}
 		if n.full {
 			return "", errors.New("FATAL: too many connections for role")
+		}
+		if n.recovers {
+			return "", errors.New("FATAL:  the database system is starting up")
 		}
 		switch query {
 		case sqlWalBytes:

@@ -190,6 +190,8 @@ type Info struct {
 	PlatformReplica bool             `json:"platform_replica,omitempty"`
 	ReplicaPending  bool             `json:"replica_pending,omitempty"`
 	Attachments     []AttachmentInfo `json:"attachments,omitempty"`
+	// CrashLoop says that the instance ends again and again.
+	CrashLoop string `json:"crash_loop,omitempty"`
 	*pluginkit.ImageStatus
 }
 

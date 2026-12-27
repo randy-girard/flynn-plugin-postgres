@@ -277,6 +277,37 @@ the same as one without power. If apps still reach the primary there, what they 
 from then on is not on the promoted follower. The old primary is stopped when its
 host is back, and keeps its data.
 
+A primary in a crash loop has a job for most of the time, and never counts as down.
+Its follower is promoted when all of this is true (`pluginkit.Sightings.CrashFailover`):
+
+- its one job waits for the next start (`pending`) and has `restarts` of 3 or more. The
+  scheduler counts the ends without a run of 5 minutes in between, and not those of a
+  scale, a deploy or a periodic restart. The first five restarts follow at once, so the
+  job waits only after that. A controller that gives no `restarts` never has a crash loop;
+- no API process got a position from it for 2 minutes, and the lease holder has asked
+  for that long;
+- the release of the app is the only one with a job or a formation, and no process
+  has the lock of the primary or of the follower (a stored switch counts too);
+- the follower has the last position that a process read. It must be from one of the runs
+  that the scheduler counted, and at most 30 seconds older than the end of that run. When
+  the primary recorded a clean stop and postgres has not started since, that position
+  counts.
+
+Then the promote runs as above. Right before the primary is stopped the plugin asks it
+once more, and after that it takes the last position again, because the next run can have
+begun in between. When the follower lacks that one, the primary is started again.
+
+What the primary acknowledged after that position can be lost: up to 30 seconds of that
+run, and what it took in later runs that were too short for a sample.
+
+There is one such try in an hour (app metadata `flynn-crash-failover` on the instance
+that gets the role). After it a crash loop only leads to a line in the log, and to
+`crash_loop` in `pg:info`: the cause is likely in the data or in a setting.
+
+These are left out: a primary that gives a position in each short run, one that answered
+in a later run and did not say its position because every connection was in use, and one
+whose job stays up without an answer. Promote by hand with `pg:promote --force`.
+
 A follower that is behind, or neither position, leaves everything
 as it is and is logged once; promote by hand with `pg:promote --force`. Each check also loads the auto-failover
 followers and platform replicas from the controller, so the lease holder
@@ -416,6 +447,7 @@ first switch goes to its successor.
 | The event **Switch not finished**, or `event#switch-unfinished` in the log | The new primary serves, but apps can still be on the old one. Fix the reason and run the command that it names |
 | `the old primary is not back` | The copy is kept. Start the old primary (`flynn -a <name> ps`, `flynn -a <name> log`). Do not delete the copy before that: it can be the only one that starts |
 | `failover target not promoted: the primary still runs` in the plugin log | Repair `flynn-host` on the primary's host, or switch that host off. The apps still write to the old primary, and `pg:promote --force` is refused too |
+| `the primary is in a crash loop, and its follower is not promoted` | The line has the reason. Look at `flynn -a <primary> log` for why it ends. `pg:promote --force <follower>` promotes without the proof that the follower has every write |
 | `failover target not promoted` with another reason | Bring the primary's host back. If it is lost: `pg:promote --force <follower>` |
 
 A replica that already ran as a primary when its promotion was undone has WAL of
