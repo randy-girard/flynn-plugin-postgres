@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
@@ -33,6 +34,14 @@ func (r *promoteRig) copies(app string, rel *ct.Release) {
 		n.system, n.replay = src.system, src.wal
 		r.mu.Unlock()
 	}
+}
+
+// copyOf gives the instance app the data that from has.
+func (r *promoteRig) copyOf(app, from string) {
+	src, n := r.node(from), r.node(app)
+	r.mu.Lock()
+	n.system, n.wal = src.system, max(src.wal, src.replay)
+	r.mu.Unlock()
 }
 
 // losesItsData gives the instance app a new, empty volume.
@@ -362,7 +371,7 @@ func TestOnlyTheNewestDataMakeARetiredPrimaryUseless(t *testing.T) {
 	}{
 		"the same data":         {func(*promoteRig, string, *ct.App) {}, true},
 		"an empty volume":       {func(r *promoteRig, current string, _ *ct.App) { r.losesItsData(current) }, false},
-		"put aside before this": {func(_ *promoteRig, _ string, old *ct.App) { delete(old.Meta, dataMeta) }, true},
+		"put aside before this": {func(_ *promoteRig, _ string, old *ct.App) { delete(old.Meta, dataMeta) }, false},
 	} {
 		rig, leader := upgradeRig(t)
 		if _, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, "")); err != nil {
@@ -395,4 +404,56 @@ func TestReadDataNeedsAWholeAnswer(t *testing.T) {
 	if d, err := readData(&postgres.Instance{}); err != nil || d != (serverData{"7723840906984800290", true, 42, 0}) {
 		t.Errorf("%+v %v", d, err)
 	}
+}
+
+// Discoverd has no answer at the end of the switch. The watch finishes it, here or in the other
+// process, and does not know what the old primary had.
+func TestARetiredPrimaryOfASettledUpgradeIsMarked(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	rig.onRestart = func(app string, rel *ct.Release) {
+		if app != leader.App && rel.Env["FLYNN_POSTGRES_ROLE"] == "primary" {
+			rig.records.SetDown(true)
+		}
+	}
+	copied, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, ""))
+	if !errors.Is(err, postgres.ErrKeepCopy) || len(rig.marked()) != 1 {
+		t.Fatalf("fixture: %v, marked %v", err, rig.marked())
+	}
+	rig.records.SetDown(false)
+	rig.h.settleSwitches(newFailoverDowntime())
+	old, err := rig.ctl.GetApp(leader.App + "-retired1")
+	if err != nil || len(rig.marked()) != 0 {
+		t.Fatalf("fixture: %v, marked %v", err, rig.marked())
+	}
+	rig.ctl.apps[leader.App].Meta[pluginkit.MetaRetiredAt] = time.Now().Add(-pluginkit.RetiredGrace - time.Hour).Format(time.RFC3339)
+	rig.losesItsData(copied)
+	rig.h.reapOrphanInstances(nil)
+	rig.keeps("the retired primary", old.ID)
+	rig.copyOf(copied, leader.App)
+	rig.h.reapOrphanInstances(nil)
+	if _, err := rig.ctl.GetApp(old.ID); err == nil {
+		t.Error("it stays although the new one has its data")
+	}
+}
+
+// Without the mark nobody could tell later whether the old primary has the only copy.
+func TestNoSwitchWithoutTheMark(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	rig.h.client = noMarks{rig.h.client}
+	_, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, ""))
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") || !strings.Contains(err.Error(), "no answer") {
+		t.Errorf("%v", err)
+	}
+	if now, err := rig.ctl.GetApp(leader.App); err != nil || now.ID != "id-"+leader.App || rig.jobs(leader.App) != 1 || len(rig.marked()) != 0 {
+		t.Errorf("%+v %v; ops %v", now, err, rig.ops)
+	}
+}
+
+type noMarks struct{ controller.Client }
+
+func (c noMarks) UpdateAppMeta(app *ct.App) error {
+	if app.Meta[dataMeta] != "" {
+		return errors.New("no answer")
+	}
+	return c.Client.UpdateAppMeta(app)
 }

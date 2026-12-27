@@ -521,7 +521,10 @@ and standby`. `pg:promote --force <follower>` makes it the primary.
 
 The retired app stays stopped with its data for 7 days, then the plugin deletes
 it, but only while the app that has its name now is a primary that accepts a
-write and has data with the same system identifier. Destroying the resource deletes it too, and a cluster admin can free its
+write and has data with the same system identifier. The upgrade notes that identifier on
+the old app before the switch (app metadata `flynn-postgres-data`), and does not start the
+switch when it cannot. An app without it, which an older version of the plugin put aside,
+stays. Destroying the resource deletes it too, and a cluster admin can free its
 disk earlier with `flynn -a <name>-retired1 apps:destroy`. Scaling it up does
 not start PostgreSQL (role `deposed`). An image refresh (`pg:maintenance`)
 switches in the same way, and deletes the old primary at the end instead, when the

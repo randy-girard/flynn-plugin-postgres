@@ -153,7 +153,12 @@ func TestUpgradeSwitchFailureKeepsTheOldPrimary(t *testing.T) {
 		// S5: without its record nobody could settle the switch after a crash.
 		"the switch cannot be stored": {func(r *promoteRig, o *postgres.UpgradeOptions) {
 			inSwitch(o, func(_, _ *postgres.Instance) {
-				r.ctl.failUpdate = func(*ct.App) error { return errors.New("controller read-only") }
+				r.ctl.failUpdate = func(app *ct.App) error {
+					if app.Meta[pluginkit.MetaSwitch] == "" {
+						return nil
+					}
+					return errors.New("controller read-only")
+				}
 			})
 		}, "nothing was changed"},
 	} {

@@ -218,8 +218,8 @@ type upgradeGuard struct {
 	data     serverData
 }
 
-// dataMeta is on the app of a primary that an upgrade put aside: the identifier of its data.
-// Nobody can ask it any more, because it is stopped.
+// dataMeta is on the app of a primary that an upgrade puts aside: the identifier of its data.
+// Nobody can ask it any more once it is stopped.
 const dataMeta = "flynn-postgres-data"
 
 // switchOver is upgradeSwitch. The primary can have lost its data since the copy was made:
@@ -236,14 +236,15 @@ func (g *upgradeGuard) switchOver(fol, leader *postgres.Instance) error {
 	if err != nil {
 		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: read it: %w", leader.App, err)
 	}
+	// Before the switch: when this process ends in it, the watch finishes it.
+	if err := h.noteData(leader.App, data.system); err != nil {
+		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: note which data it has: %w", leader.App, err)
+	}
 	if err := h.upgradeSwitch(fol, leader); err != nil {
 		return err
 	}
 	data.replayed = data.written
 	g.next, g.previous, g.data = fol, leader.ID, data
-	if err := h.noteData(leader.App, data.system); err != nil {
-		h.logSwitch("the retired primary is not marked with the identifier of its data", "app", leader.App, "err", err)
-	}
 	return nil
 }
 
@@ -278,11 +279,12 @@ func (g *upgradeGuard) drop(inst *postgres.Instance) error {
 }
 
 // hasDataOf tells whether primary still has the data of retired, which an upgrade put aside.
-// One that an older plugin put aside does not say which it has.
+// One that an older plugin put aside does not say which it has, so it stays until its resource
+// is removed.
 func hasDataOf(primary *postgres.Instance, retired *ct.App) (bool, error) {
 	want := retired.Meta[dataMeta]
 	if want == "" {
-		return true, nil
+		return false, nil
 	}
 	now, err := readPrimaryData(primary)
 	return err == nil && now.system == want, err
