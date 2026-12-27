@@ -662,8 +662,9 @@ func (h *handler) dropReplacement(nf *postgres.Instance) {
 	h.store.Forget(nf.ID)
 }
 
-// replaceIfBroken is one look at fol. ahead is the note of noteAhead on its app.
-func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead string) {
+// replaceIfBroken is one look at fol. A replacement that was started is finished, also when fol
+// follows again: some of its apps and its resource can use the new one already.
+func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, note followerNote) {
 	if h == nil || h.store == nil || !h.live() || fol == nil {
 		return
 	}
@@ -682,12 +683,17 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead str
 	}
 	// One that had more than the promoted follower connects after a start of its job, and has a
 	// mix of the data then. It counts as cut off.
-	mixes := fol.HadMore != "" && ahead == ""
-	if recovering && receiver != "" && !mixes {
-		h.lookAtConnected(fol, receiver, ahead)
+	mixes := fol.HadMore != "" && note.ahead == ""
+	primary, err := h.store.Get(fol.LeaderID)
+	started := false // and fol follows again
+	if note.replaced && recovering && receiver != "" && err == nil && primary != nil {
+		nf, err := h.startedReplacement(fol, primary)
+		started = err == nil && nf != nil
+	}
+	if recovering && receiver != "" && !mixes && !started {
+		h.lookAtConnected(fol, receiver, note.ahead)
 		return
 	}
-	primary, err := h.store.Get(fol.LeaderID)
 	var has *serverData
 	if recovering && err == nil && primary != nil {
 		// Before the reasons to wait: the primary writes on meanwhile.
@@ -700,7 +706,7 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, ahead str
 	if err != nil || primary == nil {
 		return
 	}
-	if recovering {
+	if recovering && !started {
 		if has == nil {
 			h.cut.over(fol.App)
 			return

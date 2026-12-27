@@ -444,11 +444,10 @@ func (h *handler) startFailoverTick(term *failoverTerm) {
 	})
 }
 
-// adoptFailoverTargets loads auto-failover followers and platform replicas
-// from the controller into this process's store. The store is per API
-// process, so the lease holder may never have served the follower it must
-// promote (the other process provisioned it, or plugin:update restarted
-// both). It also brings the instances that this store has up to date, and
+// adoptFailoverTargets loads the followers from the controller into this
+// process's store. The store is per API process, so the lease holder may never
+// have served the follower it must promote or replace (the other process
+// provisioned it, or plugin:update restarted both). It also brings the instances that this store has up to date, and
 // drops the ones that are gone (DATA-55): the watch must not promote a copy
 // that the other process unfollowed. Each app's release is read again only when
 // it changes. It returns all apps, for the rest of the tick.
@@ -504,7 +503,7 @@ func (h *handler) adoptFailoverTargets(c appListReleaser) []*ct.App {
 			_ = h.store.SetReplicaPending(cur.ID, inst.ReplicaPending)
 			continue
 		}
-		if inst.Role != postgres.RoleFollower || (!inst.AutoFailover && !inst.PlatformReplica) {
+		if inst.Role != postgres.RoleFollower {
 			continue
 		}
 		h.store.Adopt(inst)

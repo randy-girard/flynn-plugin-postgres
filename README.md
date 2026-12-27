@@ -113,7 +113,8 @@ replacement follower (`pg:upgrade`, broken-follower replacement) keeps the
 same login, so its apps' URLs keep working. If an
 app does not deploy while a broken follower is replaced, both followers stay:
 the resource names the new one, and the app keeps the old one until a later try
-(after 5 minutes, then up to an hour apart) deploys it. A follower created before this
+(after 5 minutes, then up to an hour apart, and at the next start of the plugin) deploys
+it, also when the old one follows again. A follower created before this
 change used the leader's app role login, and its apps' releases may still
 carry `FLYNN_POSTGRES_PRIMARY_URL` (the leader's login). `pg:maintenance`
 (and plugin start with `MAINTENANCE_AUTO=true`) repairs that once: it creates
@@ -352,9 +353,9 @@ overloaded, and one whose job stays up without an answer. Promote by hand with `
 
 A follower that is behind, or neither position, leaves everything
 as it is and is logged once; promote by hand with `pg:promote --force` (for the replica of
-the availability `system`, a cluster admin runs it: the log has the command). Each check also loads the auto-failover
-followers and platform replicas from the controller, so the lease holder
-promotes a follower the other process created. A follower of a primary with
+the availability `system`, a cluster admin runs it: the log has the command). Each check also loads the
+followers from the controller, so the lease holder promotes or replaces a follower
+that the other process created, or that is older than the last start of the plugin. A follower of a primary with
 no running job, or one whose job is younger than two minutes, is never
 replaced as broken. A follower that was away while the primary wrote more than it
 keeps for followers (1 GB of WAL) can never go on: it answers reads, and its data

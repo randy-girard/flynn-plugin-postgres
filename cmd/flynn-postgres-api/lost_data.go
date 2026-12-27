@@ -718,12 +718,28 @@ func (h *handler) followsAgain(fol *postgres.Instance, receiver, note string) {
 	h.setAhead(fol, "")
 }
 
-// aheadApps are these notes by the names of their apps.
-func aheadApps(apps []*ct.App) map[string]string {
-	notes := map[string]string{}
+// followerNote is what the apps say of a follower.
+type followerNote struct {
+	ahead    string // the note of noteAhead
+	replaced bool   // a replacement of it was started
+}
+
+// followerNotes are the notes by the names of the followers.
+func followerNotes(apps []*ct.App) map[string]followerNote {
+	notes := map[string]followerNote{}
 	for _, app := range apps {
-		if app != nil && app.Meta[aheadMeta] != "" {
-			notes[app.Name] = app.Meta[aheadMeta]
+		if app == nil {
+			continue
+		}
+		if note := app.Meta[aheadMeta]; note != "" {
+			n := notes[app.Name]
+			n.ahead = note
+			notes[app.Name] = n
+		}
+		if old := app.Meta[replacesFollowerMeta]; old != "" {
+			n := notes[old]
+			n.replaced = true
+			notes[old] = n
 		}
 	}
 	return notes

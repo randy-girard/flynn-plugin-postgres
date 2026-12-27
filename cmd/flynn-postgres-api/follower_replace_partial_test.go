@@ -216,6 +216,65 @@ func TestReplacementThatBreaksIsReplacedAfterRestart(t *testing.T) {
 	}
 }
 
+// DATA-78: an app stays on the old follower when its deploy fails, or when the API ends before.
+// The old one can follow again by then: a start of its job gives it its standby.signal back. It
+// was left as a second follower that no resource names.
+func TestStartedReplacementOfAPlainFollowerFinishesAtBoot(t *testing.T) {
+	for _, name := range []string{"the old one is broken", "the old one follows again", "the new one is a primary now"} {
+		rig, ctl, _, fol := brokenFollowerRig(t)
+		delete(ctl.releases[ctl.current[fol.App]].Env, postgres.EnvAutoFailover)
+		plain := *fol
+		plain.AutoFailover = false
+		rig.store.Forget(fol.ID)
+		rig.store.Adopt(&plain)
+		rig.h.replaceBrokenFollowers()
+		if len(ctl.created) != 1 || urlApp(ctl.currentRelease(t, "shop-b").Env) != fol.App {
+			t.Fatalf("%s: not the state to test: created %v", name, ctl.created)
+		}
+		if n := rig.node(fol.App); name != "the old one is broken" {
+			n.recovery, n.stuck, n.replay = true, false, 5000
+		}
+		promoted := name == "the new one is a primary now"
+		if promoted {
+			env := ctl.releases[ctl.current[ctl.created[0]]].Env
+			env["FLYNN_POSTGRES_ROLE"] = "primary"
+			delete(env, "FLYNN_POSTGRES_LEADER")
+		}
+
+		now := time.Now()
+		h := newHandler(postgres.NewStore())
+		rig.connect(h, "10.0.0.2:3000")
+		h.client, h.imageID, h.availability, h.hostFits = rig.h.client, rig.h.imageID, rig.h.availability, rig.h.hostFits
+		h.store.LoadMissing = func(name string) *postgres.Instance { return loadLivePostgres(h.client, name) }
+		h.clock = func() time.Time { return now }
+		tick := func() {
+			now = now.Add(autoFailoverTick)
+			h.failoverTick(newFailoverDowntime(), true)
+			waitForWork(h)
+		}
+		tick()
+		tick()
+		if promoted {
+			if len(ctl.created) != 1 || len(ctl.deleted) != 0 {
+				t.Errorf("%s: a follower that works is replaced: created %v, deleted %v", name, ctl.created, ctl.deleted)
+			}
+			continue
+		}
+		if got := rig.opsWith("deploy shop-b"); len(got) != 2 {
+			t.Errorf("%s: it was not tried once after the start: %v", name, got)
+		}
+		ctl.failDeploy = nil
+		now = now.Add(replaceRetryMax)
+		tick()
+		if got := urlApp(ctl.currentRelease(t, "shop-b").Env); got != ctl.created[0] || len(ctl.created) != 1 {
+			t.Errorf("%s: shop-b is on %s, created %v", name, got, ctl.created)
+		}
+		if strings.Join(ctl.deleted, ",") != fol.App {
+			t.Errorf("%s: deleted %v, want %s", name, ctl.deleted, fol.App)
+		}
+	}
+}
+
 // A replacement that was promoted since, or follows another primary, cannot
 // take over from the old follower.
 func TestStartedReplacementMustFollowThePrimary(t *testing.T) {
