@@ -669,3 +669,57 @@ func TestPromoteSaysThatThePrimaryRunsOn(t *testing.T) {
 		}
 	}
 }
+
+// beforeScale is a controller that calls before with each scale of an app.
+type beforeScale struct {
+	*promoteCtl
+	before func(app string, processes int)
+}
+
+func (c *beforeScale) ScaleAppRelease(app, release string, opts ct.ScaleOptions) error {
+	c.before(app, opts.Processes[postgres.ProcessName])
+	return c.promoteCtl.ScaleAppRelease(app, release, opts)
+}
+
+// The host of the primary is back between the last look and the scale to 0: its job runs for
+// a moment and takes writes, or it ran on all the time. The follower does not have them, so
+// the primary starts again (NEW-241).
+func TestTheHostIsBackDuringTheFence(t *testing.T) {
+	for name, next := range map[string]bool{"the next job ran": true, "the last one ran on": false} {
+		for _, state := range []ct.JobState{ct.JobStatePending, ct.JobStateBlocked} {
+			o := newOutage(t)
+			o.primary.unplaced = state
+			count := o.logged(o.h)
+			o.ticks(o.h, true, 3*autoFailoverTick)
+			ran := 0
+			o.h.client = &beforeScale{o.ctl, func(app string, processes int) {
+				if o.ctl.key(app) == o.ctl.key(o.leader.App) && ran == 0 && processes == 0 {
+					at, status := o.now, int32(0)
+					o.primary.mu.Lock()
+					for _, j := range o.primary.jobs {
+						if (j.UUID == "unplaced") == next {
+							ran++
+							j.HostID, j.State, j.UpdatedAt, j.ExitStatus = "h", ct.JobStateDown, &at, &status
+						}
+					}
+					o.primary.mu.Unlock()
+				}
+			}}
+			killPrimary(o.promoteRig, o.leader)
+			o.giveUp()
+			o.ticks(o.h, true, 3*autoFailoverGrace)
+			if ran != 1 {
+				t.Fatalf("%s: setup: %d jobs ran", name, ran)
+			}
+			if o.promoted() {
+				t.Errorf("%s, %s: promoted without the writes of the last run", name, state)
+			}
+			if got := o.ctl.currentRelease(t, o.leader.App).Env["FLYNN_POSTGRES_ROLE"]; got != "primary" {
+				t.Errorf("%s, %s: the primary is %q", name, state, got)
+			}
+			if count("ran again") == 0 {
+				t.Errorf("%s, %s: the log does not say why", name, state)
+			}
+		}
+	}
+}

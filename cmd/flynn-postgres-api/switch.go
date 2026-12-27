@@ -100,6 +100,8 @@ type dbSwitch struct {
 	// crashing are the jobs of a leader in a crash loop from right before it was
 	// stopped.
 	crashing []*ct.Job
+	// down are the jobs of a lost leader from when the watch saw it down.
+	down []*ct.Job
 }
 
 // claim takes the lock of each app until release. check fails when one of them
@@ -637,6 +639,10 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 			return fmt.Errorf("read how far primary %s was when it stopped: %w", sw.leader.App, err)
 		}
 		sw.target = end
+	} else if sw.down != nil {
+		if err := h.refuseRanAgain(sw.leader, sw.down); err != nil {
+			return err
+		}
 	}
 	err := h.waitApplied(sw.fol, sw.target, sw.haveTarget)
 	if err == nil || !sw.force {

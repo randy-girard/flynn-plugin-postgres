@@ -177,6 +177,19 @@ func (h *handler) refuseRunning(leader *postgres.Instance) error {
 	return nil
 }
 
+// refuseRanAgain is an error when the primary leader, which is stopped now, ran after the
+// watch had seen it down with the jobs before. It can have taken writes then.
+func (h *handler) refuseRanAgain(leader *postgres.Instance, before []*ct.Job) error {
+	jobs, err := h.listAppJobs(leader.App)
+	if err == nil && pluginkit.RanSince(before, jobs) {
+		err = errors.New("its host was back, and it ran again before it was stopped")
+	}
+	if err != nil {
+		return fmt.Errorf("primary %s: %w", leader.App, err)
+	}
+	return nil
+}
+
 func (h *handler) look(leader *postgres.Instance, jobs []*ct.Job, at time.Time) {
 	h.sightings.Look(leader.App, leader.ServiceHost+":5432", jobs, at, readsPosition(leader))
 }
@@ -590,7 +603,7 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 		h.targetWaits(down, fol, leader.App, "the primary has a job again, or the controller does not list its jobs", nil)
 		return
 	}
-	h.failOver(down, fol.ID, fol, leader, promoteOptions{PrimaryDown: true, Target: target, Task: t}, "primary_down_for", downFor.Truncate(time.Second))
+	h.failOver(down, fol.ID, fol, leader, promoteOptions{PrimaryDown: true, Target: target, Down: jobs, Task: t}, "primary_down_for", downFor.Truncate(time.Second))
 }
 
 // primaryChanges is why a target waits while the switch of its primary is stored.

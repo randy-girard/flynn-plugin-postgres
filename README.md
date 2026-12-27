@@ -276,6 +276,13 @@ primary itself, by its name and at its last address:
   the primary too. After a power failure it can take 60 seconds until it notices
   (`wal_receiver_timeout`). Right before the failover stops the primary, the plugin
   asks it once more.
+- When the host comes back at that moment, the primary can run and take writes until
+  it is stopped. The failover is undone then, the primary starts again, and the log says
+  `failover promote failed` with `it ran again before it was stopped`.
+- Nothing is promoted when the controller lists the job as down more than 4 minutes
+  after the last answer of the primary, for example because the controller was away
+  itself. The primary can have run in that time. The log says `no sighting of the running
+  primary`. Bring the host back, or use `pg:promote --force`.
 
 When the host of the primary is lost, the scheduler makes a new job that waits for the
 volume there. `flynn ps` lists it as `pending` or `blocked`, without a host. It does not

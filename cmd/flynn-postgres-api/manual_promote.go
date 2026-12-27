@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
 
@@ -46,6 +47,9 @@ type promoteOptions struct {
 	// replayed it. Only an auto-failover follower or platform replica.
 	PrimaryDown bool
 	Target      int64
+	// Down are the jobs of the lost primary at that moment. When it ran since, its host
+	// was back, and the failover is undone.
+	Down []*ct.Job
 	// Crashing is a PrimaryDown whose primary is in a crash loop (NEW-150): its job
 	// waits for the next start.
 	Crashing bool
@@ -190,7 +194,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if behind, why := h.failoverTargetBehind(fol, opts.Target); behind {
 			return nil, fmt.Errorf("promote refused: follower %s: %s (primary %s was last seen at WAL %d); nothing was changed", fol.App, why, leader.App, opts.Target)
 		}
-		sw.target, sw.haveTarget = opts.Target, true
+		sw.target, sw.haveTarget, sw.down = opts.Target, true, opts.Down
 	} else {
 		if err := h.refuseRunsOn(leader, fol); err != nil {
 			return nil, fmt.Errorf("promote refused: %w", err)
