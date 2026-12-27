@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -68,7 +69,7 @@ func servePostgres() error {
 	// still records how.
 	defer inst.stop()
 
-	if err := waitLocalPort("127.0.0.1:5432", 60*time.Second); err != nil {
+	if err := waitLocalPort("127.0.0.1:5432", 60*time.Second, inst.exited); err != nil {
 		return err
 	}
 	postgres.LogEngineVersion(os.Stderr)
@@ -414,7 +415,8 @@ func firstSet(vals ...string) string {
 	return ""
 }
 
-func waitLocalPort(addr string, timeout time.Duration) error {
+// waitLocalPort waits until addr answers, at most for timeout and not after postgres has exited.
+func waitLocalPort(addr string, timeout time.Duration, exited <-chan struct{}) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		conn, err := net.DialTimeout("tcp", addr, time.Second)
@@ -425,6 +427,10 @@ func waitLocalPort(addr string, timeout time.Duration) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("postgres did not listen on %s: %w", addr, err)
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-exited:
+			return errors.New("postgres ended during its start")
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 }
