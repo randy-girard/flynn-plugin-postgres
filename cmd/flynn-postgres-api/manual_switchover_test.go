@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -136,6 +137,52 @@ func TestManualPromoteIsASwitchover(t *testing.T) {
 	}
 }
 
+// DATA-103: a resource offers more keys than an app has, for example DATABASE_URL to an app that
+// has another database there. The result lists what changed in the release of the app, once.
+func TestAPromoteListsTheKeysThatChanged(t *testing.T) {
+	rig, leader, fol := newPromoteRig(t, false)
+	withTenant(t, rig, leader, fol)
+	const other = "postgres://u:p@leader.postgresql-other-10001.discoverd:5432/db"
+	env := rig.ctl.releases[rig.ctl.current["shop-a"]].Env
+	delete(env, "FLYNN_POSTGRES")
+	env["DATABASE_URL"], env["FLYNN_POSTGRES_GREEN_URL"] = other, leader.ConnectionURL()
+	rig.ctl.releases[rig.ctl.current["shop-a"]].Processes = map[string]ct.ProcessType{"web": {Env: map[string]string{"WORKER_URL": leader.ConnectionURL()}}}
+	rig.ctl.resources[0].Env["FLYNN_POSTGRES_GREEN_URL"] = leader.ConnectionURL()
+	rig.ctl.resources[1].Env["DATABASE_URL"] = fol.ConnectionURL()
+	list := func(when string, want ...string) {
+		t.Helper()
+		rec := rig.post("/databases/"+fol.ID+"/promote", "{}")
+		var res struct {
+			Rewritten []struct {
+				App string
+				Env map[string]string
+			}
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); rec.Code != 200 || err != nil {
+			t.Fatalf("%s: %d %s", when, rec.Code, rec.Body)
+		}
+		var got []string
+		for _, at := range res.Rewritten {
+			if len(at.Env) == 0 {
+				got = append(got, at.App)
+			}
+			for k := range at.Env {
+				got = append(got, at.App+" "+k)
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: lists %q, want %q", when, got, want)
+		}
+	}
+	// The follower's own URL gets the writable login (DATA-53).
+	list("the promote", "shop-a FLYNN_POSTGRES_GREEN_URL", "shop-a FLYNN_POSTGRES_ROSE_URL", "shop-a WORKER_URL")
+	list("the same again")
+	if got := rig.ctl.currentRelease(t, "shop-a").Env["DATABASE_URL"]; got != other {
+		t.Error("the other database of the app was moved")
+	}
+}
+
 func TestManualSwitchoverRetriesTheTenantCutover(t *testing.T) {
 	rig, leader, fol := newPromoteRig(t, false)
 	rig.ctl.listApps = true
@@ -150,8 +197,8 @@ func TestManualSwitchoverRetriesTheTenantCutover(t *testing.T) {
 	}
 	rig.ctl.failDeploy = nil
 	rec = rig.post("/databases/"+fol.ID+"/promote", "{}")
-	if rec.Code != 200 {
-		t.Fatalf("retry %d %s", rec.Code, rec.Body.String())
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"Rewritten":[{`) {
+		t.Fatalf("the retry does not say that it moved the app: %d %.200s", rec.Code, rec.Body.String())
 	}
 	tenant := rig.ctl.currentRelease(t, "shop-a")
 	if _, _, host := urlParts(t, tenant.Env["DATABASE_URL"]); host != fol.ServiceHost {

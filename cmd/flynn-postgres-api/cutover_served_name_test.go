@@ -36,7 +36,7 @@ func TestCutoverMovesAppsOfAFailedOverPrimary(t *testing.T) {
 		"blog": {ID: "live2", Env: map[string]string{"DATABASE_URL": other, "FLYNN_POSTGRES": "postgresql-x-10009", "FLYNN_POSTGRES_ROLE": "follower", "AMBER_URL": goneURL}},
 	}}
 	for _, app := range []string{"shop", "blog"} {
-		if err := deployTenantPostgresEnv(ctl, app, prev, next); err != nil {
+		if _, err := deployTenantPostgresEnv(ctl, app, prev, next); err != nil {
 			t.Fatal(err)
 		}
 	}

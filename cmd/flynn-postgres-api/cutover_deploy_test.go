@@ -71,7 +71,7 @@ func TestDeployTenantPostgresEnvCreatesDeployment(t *testing.T) {
 		apps:     []*ct.App{{ID: "shop", Name: "shop"}},
 		releases: map[string]*ct.Release{"shop": orig},
 	}
-	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
 		t.Fatal(err)
 	}
 	if len(ctrl.created) != 1 || len(ctrl.deployed) != 1 {
@@ -107,7 +107,7 @@ func TestDeployTenantPostgresEnvSkipsIsolatedApp(t *testing.T) {
 		},
 	}
 	next := &postgres.Instance{App: "postgresql-orchid-80127"}
-	if err := deployTenantPostgresEnv(ctrl, "a1", nil, next); err != nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "a1", nil, next); err != nil {
 		t.Fatal(err)
 	}
 	if len(ctrl.deployed) != 0 {
@@ -127,7 +127,7 @@ func TestDeployTenantPostgresEnvKeepsOldPrimaryOnFailure(t *testing.T) {
 		},
 		deployErr: errors.New("deploy failed"),
 	}
-	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err == nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err == nil {
 		t.Fatal("deploy failure must abort so the old primary is not dropped")
 	}
 }
@@ -158,7 +158,7 @@ func TestDeployTenantPostgresEnvKeepsUserPGVars(t *testing.T) {
 			ID: "live", Env: env, Processes: map[string]ct.ProcessType{"worker": {Env: worker}},
 		}},
 	}
-	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
 		t.Fatal(err)
 	}
 	got := ctrl.releases["shop"]
@@ -188,7 +188,7 @@ func TestDeployTenantPostgresEnvMovesSplitHosts(t *testing.T) {
 			"POSTGRES_HOST": "leader.postgresql-basin-73690.discoverd",
 		}}},
 	}
-	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
 		t.Fatal(err)
 	}
 	env := ctrl.releases["shop"].Env
@@ -211,7 +211,7 @@ func TestDeployTenantPostgresEnvLeavesAnotherInstance(t *testing.T) {
 			"FLYNN_POSTGRES_RED_URL": "postgres://u:p@leader.postgresql-basin-73690.discoverd:5432/db",
 		}}},
 	}
-	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
 		t.Fatal(err)
 	}
 	env := ctrl.releases["shop"].Env
@@ -237,7 +237,7 @@ func TestDeployTenantPostgresEnvUpdatesTheRole(t *testing.T) {
 			postgres.EnvReaderUser:       "ro", postgres.EnvReaderPassword: "ropw",
 		}}},
 	}
-	if err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "shop", prev, next); err != nil {
 		t.Fatal(err)
 	}
 	env := ctrl.releases["shop"].Env
@@ -259,7 +259,7 @@ func TestDeployTenantPostgresEnvMovesTheStableName(t *testing.T) {
 			"PGHOST":         "leader.postgresql-stable-00000.discoverd",
 		}}},
 	}
-	if err := deployTenantPostgresEnv(ctrl, "shop", previous, promoted); err != nil {
+	if _, err := deployTenantPostgresEnv(ctrl, "shop", previous, promoted); err != nil {
 		t.Fatal(err)
 	}
 	env := ctrl.releases["shop"].Env

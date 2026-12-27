@@ -170,8 +170,8 @@ func (h *handler) allResources() ([]*ct.Resource, error) {
 
 // cutoverAttachedAppsReport rewrites the controller resource rows of
 // previous and promoted to promoted, deploys each attached app with the new
-// env and waits for it, and returns the attachments it changed (one per row
-// and app, with the row's *_URL values). An app that does not move is in the
+// env and waits for it, and returns what it changed (one per app, with the
+// changed *_URL values of its release). An app that does not move is in the
 // error, and the others move; running it again finishes the rest (rows already
 // moved and apps already deployed are no-ops).
 func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
@@ -244,7 +244,6 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 		}
 		applyPostgresResourceEnv(promoted, r.Env, leader)
 		stripTenantPostgresCredentials(r.Env)
-		changedURLs := changedURLEnv(before, r.Env)
 		if err := t.mayChange(); err != nil {
 			return out, errors.Join(append(errs, err)...)
 		}
@@ -255,9 +254,6 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 			}
 		}
 		for _, appID := range resourceAppIDs(r) {
-			if len(changedURLs) > 0 {
-				out = append(out, rewrittenAttachment(h.resolveAppName(appID), changedURLs))
-			}
 			if seen[appID] {
 				continue
 			}
@@ -265,8 +261,12 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 			if err := t.mayChange(); err != nil {
 				return out, errors.Join(append(errs, err)...)
 			}
-			if err := deployTenantPostgresEnv(h.client, appID, previous, promoted); err != nil {
+			changed, err := deployTenantPostgresEnv(h.client, appID, previous, promoted)
+			if err != nil {
 				errs = append(errs, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err))
+			}
+			if len(changed) > 0 {
+				out = append(out, rewrittenAttachment(h.resolveAppName(appID), changed))
 			}
 		}
 	}

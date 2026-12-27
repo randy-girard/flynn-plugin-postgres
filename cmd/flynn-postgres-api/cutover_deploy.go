@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -24,21 +25,22 @@ type tenantHeadReleaseClient interface {
 // deployTenantPostgresEnv forks the attached app's release with URLs pointing
 // at the promoted primary, CreateDeployment, and waits until that deploy
 // finishes. Isolated datastore apps are skipped. The old primary stays up
-// until this returns, then DropPrevious can delete it.
-func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, promoted *postgres.Instance) error {
+// until this returns, then DropPrevious can delete it. The result is the *_URL
+// values that changed in the release of the app.
+func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, promoted *postgres.Instance) (map[string]string, error) {
 	if c == nil || promoted == nil || strings.TrimSpace(appRef) == "" {
-		return nil
+		return nil, nil
 	}
 	app, err := c.GetApp(appRef)
 	if err != nil || app == nil {
-		return err
+		return nil, err
 	}
 	if skipTenantPostgresDeploy(app, previous, promoted) {
-		return nil
+		return nil, nil
 	}
 	rel, err := tenantHeadRelease(c, app.ID)
 	if err != nil || rel == nil {
-		return err
+		return nil, err
 	}
 	next := *rel
 	next.ID = ""
@@ -46,19 +48,24 @@ func deployTenantPostgresEnv(c tenantDeployClient, appRef string, previous, prom
 	next.Processes = cloneProcesses(rel.Processes)
 	rewriteReleasePostgresURLs(&next, previous, promoted)
 	if envEqual(rel.Env, next.Env) && processesEnvEqual(rel.Processes, next.Processes) {
-		return moveStillDeploys(c, app, rel, previous, promoted)
+		return nil, moveStillDeploys(c, app, rel, previous, promoted)
 	}
 	stampSystemDeployMeta(&next, postgresCutoverNote(previous, promoted))
 	if err := c.CreateRelease(app.ID, &next); err != nil {
-		return err
+		return nil, err
 	}
 	stop := make(chan struct{})
 	timer := time.AfterFunc(instanceReadyTimeout, func() { close(stop) })
 	defer timer.Stop()
 	if err := c.DeployAppRelease(app.ID, next.ID, stop); err != nil {
-		return fmt.Errorf("deploy %s onto %s: %w", app.Name, promoted.App, err)
+		return nil, fmt.Errorf("deploy %s onto %s: %w", app.Name, promoted.App, err)
 	}
-	return nil
+	changed := map[string]string{}
+	for name, p := range next.Processes {
+		maps.Copy(changed, changedURLEnv(rel.Processes[name].Env, p.Env))
+	}
+	maps.Copy(changed, changedURLEnv(rel.Env, next.Env))
+	return changed, nil
 }
 
 // moveStillDeploys is an error when head, which moves app to promoted, is the

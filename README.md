@@ -181,8 +181,9 @@ a primary; the release alone does not change the running process:
    host (the leader's app role login, which replication copied) and the
    promoted resource's own attachments onto that writable login, deploy
    each attached app, and wait for each deploy. The JSON result's
-   `Rewritten` lists exactly those attachments, and `pg:promote` prints the
-   apps and keys it moved (never the URLs). In an app's release only values on
+   `Rewritten` lists each app that got a new release and the keys that changed in
+   it, and `pg:promote` prints them (never the URLs). A key that only the
+   resource offers is not among them. In an app's release only values on
    the old primary's host, and the `FLYNN_POSTGRES*` markers that name it,
    change. `PG*` and `POSTGRES_*` variables you set yourself stay as they are.
 
