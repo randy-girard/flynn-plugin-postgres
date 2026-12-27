@@ -243,6 +243,9 @@ func (h *handler) replaceFollower(t *workTask, old, primary *postgres.Instance, 
 		return err // The copy is complete. The next try goes on from here.
 	}
 	if err == nil {
+		err = h.setAppMeta(nf.App, copyMeta, "") // It goes on, and keeps its release.
+	}
+	if err == nil {
 		_, err = h.moveAttachedApps(t, old, nf)
 		primary = h.primaryOf(old, primary) // A failover may have changed it while the apps moved.
 	}
@@ -349,17 +352,7 @@ func (h *handler) startedReplacement(old, primary *postgres.Instance) (*postgres
 }
 
 func (h *handler) markReplacement(nf, old *postgres.Instance) error {
-	if h.client == nil {
-		return nil
-	}
-	app, err := h.client.GetApp(nf.App)
-	if err != nil {
-		return err
-	}
-	next := *app
-	next.Meta = cloneEnv(app.Meta)
-	next.Meta[replacesFollowerMeta] = old.App
-	return h.client.UpdateAppMeta(&next)
+	return h.setAppMeta(nf.App, replacesFollowerMeta, old.App)
 }
 
 // namedReplacement is the replacement of old that a resource names, if any: one that named
@@ -423,7 +416,7 @@ func (h *handler) startReplacement(t *workTask, old, primary *postgres.Instance)
 		return nil, err
 	}
 	h.replacing.Store(nf.App, joining)
-	err = h.startInstance(nf)
+	err = h.startCopy(nf)
 	if cur := h.store.Known(nf.ID); err == nil && cur != nil && cur.LeaderID != nf.LeaderID {
 		// A failover changed the primary before nf had a release to change.
 		err = h.retargetFollowerJob(cur)

@@ -130,8 +130,10 @@ type Instance struct {
 	// Starting is set while this process creates the instance's app. Until
 	// then a missing app does not mean that the instance was deleted.
 	Starting bool `json:"-"`
-	Nodes    int
-	Runtime  string
+	// CopyOf goes into the metadata of the instance's app: which data it copies.
+	CopyOf  string `json:"-"`
+	Nodes   int
+	Runtime string
 	// Disk is the data volume size in bytes from the provider config
 	// (addons:create --disk or the runtime's disk). Zero sizes the volume
 	// from the published runtime, or the leader's volume for a follower.

@@ -17,6 +17,7 @@ type replaceCtl struct {
 	created, deleted []string
 	failScale        error
 	failPut          error
+	onPut            func(*ct.Resource)
 	failMeta         error
 }
 
@@ -39,6 +40,9 @@ func (c *replaceCtl) UpdateAppMeta(app *ct.App) error {
 }
 
 func (c *replaceCtl) PutResource(r *ct.Resource) error {
+	if c.onPut != nil {
+		c.onPut(r)
+	}
 	if c.failPut != nil {
 		return c.failPut
 	}
@@ -60,8 +64,11 @@ func (c *replaceCtl) CreateApp(app *ct.App) error {
 	app.ID = app.Name
 	c.mu.Lock()
 	c.created = append(c.created, app.Name)
-	c.apps[app.Name] = app
+	c.apps[app.Name] = copyApp(app)
 	c.mu.Unlock()
+	if c.onCreateApp != nil {
+		c.onCreateApp(app)
+	}
 	return nil
 }
 

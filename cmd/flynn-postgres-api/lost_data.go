@@ -80,7 +80,10 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 		if h.neverServed(old.App) {
 			return nil
 		}
-		return fmt.Errorf("%w, so %s stays: read %s: %w", errDataUnknown, old.App, old.App, err)
+		var noted bool
+		if had, noted = h.copyNote(old.App); !noted {
+			return fmt.Errorf("%w, so %s stays: read %s: %w. Start it again. Or, when %s has all the data, remove %s on the Followers page of the dashboard", errDataUnknown, old.App, old.App, err, primary.App, old.App)
+		}
 	}
 	now, err := readPrimaryData(primary)
 	if err != nil {
@@ -94,6 +97,44 @@ func (h *handler) lostData(primary, old *postgres.Instance) error {
 		why = "lacks changes that " + old.App + " has"
 	}
 	return fmt.Errorf("%s stays, because %w: primary %s %s. Compare the two. To use the copy, run pg:promote --force %s. To give it up, remove %s and add a new follower", old.App, errLastCopy, primary.App, why, old.App, old.App)
+}
+
+// copyMeta is on the app of a copy that an upgrade or a replacement makes: its first release,
+// and which data it has: those that its primary had when the copy began, and before the switch
+// its own. A copy that does not run, because the new image crashes for example, need not be
+// read then. Another primary, a promote and the place of the old instance give it another
+// release. It can have more data then, and the note does not count.
+const copyMeta = "flynn-postgres-copy"
+
+// startCopy is startInstance for a copy that has no place yet.
+func (h *handler) startCopy(nf *postgres.Instance) error {
+	if h.live() && nf != nil {
+		// Without a note the copy stays if it can never be read.
+		if primary, err := h.store.Get(nf.LeaderID); err == nil {
+			if data, err := readPrimaryData(primary); err == nil {
+				data.replayed = data.written
+				nf.CopyOf = data.note()
+			}
+		}
+	}
+	return h.startInstance(nf)
+}
+
+func (d serverData) note() string { return fmt.Sprintf("%s %d", d.system, d.replayed) }
+
+// copyNote is what copyMeta says about app.
+func (h *handler) copyNote(name string) (d serverData, ok bool) {
+	app, err := h.client.GetApp(name)
+	if err != nil {
+		return d, false
+	}
+	f := strings.Fields(app.Meta[copyMeta])
+	if len(f) != 3 || f[0] != app.ReleaseID {
+		return d, false
+	}
+	d.system = f[1]
+	d.replayed, err = strconv.ParseInt(f[2], 10, 64)
+	return d, err == nil
 }
 
 // neverServed is true for an instance whose first copy has not ended, or that is gone.
@@ -229,6 +270,13 @@ func (g *upgradeGuard) switchOver(fol, leader *postgres.Instance) error {
 	if !h.live() {
 		return h.upgradeSwitch(fol, leader)
 	}
+	if has, err := readData(fol); err == nil {
+		// Its primary can lose changes from now on. When this fails, the note from its
+		// start stays.
+		if app, err := h.client.GetApp(fol.App); err == nil {
+			_ = h.setAppMeta(fol.App, copyMeta, app.ReleaseID+" "+has.note())
+		}
+	}
 	if err := h.lostData(leader, fol); err != nil {
 		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: %w", leader.App, err)
 	}
@@ -237,7 +285,7 @@ func (g *upgradeGuard) switchOver(fol, leader *postgres.Instance) error {
 		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: read it: %w", leader.App, err)
 	}
 	// Before the switch: when this process ends in it, the watch finishes it.
-	if err := h.noteData(leader.App, data.system); err != nil {
+	if err := h.setAppMeta(leader.App, dataMeta, data.system); err != nil {
 		return fmt.Errorf("switch %s to its upgraded copy: nothing was changed: note which data it has: %w", leader.App, err)
 	}
 	if err := h.upgradeSwitch(fol, leader); err != nil {
@@ -248,14 +296,17 @@ func (g *upgradeGuard) switchOver(fol, leader *postgres.Instance) error {
 	return nil
 }
 
-func (h *handler) noteData(name, system string) error {
+func (h *handler) setAppMeta(name, key, value string) error {
+	if h.client == nil {
+		return nil
+	}
 	app, err := h.client.GetApp(name)
 	if err != nil {
 		return err
 	}
 	next := *app
 	next.Meta = cloneEnv(app.Meta)
-	next.Meta[dataMeta] = system
+	next.Meta[key] = value
 	return h.client.UpdateAppMeta(&next)
 }
 

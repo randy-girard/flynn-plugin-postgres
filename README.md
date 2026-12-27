@@ -460,6 +460,15 @@ remove it, and try again. A follower that is still being made does not count. To
 copy, run `pg:promote --force <follower>`. To give it up, remove the follower and add a new
 one.
 
+The copy that an upgrade or a replacement makes need not run for this. Its app has a note
+(meta `flynn-postgres-copy`) of what the primary had when the copy began, and of what the
+copy had just before the switch. So when the new image crashes, the copy is deleted if the
+primary still has that data, and the next upgrade is not refused. The note counts only for
+the first release of the copy. A copy without a note that counts, for example one that an
+older plugin made or one that got another primary, stays while it cannot be read. When the
+primary has all the data, an admin of the app that owns the database can remove the copy on
+the **Followers** page of the dashboard.
+
 The plugin asks again before it deletes an instance that no user asked to delete: a follower
 that it replaces, the copy of an upgrade that failed, an unused copy, and the old primary of
 an upgrade. What can be the last copy stays, and the task or the plugin's log says so.
@@ -792,7 +801,8 @@ A primary on an older image is replaced by a new follower, also when one of its
 other followers is on the current image already. When an earlier run left such a
 new follower behind, the answer names it, and no other one is made. The plugin
 removes it 30 minutes after it was made, unless something uses it or it can have the only
-copy of the data. Run maintenance again then.
+copy of the data. Run maintenance again then. When it stays and its data are not needed,
+remove it on the **Followers** page of the dashboard.
 
 A follower is stopped and started again on the new image. When the controller does
 not start it there, it runs on its old image again and the answer says why. When the

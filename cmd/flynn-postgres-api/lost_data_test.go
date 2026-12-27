@@ -457,3 +457,168 @@ func (c noMarks) UpdateAppMeta(app *ct.App) error {
 	}
 	return c.Client.UpdateAppMeta(app)
 }
+
+// crashes makes the job of the instance app end again and again. It cannot be read then.
+func (r *promoteRig) crashes(app string) {
+	r.node(app).unreadable = true
+	before := r.h.jobs
+	r.h.jobs = func(name string) ([]*ct.Job, error) {
+		if name == app || name == "id-"+app {
+			return []*ct.Job{{State: ct.JobStateDown}, {State: ct.JobStateDown}, {State: ct.JobStatePending}}, nil
+		}
+		if before != nil {
+			return before(name)
+		}
+		return r.ctl.JobList(name)
+	}
+}
+
+// A copy that does not run any more, because the new image crashes for example, cannot say what
+// it has. What its primary had when the copy began tells it.
+func TestACopyThatDoesNotRunIsJudgedByItsNote(t *testing.T) {
+	for name, tc := range map[string]struct {
+		whole bool // it ran, and what fails is the switch
+		lose  func(r *promoteRig, leader string)
+		stays string
+	}{
+		"it never ran":                         {},
+		"it ran":                               {whole: true},
+		"never, and the primary lost its data": {lose: (*promoteRig).losesItsData, stays: "only copy"},
+		"it ran, the primary lost its data":    {whole: true, lose: (*promoteRig).losesItsData, stays: "only copy"},
+		"it ran, the primary lost changes":     {whole: true, lose: func(r *promoteRig, leader string) { r.node(leader).wal = 5050 }, stays: "only copy"},
+		"it ran, the primary is away":          {whole: true, lose: func(r *promoteRig, leader string) { r.node(leader).unreadable = true }, stays: "not known"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig, leader := upgradeRig(t)
+			rig.store.SetLiveProgress(nil)
+			opts := rig.h.imageRefreshOptions(leader)
+			opts.Timeout = 5 * time.Second
+			var copied string
+			breaks := func() {
+				rig.crashes(copied)
+				if tc.lose != nil {
+					tc.lose(rig, leader.App)
+				}
+			}
+			follow, sw := opts.AfterFollow, opts.Switch
+			opts.AfterFollow = func(fol *postgres.Instance) error {
+				copied = fol.App
+				if err := follow(fol); err != nil {
+					return err
+				}
+				n := rig.node(copied)
+				n.recovery, n.replay = true, 5000
+				if tc.whole {
+					return nil
+				}
+				breaks()
+				return errors.New("it does not start")
+			}
+			opts.Switch = func(fol, leader *postgres.Instance) error {
+				rig.node(leader.App).wal, rig.node(copied).replay = 5100, 5100
+				if err := sw(fol, leader); err == nil {
+					return errors.New("fixture: it switched")
+				}
+				breaks()
+				return errors.New("no switch")
+			}
+			rig.ctl.failUpdate = func(app *ct.App) error {
+				if app.Meta[pluginkit.MetaSwitch] != "" {
+					return errors.New("no switch")
+				}
+				return nil
+			}
+			task, err := rig.upgrades(leader, opts)
+			if err != nil || task.Status != postgres.TaskFailed || strings.Contains(task.Error, "fixture") || copied == "" {
+				t.Fatalf("%+v %v", task, err)
+			}
+			_, gone := rig.ctl.GetApp("id-" + copied)
+			if (gone == nil) != (tc.stays != "") || !strings.Contains(task.Error, tc.stays) {
+				t.Errorf("%v; %+v", gone, task)
+			}
+		})
+	}
+}
+
+// The reaper of the plugin and the next upgrade meet a copy that stopped running after the
+// upgrade that made it.
+func TestADeadCopyDoesNotBlockTheNextUpgrade(t *testing.T) {
+	rig, leader, _ := lostRig(t)
+	rig.ctl.failUpdate = func(app *ct.App) error {
+		if app.Meta[pluginkit.MetaSwitch] != "" {
+			return errors.New("no switch")
+		}
+		return nil
+	}
+	opts := rig.h.imageRefreshOptions(leader)
+	opts.AfterDrop = func(*postgres.Instance) error { return errors.New("the API process ended") }
+	task, err := rig.upgrades(leader, opts)
+	if err != nil || task.Status != postgres.TaskFailed || task.FollowerID == "" {
+		t.Fatalf("%+v %v", task, err)
+	}
+	rig.ctl.failUpdate = nil
+	var copied string
+	for name, app := range rig.ctl.apps {
+		if app.Meta[copyMeta] != "" {
+			copied = name
+		}
+	}
+	if copied == "" {
+		t.Fatal("no copy is noted")
+	}
+	rig.crashes(copied)
+	if err := rig.h.refuseUpgradeOfLostData(leader); err != nil {
+		t.Errorf("the next upgrade: %v", err)
+	}
+	if err := rig.h.keepOrphan(copied); err != nil {
+		t.Errorf("the reaper: %v", err)
+	}
+	// Another primary or a promote is another release. It can have more than its note says.
+	rel, err := rig.ctl.GetAppRelease(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel.ID = ""
+	if err := errors.Join(rig.ctl.CreateRelease(copied, rel), rig.ctl.SetAppRelease(copied, rel.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.h.keepOrphan(copied); !errors.Is(err, errDataUnknown) {
+		t.Errorf("after another release: %v", err)
+	}
+	// The refusal says what the user can do, and that works.
+	if err := rig.h.refuseUpgradeOfLostData(leader); err == nil || !strings.Contains(err.Error(), "remove "+copied+" on the Followers page") {
+		t.Errorf("the next upgrade: %v", err)
+	}
+	if err := rig.h.removeFollower(copied); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.ctl.GetApp(copied); !isNotFound(err) {
+		t.Errorf("the removed copy: %v", err)
+	}
+	if err := rig.h.refuseUpgradeOfLostData(leader); err != nil {
+		t.Errorf("the upgrade after that: %v", err)
+	}
+}
+
+// It goes on in its place, so what it had at first says little.
+func TestAReplacementInItsPlaceHasNoNote(t *testing.T) {
+	rig, ctl, leader, fol := brokenFollowerRig(t)
+	ctl.failDeploy, rig.onRestart = nil, rig.copies
+	noted, atMove := "", "no move"
+	ctl.onCreateApp = func(app *ct.App) { noted = app.Meta[copyMeta] }
+	ctl.onPut = func(r *ct.Resource) {
+		if app, err := ctl.GetApp(r.Env["FLYNN_POSTGRES"]); err == nil && app.Name != fol.App {
+			atMove = app.Meta[copyMeta]
+		}
+	}
+	if err := rig.h.recreateFollower(nil, fol, leader); err != nil {
+		t.Fatal(err)
+	}
+	made := ctl.newApps()
+	if len(made) != 1 || !strings.HasSuffix(noted, " id 5000") || atMove != "" {
+		t.Fatalf("made %v, noted %q, then %q", made, noted, atMove)
+	}
+	if app, err := ctl.GetApp(made[0]); err != nil || app.Meta[copyMeta] != "" {
+		t.Errorf("%+v %v", app, err)
+	}
+}

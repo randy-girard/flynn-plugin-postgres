@@ -16,6 +16,7 @@ import (
 	"github.com/randy-girard/flynn/pkg/dbruntime"
 	"github.com/randy-girard/flynn/pkg/httphelper"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
+	"github.com/randy-girard/flynn/pkg/random"
 )
 
 // instanceReadyTimeout is how long pg:wait will poll for the new postgres
@@ -452,6 +453,11 @@ func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Ins
 		if leader != nil && leader.App != "" {
 			app.Meta["flynn-postgres-leader"] = leader.App
 		}
+	}
+	if inst.CopyOf != "" {
+		// It is there before the job is: this process can end at any time.
+		release.ID = random.UUID()
+		app.Meta[copyMeta] = release.ID + " " + inst.CopyOf
 	}
 	if err := c.CreateApp(app); err != nil {
 		return err
@@ -1001,7 +1007,7 @@ func (h *handler) startImageSwap(inst *postgres.Instance, opts postgres.UpgradeO
 		return err
 	}
 	if left != "" {
-		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it or it can have the only copy of the data. Then try again", left, int(orphanFollowerGrace.Minutes()))
+		return fmt.Errorf("%s, which was made to take its place, is still there. The plugin removes it %d minutes after it was made, unless something uses it or it can have the only copy of the data. Then try again. When it stays and its data are not needed, remove it on the Followers page of the dashboard", left, int(orphanFollowerGrace.Minutes()))
 	}
 	claimed := false
 	if err := h.locked(inst.App, func() { claimed = claimImageSwap(h.client, inst.App, imageSwapClaimToken()) }); err != nil {

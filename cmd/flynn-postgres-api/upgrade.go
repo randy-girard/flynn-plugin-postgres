@@ -19,7 +19,7 @@ func (h *handler) afterFollow() func(*postgres.Instance) error {
 		if h == nil || !h.live() {
 			return nil
 		}
-		err := h.startInstance(fol)
+		err := h.startCopy(fol)
 		if h.log != nil {
 			app := ""
 			if fol != nil {

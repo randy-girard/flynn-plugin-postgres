@@ -421,7 +421,9 @@ func (c *promoteCtl) CreateRelease(app string, rel *ct.Release) error {
 		return err
 	}
 	c.n++
-	rel.ID = "rel-" + app + "-" + strconv.Itoa(c.n)
+	if rel.ID == "" { // The controller keeps one that is given.
+		rel.ID = "rel-" + app + "-" + strconv.Itoa(c.n)
+	}
 	rel.AppID = app
 	cp := *rel
 	c.releases[rel.ID] = &cp
