@@ -253,6 +253,12 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	if err != nil {
 		return nil, fmt.Errorf("promote refused: %w; nothing was changed", err)
 	}
+	if sw.onlyCopy {
+		// When this fails, fol is stopped, and only the note tells what it has.
+		if err := h.noteOnlyCopyOf(fol); err != nil {
+			return nil, fmt.Errorf("promote refused: note that %s can have the only copy of changes: %w; nothing was changed", fol.App, err)
+		}
+	}
 	kept, err := h.runSwitch(sw)
 	if err != nil {
 		return nil, err
@@ -272,8 +278,16 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		opts.Note = sw.note
 		err = h.recordPromotion(res, opts)
 	}
+	unmarked := errors.Is(err, errNotMarked)
+	if unmarked && opts.PrimaryDown {
+		err = nil // The watch has its new primary, and does the rest (startSettling).
+	}
 	if err == nil {
 		err = kept
+	}
+	if unmarked {
+		_ = h.noteKept(leader.App) // Else its record tells the same, as long as it runs on this release.
+		return res, err
 	}
 	return res, errors.Join(err, instanceAdoption().Done(h.client, leader.App))
 }
@@ -334,6 +348,7 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, opts promoteOptio
 		return nil
 	}
 	app := res.Promoted.App
+	var others error
 	var left []string
 	step := func(what string, err error) {
 		if err != nil {
@@ -345,7 +360,8 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, opts promoteOptio
 		step("mark "+res.PreviousLeader.App+" as retired", h.stampIsolatedRole(res.PreviousLeader))
 		step("name it in the resource whose name it serves", h.nameServingPrimary(res))
 		h.logSync(res.PreviousLeader)
-		step("restart the other followers", h.retargetFollowerJobs(res.Promoted, opts.Note))
+		others = h.retargetFollowerJobs(res.Promoted, opts.Note)
+		step("restart the other followers", others)
 		_ = h.ensureAutoFailoverReplica(nil, res.Promoted)
 	}
 	if opts.PrimaryDown {
@@ -362,7 +378,12 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, opts promoteOptio
 		if h.log != nil {
 			h.log.Error("failover is not complete", "app", app, "err", err)
 		}
-		return nil
+		if !errors.Is(others, errNotMarked) {
+			return nil
+		}
+	}
+	if errors.Is(others, errNotMarked) {
+		return notMarked{err}
 	}
 	return err
 }
@@ -449,10 +470,10 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 		}
 		return h.finishCopyLogin(now)
 	}
-	if noted, err := h.noted(before); err != nil {
+	if why, err := h.ownData(before); err != nil {
 		return nil, fmt.Errorf("unfollow refused: %w; nothing was changed", err)
-	} else if noted {
-		return nil, fmt.Errorf("unfollow refused: it can have the only copy of changes. %s. Nothing was changed", h.useOrGiveUp(before))
+	} else if why != "" {
+		return nil, fmt.Errorf("unfollow refused: %s. Nothing was changed", why)
 	}
 	next := *before
 	next.Role = postgres.RoleStandalone
@@ -614,6 +635,9 @@ type followerWAL struct {
 	received, replayed int64
 	// waits is the third value of sqlReceiveReplay.
 	waits bool
+	// started is whether postgres knows no received position: it has started since, and its
+	// primary has sent nothing. It can still replay what it has on its disk.
+	started bool
 }
 
 func readFollowerWAL(connURL string) (at followerWAL, err error) {
@@ -625,22 +649,23 @@ func readFollowerWAL(connURL string) (at followerWAL, err error) {
 	if !ok {
 		return at, errors.New("unreadable receive/replay position")
 	}
-	return followerWAL{max(received, replayed), replayed, strings.HasSuffix(firstSQLLine(out), "|1")}, nil
+	return followerWAL{max(received, replayed), replayed, strings.HasSuffix(firstSQLLine(out), "|1"), received == 0}, nil
 }
 
 // readApplied tells how far a follower is that receives nothing more, and whether it has
 // replayed all. When its primary was killed, what it received can end in a part of a record.
 // Postgres never replays that, and drops it at the promote. Two looks have to find the follower
-// at the same place, and waiting.
+// at the same place, and waiting. Without a received position they need not find it waiting: a
+// promote replays all that is on the disk in any case.
 func readApplied(connURL string) (at followerWAL, all bool, err error) {
 	at, err = readFollowerWAL(connURL)
-	if err == nil && at.replayed < at.received && at.waits {
+	if err == nil && (at.started && !at.waits || at.replayed < at.received && at.waits) {
 		first := at
 		time.Sleep(manualPoll)
 		at, err = readFollowerWAL(connURL)
 		all = at == first
 	}
-	return at, err == nil && (all || at.replayed == at.received), err
+	return at, err == nil && (all || at.replayed == at.received && (at.waits || !at.started)), err
 }
 
 // waitApplied waits until a follower whose primary was just stopped has

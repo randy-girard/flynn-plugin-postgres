@@ -38,6 +38,7 @@ type pgNode struct {
 	replay     int64 // pg_last_wal_replay_lsn on a standby
 	received   int64 // pg_last_wal_receive_lsn, when that is more
 	torn       bool  // received ends in a part of a record, which is never replayed
+	fresh      bool  // it started without its primary: postgres knows no received position
 	unreadable bool  // SQL fails (unreachable)
 	// stuck keeps the node in recovery whatever role the release says.
 	stuck bool
@@ -755,6 +756,9 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 			waits := 0
 			if (n.torn || n.received <= n.replay) && !receives {
 				waits = 1
+			}
+			if n.fresh {
+				return fmt.Sprintf("0|%d|%d", n.replay, waits), nil
 			}
 			return fmt.Sprintf("%d|%d|%d", max(n.received, n.replay), n.replay, waits), nil
 		case sqlWriteProbe:

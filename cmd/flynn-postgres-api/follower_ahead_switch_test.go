@@ -253,7 +253,7 @@ func TestTheRestOfAPromoteKnowsWhoHadMore(t *testing.T) {
 }
 
 // The other followers do not hold up a promote: they are asked at the same time, and one that
-// takes the connection and answers nothing is left out.
+// takes the connection and answers nothing can have more.
 func TestSlowFollowersDoNotHoldUpAPromote(t *testing.T) {
 	r := newCutOffRig(t)
 	r.onRestart = nil
@@ -286,8 +286,13 @@ func TestSlowFollowersDoNotHoldUpAPromote(t *testing.T) {
 	if took > 4*othersWait {
 		t.Errorf("it took %s", took)
 	}
-	if len(note) != 1 || note[noteHadMorePrefix+r.fol.App] != "4000 4500" {
+	if len(note) != 1+len(slow) || note[noteHadMorePrefix+r.fol.App] != "4000 4500" {
 		t.Errorf("%v", note)
+	}
+	for app := range slow {
+		if note[noteHadMorePrefix+app] != "4000 0" {
+			t.Errorf("%s: %v", app, note)
+		}
 	}
 }
 

@@ -527,9 +527,27 @@ func (h *handler) noteAhead(fol, primary *postgres.Instance) (has *serverData, s
 	}
 	ahead, err := h.wasAhead(fol, had)
 	if err == nil && !ahead {
-		h.setAhead(fol, strings.TrimSpace(fmt.Sprintf("%s %d %s", had.system, had.started, h.volumeOf(fol.App))))
+		h.setAhead(fol, h.aheadNote(fol, had))
 	}
 	return &had, ahead
+}
+
+// aheadNote is the value of aheadMeta for fol, which has had.
+func (h *handler) aheadNote(fol *postgres.Instance, had serverData) string {
+	return strings.TrimSpace(fmt.Sprintf("%s %d %s", had.system, had.started, h.volumeOf(fol.App)))
+}
+
+// noteOnlyCopyOf is noteAhead for a caller that has the lock of fol, and knows that fol can have
+// the only copy of changes. A note that is there stays.
+func (h *handler) noteOnlyCopyOf(fol *postgres.Instance) error {
+	if noted, err := h.noted(fol); noted || err != nil {
+		return err
+	}
+	had, err := readData(fol)
+	if err != nil {
+		return err
+	}
+	return h.setAppMeta(fol.App, aheadMeta, h.aheadNote(fol, had))
 }
 
 // hasAllOf tells whether now, the data of a primary, have all of had, those of its follower fol.
@@ -558,7 +576,8 @@ var othersWait = 2 * time.Second
 // have more than sw.fol. No primary runs now. The new one can take the name of the old one, and
 // then they follow it before its promote is recorded: later nobody can tell. What a follower has
 // received it replays, so that counts. When sw.fol has other data than its primary, so has each of
-// them. One that does not answer is treated as if it had not more.
+// them. One that does not answer, or still replays what it has on its disk, can have more: the
+// note says so with 0 for its position. One whose first copy has not ended has nothing.
 func (h *handler) noteHadMore(sw *dbSwitch, note map[string]string) {
 	leader := h.store.Known(sw.leader.ID)
 	if leader == nil {
@@ -582,6 +601,9 @@ func (h *handler) noteHadMore(sw *dbSwitch, note map[string]string) {
 		go func() {
 			for {
 				at, all, err := readApplied(postgres.ProbeURL(fol.MaintenanceURL(), ""))
+				if err == nil && at.started && !at.waits {
+					err = errors.New("it still replays what it has on its disk")
+				}
 				if err == nil || !time.Now().Before(end) {
 					got <- look{fol.App, at, all, err}
 					return
@@ -609,8 +631,33 @@ func (h *handler) noteHadMore(sw *dbSwitch, note map[string]string) {
 		break
 	}
 	for app := range others {
-		h.logSwitch("a follower did not answer, so it is not known whether it has more than the one that is promoted", "app", app, "promoted", sw.fol.App)
+		if h.neverServed(app) {
+			continue
+		}
+		note[noteHadMorePrefix+app] = fmt.Sprintf("%d 0", sw.applied.replayed)
+		h.logSwitch("a follower did not answer, so it can have more than the one that is promoted, and gets a new copy of the data", "app", app, "promoted", sw.fol.App)
 	}
+}
+
+// markHadMore is what is left of retargetFollowerJobs when another failover came first: the
+// releases of the followers in note say what noteHadMore found. The error is errNotMarked.
+func (h *handler) markHadMore(note map[string]string) error {
+	var errs []error
+	for key, hadMore := range note {
+		app, ok := strings.CutPrefix(key, noteHadMorePrefix)
+		if !ok {
+			continue
+		}
+		fol, err := h.liveInstance(app)
+		if err == nil && fol.Role == postgres.RoleFollower && fol.HadMore == "" {
+			fol.HadMore = hadMore
+			err = h.stampIsolatedRole(fol)
+		}
+		if err != nil && !isNotFound(err) {
+			errs = append(errs, fmt.Errorf("%w: %s: %w", errNotMarked, app, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ownData is why nothing here may restart fol as a follower, "" when it may: fol has data that
@@ -629,7 +676,11 @@ func (h *handler) ownData(fol *postgres.Instance) (string, error) {
 	if err != nil || rel == nil || rel.Env[postgres.EnvHadMore] == "" {
 		return "", err
 	}
-	return "it had more than the follower that was promoted, so a new copy of the data replaces it after " + followerCutOff.String(), nil
+	why := "it had more than the follower that was promoted"
+	if strings.HasSuffix(rel.Env[postgres.EnvHadMore], " 0") {
+		why = "it did not answer when another follower was promoted, and can have had more"
+	}
+	return why + ", so a new copy of the data replaces it after " + followerCutOff.String(), nil
 }
 
 // setAhead does nothing when another change has the lock of fol, or when the controller does

@@ -444,24 +444,31 @@ func (h *handler) fenceOneRetired(t *workTask, inst *postgres.Instance) error {
 
 // retargetFollowerJobs restamps each user follower of primary and restarts
 // its job when the release changed, or when an earlier try left it without a
-// job on that release. One that had more than primary (noteHadMore, in note) does not start.
+// job on that release. One that had more than primary (noteHadMore, in note) does not start. The
+// error is errNotMarked when the release of such a one does not say so.
 func (h *handler) retargetFollowerJobs(primary *postgres.Instance, note map[string]string) error {
 	if h == nil || h.store == nil || primary == nil {
 		return nil
 	}
 	var errs []string
+	marked := true
 	for _, fol := range h.userFollowers(primary) {
 		if err := h.retargetFollowerJob(fol, note[noteHadMorePrefix+fol.App]); err != nil && !isNotFound(err) {
 			errs = append(errs, fol.App+": "+err.Error())
+			marked = marked && !errors.Is(err, errNotMarked)
 			if h.log != nil {
 				h.log.Error("retarget follower", "app", fol.App, "err", err)
 			}
 		}
 	}
-	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "; "))
+	if len(errs) == 0 {
+		return nil
 	}
-	return nil
+	err := errors.New(strings.Join(errs, "; "))
+	if !marked {
+		return notMarked{err}
+	}
+	return err
 }
 
 // userFollowers are the followers of primary without the replica of the platform.
@@ -482,17 +489,20 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance, hadMore string) er
 		return nil
 	}
 	before, err := h.releaseOf(fol.App)
-	if err != nil || before == nil {
-		return err
-	}
 	next := *fol
-	next.HadMore = firstNonEmptyLocal(hadMore, before.Env[postgres.EnvHadMore])
-	if err := h.stampIsolatedRole(&next); err != nil {
+	if err == nil && before != nil {
+		next.HadMore = firstNonEmptyLocal(hadMore, before.Env[postgres.EnvHadMore])
+		err = h.stampIsolatedRole(&next)
+	}
+	if err != nil && hadMore != "" && !isNotFound(err) {
+		return notMarked{err}
+	}
+	if err != nil || before == nil {
 		return err
 	}
 	if why, err := h.ownData(fol); err != nil {
 		return err
-	} else if why != "" {
+	} else if why != "" && !h.lostItsHost(fol, next.HadMore) {
 		h.logFailover("follower not restarted for its new primary", "app", fol.App, "reason", why)
 		return nil
 	}
@@ -515,6 +525,21 @@ func (h *handler) retargetFollowerJob(fol *postgres.Instance, hadMore string) er
 		return err
 	}
 	return h.scaleTo(fol.App, after.ID, instanceScaleOptions())
+}
+
+// lostItsHost tells whether fol, with hadMore in its release, gave no answer at the promote and no
+// job of it is up. The scheduler starts it on another host, with an empty volume. On its old
+// release it would wait there for the old primary for ever.
+func (h *handler) lostItsHost(fol *postgres.Instance, hadMore string) bool {
+	if !strings.HasSuffix(hadMore, " 0") {
+		return false
+	}
+	noted, err := h.noted(fol)
+	if err != nil || noted {
+		return false
+	}
+	jobs, err := h.listAppJobs(fol.App)
+	return err == nil && upRelease(jobs) == ""
 }
 
 func (h *handler) rejectPlatformReplicaControl(id string) error {

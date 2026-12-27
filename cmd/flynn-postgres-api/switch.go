@@ -88,6 +88,16 @@ var errUnfinished = errors.New("a step after the switch failed")
 // old primary.
 var errLater = errors.New("a later change of its new primary is not finished")
 
+// errNotMarked says that the release of a follower that can have more than the new primary does
+// not say so yet. It may not follow then: nobody can compare the two again. The switch stays
+// stored until it does, however long that takes. It keeps no failover away.
+var errNotMarked = errors.New("the release of a follower that can have more than the new primary does not say so yet")
+
+// notMarked is an error that is errNotMarked too.
+type notMarked struct{ error }
+
+func (notMarked) Is(target error) bool { return target == errNotMarked }
+
 // dbSwitch makes fol the primary. Without leader there is none to stop.
 type dbSwitch struct {
 	kind        string
@@ -947,7 +957,7 @@ func (h *handler) settleSwitch(app *ct.App, held string, heldCheck func() error,
 		return "", fmt.Errorf("store that %s stays: %w", s.New.App, err)
 	}
 	if err := h.finishSwitch(s); err != nil {
-		if !giveUp(err) {
+		if errors.Is(err, errNotMarked) || !giveUp(err) {
 			return "", fmt.Errorf("%s: %w: %w", kind, errUnfinished, err)
 		}
 		h.reportUnfinished(s, err)
@@ -1072,6 +1082,9 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 // none any more: a failover followed. To record the promote now would make was a
 // primary again, next to the one that serves.
 func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance) error {
+	if err := h.markHadMore(s.Note); err != nil {
+		return err
+	}
 	if s.Note[noteKind] == switchFailover {
 		return nil // The apps use a name that went to the successor.
 	}

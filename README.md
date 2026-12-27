@@ -256,7 +256,9 @@ never replays such a part, and drops it at the promote. The plugin goes on when 
 still at the same place in two looks a second apart, the follower receives nothing, and its
 startup process waits for more WAL (`wait_event` `RecoveryWalStream` or
 `RecoveryRetrieveRetryInterval`). A replay that is slow, paused, delayed or held up by a query has
-another wait event: the promote waits for it for up to 20 seconds, and is refused then. The
+another wait event: the promote waits for it for up to 20 seconds, and is refused then. When the
+part of the record is hundreds of MB long, postgres reads it again and again, and the promote can be
+refused for a minute or two. Run it again then; the watch does that by itself. The
 database role needs `pg_monitor` for this. The plugin gives it to each new database. One from
 before October 2026 can lack it: such a promote is refused there.
 
@@ -445,7 +447,8 @@ then records it; if the check fails it stays a follower. The upstream keeps
 running, and the copy no longer receives its writes. Then the copy's app role
 gets its own password, and the resource hands out that login. If that part
 fails the command says so; run `pg:unfollow` again to finish it. A follower with changes that
-its primary lacks is refused ("A primary that lost its data").
+its primary lacks is refused, and so is one that waits for a new copy after a failover or a
+promote ("A primary that lost its data").
 
 There is no in-place resize or upgrade. `flynn pg:upgrade` (and dashboard
 Upgrade) copies the primary, switches to the copy, then recreates each
@@ -535,11 +538,16 @@ The release of a follower that had more says so: `FLYNN_POSTGRES_HAD_MORE` has t
 the promoted follower and its own. The plugin does not restart it, no failover goes to it, and
 `pg:promote` refuses it without `--force`. After 10 minutes a new copy of the data replaces it,
 also when it is connected and when the primary writes nothing. What it had more counts as given
-up. When the new primary loses other data later, the follower stays as described above.
+up. `pg:unfollow` refuses it until then, because it can have a mix of the data. When the new primary
+loses other data later, the follower stays as described above. When the controller cannot write
+that release, the switch stays stored until it can, and the watch or `pg:promote` again finishes it.
 
-A follower that did not answer in that time starts again for the new primary, and the plugin
-writes that to its log. When it had more, it can follow with a mix of the data. When the plugin
-still sees it ahead of the primary, it gets the note above, and you decide.
+A follower that did not answer in that time can have had more, and nobody can find out later. For
+example, its host is lost with that of the primary, or it has just started and still replays the
+WAL on its disk. It is treated the same: its release has 0 as its own position, and it gets a new
+copy, maybe without need. When no job of it is up, it starts for the new primary at once. Until the
+new copy is there it does not count as healthy. A follower whose first copy has not ended has nothing
+to lose, and starts again for the new primary as usual.
 
 `pg:upgrade` and `pg:maintenance` are refused for a primary with an empty volume and for one
 that lacks changes of a follower, and nothing is changed. They are also refused while the
@@ -659,7 +667,7 @@ is a fallback.
 | `flynn pg:follow [--runtime <name>] [--auto-failover]` | Create a streaming read-only follower |
 | `flynn pg:wait` | Print live copy progress and block until follower lag is zero |
 | `flynn pg:promote [--force] <follower>` | Switchover: refuse unless the follower has the primary's position, stop and retire the primary, restart the follower as the primary, verify it accepts a write, then move the primary's apps to it (`--force`: the primary cannot be read, or lacks changes that the follower has; unreceived writes are lost) |
-| `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL. Refused for a follower with changes that its primary lacks: use `pg:promote --force` |
+| `flynn pg:unfollow <follower>` | Restart the follower as a standalone writable copy, verify it accepts a write, and give it its own writable login. Attach the resource again for a writable URL. Refused for a follower with changes that its primary lacks (use `pg:promote --force`), and while a follower waits for a new copy after a promote |
 | `flynn pg:upgrade` | Follow, wait with live progress, promote, then recreate followers |
 | `flynn pg:dump` | When remote object storage is configured, write each logical database there and print the timestamp. While the cluster blobstore is still the built-in store, the dashboard Backup tab downloads and restores a file instead. Pass the instance name when the app has more than one Postgres resource. A follower is refused, except one that has [changes that its primary lost](#a-primary-that-lost-its-data) |
 | `flynn pg:backups [<resource>]` | List backup timestamps. Pass the instance name when the app has more than one Postgres resource |

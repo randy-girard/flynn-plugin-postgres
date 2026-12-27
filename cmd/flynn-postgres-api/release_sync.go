@@ -141,6 +141,14 @@ func (h *handler) promoteAgain(fol *postgres.Instance, rel *ct.Release, opts pro
 		return nil, fmt.Errorf("promote refused: %w", err)
 	}
 	defer release()
+	// With --force this goes on when the rest of that promote cannot be done yet.
+	s, err := h.switchOn(old.App)
+	if err != nil {
+		return nil, fmt.Errorf("promote refused: read what is left of the promote of %s: %w; nothing was changed", fol.App, err)
+	}
+	if s != nil {
+		opts.Note = s.Note
+	}
 	if !writable {
 		if !opts.Force {
 			return nil, fmt.Errorf("promote refused: %w", refuseUnfinished(fol.App, old.App))

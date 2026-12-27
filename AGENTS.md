@@ -41,8 +41,10 @@ A server that cannot be read is an error (`errDataUnknown`) and no permission. A
 alone does not show that a primary has the data of its follower: one on an older volume passes it, so
 `noteAhead` marks the follower before that. A restart can destroy the data that only such a follower
 has, so a step that restarts a follower asks `ownData` first. Compare followers with each other only
-while no primary runs (`noteHadMore`): later they can have WAL of the new one. When the new primary stays and only the rest fails, the switch
-stays stored for another try (`errUnfinished`); it must not keep a failover away.
+while no primary runs (`noteHadMore`): later they can have WAL of the new one. So the switch stays
+stored until the release of each such follower says it (`errNotMarked`). When the new primary stays
+and only the rest fails, the switch stays stored for another try (`errUnfinished`). Neither may keep
+a failover away.
 `cli.job_token` is true (NEW-88): `flynn pg:<task>` runs
 `/bin/flynn-postgres-api task ...` as a plugin CLI job with
 `FLYNN_PLUGIN_TOKEN`/`FLYNN_PLUGIN_URL`, and the API accepts the
