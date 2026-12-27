@@ -515,6 +515,10 @@ again when that answers with the same database (`system_identifier`); until then
 files stay. A primary that came back on an empty volume has another database, so the log of
 the follower says that, and the follower waits: it can have the only copy.
 
+A follower copies its primary into `/data/.flynn-copy` and moves `PG_VERSION` to `/data`
+last. When its job is killed in the copy, the next start sees no `PG_VERSION`, or no
+`global/pg_control` after an older version of the plugin, and copies again.
+
 Any other follower of a primary that came back empty keeps its data, also over a restart,
 and does not replicate. Its log says `database system identifier differs between the primary
 and standby`. `pg:promote --force <follower>` makes it the primary.

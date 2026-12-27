@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -309,14 +310,14 @@ func TestStartScriptDoesNotExecAShellFunction(t *testing.T) {
 	if !strings.Contains(src, "pg_basebackup") || !strings.Contains(src, "FLYNN_POSTGRES_PRIMARY_URL") {
 		t.Fatal("followers must pg_basebackup from POSTGRES_PRIMARY_URL")
 	}
-	backup := strings.Index(src, `follower_basebackup "${primary_url}"`)
+	backup := strings.Index(src, `copy_primary "${primary_url}" /data`)
 	if backup < 0 {
-		t.Fatal("followers must seed with follower_basebackup")
+		t.Fatal("followers must seed with copy_primary")
 	}
 	if gate := strings.Index(src, `primary_url="${FLYNN_POSTGRES_PRIMARY_URL:-`); gate < 0 || gate > backup {
 		t.Fatal("pg_basebackup must run when FLYNN_POSTGRES_PRIMARY_URL is set; gating on POSTGRES_PRIMARY_URL initdb's the follower, which enters standby with no primary_conninfo and the image swap waits forever")
 	}
-	wipe, ask := strings.Index(src, "find /data -mindepth 1 -delete"), strings.Index(src, `until same_database "${primary_url}" /data; do`)
+	wipe, ask := strings.Index(src, "\n  done\n  rm -f /data/PG_VERSION\n"), strings.Index(src, `until same_database "${primary_url}" /data; do`)
 	if ask < 0 || wipe < ask || backup < wipe {
 		t.Fatal("a follower may drop its data only when the primary answers, and must copy it again after that (DATA-21)")
 	}
@@ -634,7 +635,7 @@ func TestStartScriptKeepsPrimaryPasswordOffArgv(t *testing.T) {
 		t.Fatal("start.sh passes the primary URL, password included, to pg_basebackup on argv")
 	}
 	fn := startFunction(t, "primary_auth") + startFunction(t, "follower_basebackup")
-	if !strings.Contains(src, "\n    follower_basebackup \"${primary_url}\" /data\n") {
+	if !strings.Contains(src, "\n  follower_basebackup \"$1\" \"${copy}\"\n") {
 		t.Fatal("start.sh must seed a follower with follower_basebackup")
 	}
 	bin := t.TempDir()
@@ -679,7 +680,7 @@ func TestStartScriptKeepsPrimaryPasswordOffArgv(t *testing.T) {
 // database (NEW-213).
 func TestStartScriptReseedsOnlyFromTheSameDatabase(t *testing.T) {
 	src := string(mustRead(t, "start.sh"))
-	if i, j := strings.Index(src, "\n  until same_database "), strings.Index(src, "\n  find /data -mindepth 1 -delete\n"); i < 0 || j < i {
+	if i, j := strings.Index(src, "\n  until same_database "), strings.Index(src, "\n  done\n  rm -f /data/PG_VERSION\n"); i < 0 || j < i {
 		t.Fatal("start.sh deletes the data before it knows that the primary has the same database")
 	}
 	fn := startFunction(t, "primary_auth") + startFunction(t, "same_database")
@@ -710,5 +711,108 @@ func TestStartScriptReseedsOnlyFromTheSameDatabase(t *testing.T) {
 		if argv := string(mustRead(t, bin+"/argv")); strings.Contains(argv, "s3cr") || !strings.Contains(argv, "sslmode=require&replication=true\n") {
 			t.Errorf("%s: argv %s", name, argv)
 		}
+	}
+}
+
+// seedStart runs the part of start.sh that fills the data directory, with dir for /data. The
+// primary has the database 77. breaks is more of the script of pg_basebackup, which has written
+// PG_VERSION by then and writes global/pg_control last.
+func seedStart(t *testing.T, dir, role, reseed, breaks string) (string, error) {
+	t.Helper()
+	src := string(mustRead(t, "start.sh"))
+	from, to := strings.Index(src, "primary_auth() {"), strings.Index(src, "\nconf=/data/postgresql.conf\n")
+	if from < 0 || to < from {
+		t.Fatal("start.sh has another form")
+	}
+	part := strings.ReplaceAll(strings.ReplaceAll(src[from:to], "install -d -o postgres -g postgres -m 0700 /data\n", ""), "/data", dir)
+	bin := t.TempDir()
+	for file, body := range map[string]string{
+		"psql":           "echo '77|1|0/3000018|'",
+		"pg_controldata": `[ -s "$2/global/pg_control" ] && echo "Database system identifier:           $(cat "$2/global/pg_control")" || exit 1`,
+		"initdb":         "echo initdb",
+		"pg_basebackup": `while [ "$1" != -D ]; do shift; done
+[ -z "$(ls -A "$2" 2>/dev/null)" ] || { echo "directory $2 exists but is not empty" >&2; exit 1; }
+mkdir -p "$2/global" "$2/base"; echo 16 > "$2/PG_VERSION"; echo new > "$2/base/1"; echo yes > "$2/.flynn-bootstrapped"
+` + breaks + `
+echo 77 > "$2/global/pg_control"; echo > "$2/standby.signal"`,
+	} {
+		if err := os.WriteFile(bin+"/"+file, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("bash", "-c", "set -euo pipefail\nas_postgres() { \"$@\"; }\nchown() { :; }\nsleep() { echo waits; exit 9; }\n"+part)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "PG_BIN=" + bin, "FLYNN_POSTGRES_ROLE=" + role, "FLYNN_POSTGRES_RESEED=" + reseed, "FLYNN_POSTGRES_PRIMARY_URL=postgres://app@leader.pg-x.discoverd:5432/db_x"}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// A job can be killed at any point of the copy. The next one has to see that there is only a
+// part of a database (NEW-213).
+func TestStartScriptCopiesAgainAfterACopyThatDidNotEnd(t *testing.T) {
+	files := func(dir string, names ...string) {
+		for i := 0; i < len(names); i += 2 {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, names[i])), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, names[i]), []byte(names[i+1]+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	whole := []string{"PG_VERSION", "16", "global/pg_control", "77", "base/1", "old", "base/2", "old"}
+	const killed = "kill -9 $PPID; exit 1"
+	for name, tc := range map[string]struct {
+		has            []string
+		role, reseed   string
+		breaks         []string // of each start before the last one, which works
+		base1          string
+		fails, waiting bool
+	}{
+		"a new follower":                     {role: "follower", base1: "new"},
+		"it was killed in its first copy":    {role: "follower", breaks: []string{killed, killed}, base1: "new"},
+		"it was killed before the sync":      {role: "follower", breaks: []string{`echo 77 > "$2/global/pg_control"; ` + killed}, base1: "new"},
+		"a restart":                          {has: whole, role: "follower", base1: "old"},
+		"a new copy":                         {has: whole, role: "follower", reseed: "r1", base1: "new"},
+		"the new copy was made":              {has: append([]string{".flynn-reseed", "r1"}, whole...), role: "follower", reseed: "r1", base1: "old"},
+		"it was killed in the new copy":      {has: whole, role: "follower", reseed: "r1", breaks: []string{killed, killed}, base1: "new"},
+		"an older start.sh was killed":       {has: []string{"PG_VERSION", "16", "base/1", "half", "base/2", "half"}, role: "follower", reseed: "r1", base1: "new"},
+		"an older one, in its first copy":    {has: []string{"PG_VERSION", "16", "base/1", "half", "base/2", "half"}, role: "follower", base1: "new"},
+		"the primary has another database":   {has: []string{"PG_VERSION", "16", "global/pg_control", "78", "base/1", "old"}, role: "follower", reseed: "r1", base1: "old", fails: true, waiting: true},
+		"a primary without its control file": {has: []string{"PG_VERSION", "16", "base/1", "old"}, role: "primary", base1: "old"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			files(dir, tc.has...)
+			for i, breaks := range tc.breaks {
+				if out, err := seedStart(t, dir, tc.role, tc.reseed, breaks); err == nil {
+					t.Fatalf("start %d was not killed: %s", i, out)
+				}
+			}
+			for range 2 { // The second one finds a whole copy.
+				out, err := seedStart(t, dir, tc.role, tc.reseed, "")
+				if (err != nil) != tc.fails || strings.Contains(out, "waits") != tc.waiting {
+					t.Fatalf("%v: %s", err, out)
+				}
+				if b, _ := os.ReadFile(dir + "/base/1"); strings.TrimSpace(string(b)) != tc.base1 {
+					t.Errorf("base/1 is %q, want %q: %s", b, tc.base1, out)
+				}
+				if tc.base1 != "new" {
+					continue
+				}
+				for _, gone := range []string{"base/2", ".flynn-copy"} {
+					if _, err := os.Stat(filepath.Join(dir, gone)); err == nil {
+						t.Errorf("%s is still there", gone)
+					}
+				}
+				for _, there := range []string{"PG_VERSION", "global/pg_control", ".flynn-bootstrapped", "standby.signal"} {
+					if _, err := os.Stat(filepath.Join(dir, there)); err != nil {
+						t.Error(err)
+					}
+				}
+				if b, _ := os.ReadFile(dir + "/.flynn-reseed"); strings.TrimSpace(string(b)) != tc.reseed {
+					t.Errorf("copied for %q, want %q", b, tc.reseed)
+				}
+			}
+		})
 	}
 }

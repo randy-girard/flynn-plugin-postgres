@@ -53,6 +53,26 @@ same_database() {
   fi
 }
 
+# copy_primary makes the data directory $2 a copy of the primary at $1, for the
+# value $3 of FLYNN_POSTGRES_RESEED. The job can be killed at any point, so
+# PG_VERSION goes first and comes last: without it there is no whole copy.
+copy_primary() {
+  local dir="$2" copy="$2/.flynn-copy" file
+  rm -f "${dir}/PG_VERSION"
+  find "${dir}" -mindepth 1 -delete
+  follower_basebackup "$1" "${copy}"
+  for file in "${copy}"/* "${copy}"/.[!.]*; do
+    if [[ -e "${file}" && "${file}" != "${copy}/PG_VERSION" ]]; then
+      mv "${file}" "${dir}/"
+    fi
+  done
+  if [[ -n "$3" ]]; then
+    echo "$3" > "${dir}/.flynn-reseed"
+  fi
+  mv "${copy}/PG_VERSION" "${dir}/"
+  rmdir "${copy}"
+}
+
 install -d -o postgres -g postgres -m 0700 /data
 # The API sets FLYNN_POSTGRES_PRIMARY_URL. POSTGRES_PRIMARY_URL is the older
 # name. Gating on only the old name initdb's a follower, then standby.signal
@@ -66,23 +86,27 @@ reseed="${FLYNN_POSTGRES_RESEED:-}"
 if [[ "${FLYNN_POSTGRES_ROLE:-}" != "follower" || -z "${primary_url}" ]]; then
   reseed=""
 fi
+# pg_basebackup writes global/pg_control last. An older start.sh that was killed
+# in the copy left the other files. They are no database, and nobody can start
+# them.
+if [[ "${FLYNN_POSTGRES_ROLE:-}" == "follower" && -n "${primary_url}" && -s /data/PG_VERSION && ! -s /data/global/pg_control ]]; then
+  echo "the last copy of the primary did not end: copy it again"
+  rm -f /data/PG_VERSION
+fi
 if [[ -n "${reseed}" && -s /data/PG_VERSION && "$(cat /data/.flynn-reseed 2>/dev/null || true)" != "${reseed}" ]]; then
   echo "this data left the history of the primary: copy it again"
   until same_database "${primary_url}" /data; do
     echo "waiting for the primary"
     sleep 5
   done
-  find /data -mindepth 1 -delete
+  rm -f /data/PG_VERSION
 fi
 if [[ ! -s /data/PG_VERSION ]]; then
   if [[ -n "${primary_url}" ]]; then
     # --checkpoint=fast: spread (the default) waits for the next scheduled
     # checkpoint, which on an idle/empty primary can be checkpoint_timeout
     # (5 minutes) because nothing fills WAL.
-    follower_basebackup "${primary_url}" /data
-    if [[ -n "${reseed}" ]]; then
-      echo "${reseed}" > /data/.flynn-reseed
-    fi
+    copy_primary "${primary_url}" /data "${reseed}"
     chown -R postgres:postgres /data
   else
     as_postgres "${PG_BIN}/initdb" -D /data --auth-local=trust --auth-host=md5
