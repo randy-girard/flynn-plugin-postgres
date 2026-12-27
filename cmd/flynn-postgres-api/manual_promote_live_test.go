@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,8 @@ type pgNode struct {
 	severed bool
 	// full: the tenants use every connection.
 	full bool
+	// hung: it takes connections and answers nothing.
+	hung bool
 	// recovers: it runs, and says that it starts.
 	recovers bool
 	// unnamed: discoverd does not have the node. It still runs at its address.
@@ -688,6 +691,9 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 		defer rig.mu.Unlock()
 		if !n.up || n.unreadable {
 			return "", errors.New("connection refused")
+		}
+		if n.hung {
+			return "", os.ErrDeadlineExceeded
 		}
 		if n.full {
 			return "", errors.New("FATAL: too many connections for role")

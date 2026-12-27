@@ -206,6 +206,49 @@ func TestARunInACrashLoopThatAnswers(t *testing.T) {
 	}
 }
 
+// A later run of the loop is so busy that it answers no question of the plugin, and it takes
+// writes for four minutes. The position of the run before it says nothing about these.
+func TestALongRunInACrashLoopThatAnswersNothing(t *testing.T) {
+	for hung, want := range map[bool]bool{true: false, false: true} {
+		c := newCrashing(t)
+		c.loop()
+		c.begin(hung)
+		c.node(c.leader.App).hung = hung // else it does not listen yet
+		c.node(c.leader.App).wal += 5000
+		c.both(4 * time.Minute)
+		c.crash(5)
+		c.both(3 * time.Minute)
+		if c.promoted() != want {
+			t.Errorf("hung %v: promoted %v; log %v", hung, c.promoted(), c.said)
+		}
+	}
+}
+
+// A primary that hangs is lost with its host. What it wrote since its last position is
+// only there.
+func TestTheHostOfAHungPrimaryIsLost(t *testing.T) {
+	for d, want := range map[time.Duration]bool{20 * time.Second: true, 50 * time.Second: false} {
+		o := newOutage(t)
+		down := newFailoverDowntime()
+		tick := func(d time.Duration) {
+			for end := o.now.Add(d); o.now.Before(end); o.now = o.now.Add(autoFailoverTick) {
+				o.h.failoverTick(down, true)
+			}
+		}
+		tick(time.Minute)
+		o.node(o.leader.App).hung = true
+		tick(d)
+		o.node(o.fol.App).severed = true
+		o.node(o.leader.App).up = false
+		tick(20 * time.Second)
+		o.giveUp()
+		tick(5 * time.Minute)
+		if o.promoted() != want {
+			t.Errorf("it hung for %s: promoted %v; %v", d, o.promoted(), o.ops)
+		}
+	}
+}
+
 // It shut down cleanly, and has not come to start postgres since. The position before that
 // is from no run of the loop, but the record of the stop says exactly how far it was.
 func TestACrashLoopAfterACleanStop(t *testing.T) {

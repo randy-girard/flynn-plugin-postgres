@@ -282,6 +282,11 @@ the same as one without power. If apps still reach the primary there, what they 
 from then on is not on the promoted follower. The old primary is stopped when its
 host is back, and keeps its data.
 
+A primary that takes connections and answers no question of the plugin, for example
+because it is overloaded, runs and can take writes. So its last position gets old: when it
+did that for more than 30 seconds before its host was lost, nothing is promoted. Use
+`pg:promote --force` then.
+
 A primary in a crash loop has a job for most of the time, and never counts as down.
 Its follower is promoted when all of this is true (`pluginkit.Sightings.CrashFailover`):
 
@@ -310,8 +315,8 @@ that gets the role). After it a crash loop only leads to a line in the log, and 
 `crash_loop` in `pg:info`: the cause is likely in the data or in a setting.
 
 These are left out: a primary that gives a position in each short run, one that answered
-in a later run and did not say its position because every connection was in use, and one
-whose job stays up without an answer. Promote by hand with `pg:promote --force`.
+in a later run and did not say its position because every connection was in use or it was
+overloaded, and one whose job stays up without an answer. Promote by hand with `pg:promote --force`.
 
 A follower that is behind, or neither position, leaves everything
 as it is and is logged once; promote by hand with `pg:promote --force`. Each check also loads the auto-failover
