@@ -103,13 +103,14 @@ func TestAttachmentKeysFirstUsesDatabaseURL(t *testing.T) {
 }
 
 func TestIsolatedInstanceApp(t *testing.T) {
-	keep := []string{"postgresql-upland-88340", "postgresql-concave-48291", "pg-harbor-kxmnpq", "postgres-upland-88340"}
+	keep := []string{"postgresql-upland-88340", "postgresql-concave-48291", "pg-harbor-kxmnpq"}
 	for _, name := range keep {
 		if !IsolatedInstanceApp(name) {
 			t.Fatalf("%s should be an isolated instance", name)
 		}
 	}
-	skip := []string{"", "postgres", "postgres-plugin", "postgres-api", "shop", "app-one", "controller", "pg-missing"}
+	skip := []string{"", "postgres", "postgres-plugin", "postgres-api", "shop", "app-one", "controller", "pg-missing",
+		"postgres-upland-88340", "postgres-harbor-kxmnpq"} // no version made these: a tenant can have them
 	for _, name := range skip {
 		if IsolatedInstanceApp(name) {
 			t.Fatalf("%s must not be treated as an isolated instance", name)

@@ -35,27 +35,12 @@ var postgresWords = []string{
 	"yarrow",
 }
 
-// IsolatedInstanceApp is a tenant Postgres Flynn app created for one resource
-// (postgresql-concave-48291, older pg-harbor-kxmnpq, or postgres-<word>-<digits>).
-// The plugin API, platform appliance, and postgres-plugin app are not instances.
+// IsolatedInstanceApp is a Postgres app created for one resource
+// (postgresql-concave-48291, or older pg-harbor-kxmnpq). Only names that the
+// controller refuses to a tenant's app count: postgres-<word>-<digits> is free for all.
 func IsolatedInstanceApp(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
-	switch name {
-	case "", "postgres", "postgres-plugin", "postgres-api":
-		return false
-	}
-	if strings.HasPrefix(name, "postgresql-") || strings.HasPrefix(name, "pg-") {
-		return resname.IsolatedService(name)
-	}
-	const head = "postgres-"
-	if !strings.HasPrefix(name, head) {
-		return false
-	}
-	rest := name[len(head):]
-	if rest == "plugin" || rest == "api" || strings.HasPrefix(rest, "api-") {
-		return false
-	}
-	return resname.IsolatedService("postgresql-"+rest) || resname.IsolatedService("pg-"+rest)
+	return (strings.HasPrefix(name, "postgresql-") || strings.HasPrefix(name, "pg-")) && resname.IsolatedService(name)
 }
 
 // UniquePostgresApp returns postgresql-<word>-<5 digits>, for example
