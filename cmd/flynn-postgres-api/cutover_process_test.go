@@ -30,7 +30,9 @@ func (c *flakyCtl) AppList() ([]*ct.App, error) {
 	if c.list {
 		return nil, errCtl
 	}
+	c.mu.Lock()
 	c.promoteCtl.listApps = true
+	c.mu.Unlock()
 	apps, err := c.promoteCtl.AppList()
 	// The decoys first.
 	sort.Slice(apps, func(i, j int) bool {
