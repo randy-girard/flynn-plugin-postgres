@@ -86,11 +86,15 @@ func TestATenantsAppIsNoInstance(t *testing.T) {
 	if used, err := h.followerReaders(); err != nil || len(used) != 0 {
 		t.Errorf("logins of followers %v, %v", used, err)
 	}
-	h.adoptLiveFollowers(own)
-	h.adoptFailoverTargets(ctl)
-	for _, inst := range h.store.All() {
-		if inst.App != "postgresql-plateau-91572" {
-			t.Errorf("a failover can choose %s", inst.App)
+	for what, adopt := range map[string]func(){
+		"an upgrade": func() { h.adoptLiveFollowers(own) },
+		"a failover": func() { h.adoptFailoverTargets(ctl) },
+	} {
+		adopt()
+		for _, inst := range h.store.All() {
+			if inst.App != "postgresql-plateau-91572" {
+				t.Errorf("%s can choose %s", what, inst.App)
+			}
 		}
 	}
 }
@@ -218,6 +222,48 @@ func TestDestroyWithoutTheMark(t *testing.T) {
 		}
 		if dropped || len(ctl.wrote()) != 0 {
 			t.Errorf("%s: backups dropped %v, writes %v", name, dropped, ctl.wrote())
+		}
+	}
+}
+
+// The reaper deletes leftover followers that no resource names. What a tenant
+// writes on an own app is no reason to delete one or to keep one.
+func TestATenantsAppIsNothingForTheReaper(t *testing.T) {
+	at := func(age time.Duration) *time.Time { c := time.Now().UTC().Add(-age); return &c }
+	follower := func(name string) *ct.Release {
+		return &ct.Release{Env: map[string]string{"FLYNN_POSTGRES": name, "FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_LEADER": "postgresql-plateau-91572"}}
+	}
+	for why, tc := range map[string]struct {
+		evil    *ct.App
+		named   string // The resource that the tenant's app has the name of.
+		age     time.Duration
+		deleted string
+	}{
+		"a copy in progress stays, though the tenant's app is newer": {evil: &ct.App{CreatedAt: at(0)}, age: time.Minute},
+		"an old app that looks like a leftover stays":                {evil: &ct.App{CreatedAt: at(9 * time.Hour)}, age: time.Minute},
+		"a leftover goes": {evil: &ct.App{CreatedAt: at(9 * time.Hour)}, age: 9 * time.Hour, deleted: "left"},
+	} {
+		tc.evil.ID, tc.evil.Name = "evil", "postgresql-evil-33333"
+		c := &fakeOrphanReaper{
+			apps: []*ct.App{
+				{ID: "own", Name: "postgresql-plateau-91572", Meta: metaOf("postgresql-plateau-91572")},
+				{ID: "left", Name: "postgresql-cove-22222", CreatedAt: at(tc.age), Meta: metaOf("postgresql-cove-22222")},
+				tc.evil,
+			},
+			releases: map[string]*ct.Release{
+				"own":  {Env: map[string]string{"FLYNN_POSTGRES": "postgresql-plateau-91572", "FLYNN_POSTGRES_ROLE": "primary"}},
+				"left": follower("postgresql-cove-22222"), "evil": follower("postgresql-evil-33333"),
+			},
+			resources: []*ct.Resource{{ID: "r", Env: map[string]string{"FLYNN_POSTGRES": "postgresql-plateau-91572"}}},
+		}
+		if tc.named != "" {
+			c.resources = append(c.resources, &ct.Resource{ID: "r2", Env: map[string]string{"FLYNN_POSTGRES": tc.named}})
+		}
+		if _, err := reapOrphanPostgresApps(c); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(c.deleted, " "); got != tc.deleted {
+			t.Errorf("%s: deleted %q", why, got)
 		}
 	}
 }
