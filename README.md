@@ -774,7 +774,8 @@ The dump is streamed while `pg_dump` runs; if it fails halfway, the browser
 reports a failed download and the API log has the reason. A restore reads the
 whole upload to `/tmp` first (a volume of the API job, not memory), refuses
 more than 512 MiB with 413, and once started runs to its end, also when the
-browser tab is closed.
+browser tab is closed. While a backup of the instance runs, it
+is refused with 409, and no backup starts before it has ended.
 
 ### Instance metrics endpoint
 

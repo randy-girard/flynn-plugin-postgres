@@ -295,6 +295,16 @@ func (h *handler) siblings(target tenantbackup.Target) ([]string, error) {
 	})
 }
 
+// lockFileRestore keeps the backups of the instance app away until unlock, while a file is
+// restored into it. One would store the half-restored data as good (DATA-96).
+func (h *handler) lockFileRestore(ctx context.Context, app string) (unlock func(), err error) {
+	ids, err := h.siblings(tenantbackup.Target{App: app})
+	if err != nil {
+		return nil, err
+	}
+	return tenantbackup.LockRestore(ctx, tenantbackup.NewHTTPStatus(), ids...)
+}
+
 func (h *handler) backupDestination() (tenantbackup.Destination, error) {
 	if h.appReleaseEnv != nil {
 		if env := h.appReleaseEnv("blobstore"); env != nil {

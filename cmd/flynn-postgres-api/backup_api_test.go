@@ -12,6 +12,7 @@ import (
 
 	"github.com/inconshreveable/log15"
 	"github.com/randy-girard/flynn-plugin-postgres"
+	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/pluginui"
 	"os"
 	"path/filepath"
@@ -179,7 +180,9 @@ func dashFileHandler(t *testing.T) http.Handler {
 	if _, _, err := store.Provision(postgres.ProvisionRequest{App: "shop-a", Tenant: "shop-a"}); err != nil {
 		t.Fatal(err)
 	}
-	return newHandler(store)
+	h := newHandler(store)
+	h.backupResources = func() ([]*ct.Resource, error) { return nil, nil }
+	return h
 }
 
 func dashFileRequest(ctx context.Context, path, body string) *http.Request {
