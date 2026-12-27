@@ -62,7 +62,8 @@ copy_primary() {
   find "${dir}" -mindepth 1 -delete
   follower_basebackup "$1" "${copy}"
   for file in "${copy}"/* "${copy}"/.[!.]*; do
-    if [[ -e "${file}" && "${file}" != "${copy}/PG_VERSION" ]]; then
+    # The primary's own side directory is no part of its database.
+    if [[ -e "${file}" && "${file}" != "${copy}/PG_VERSION" && "${file##*/}" != .flynn-copy ]]; then
       mv "${file}" "${dir}/"
     fi
   done
@@ -70,7 +71,7 @@ copy_primary() {
     echo "$3" > "${dir}/.flynn-reseed"
   fi
   mv "${copy}/PG_VERSION" "${dir}/"
-  rmdir "${copy}"
+  rm -rf "${copy}"
 }
 
 install -d -o postgres -g postgres -m 0700 /data
@@ -92,6 +93,10 @@ fi
 if [[ "${FLYNN_POSTGRES_ROLE:-}" == "follower" && -n "${primary_url}" && -s /data/PG_VERSION && ! -s /data/global/pg_control ]]; then
   echo "the last copy of the primary did not end: copy it again"
   rm -f /data/PG_VERSION
+fi
+if [[ -s /data/PG_VERSION && -s /data/global/pg_control ]]; then
+  # The job was killed at the end of a copy.
+  rm -rf /data/.flynn-copy
 fi
 if [[ -n "${reseed}" && -s /data/PG_VERSION && "$(cat /data/.flynn-reseed 2>/dev/null || true)" != "${reseed}" ]]; then
   echo "this data left the history of the primary: copy it again"

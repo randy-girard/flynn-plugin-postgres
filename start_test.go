@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -749,16 +750,6 @@ echo 77 > "$2/global/pg_control"; echo > "$2/standby.signal"`,
 // A job can be killed at any point of the copy. The next one has to see that there is only a
 // part of a database (NEW-213).
 func TestStartScriptCopiesAgainAfterACopyThatDidNotEnd(t *testing.T) {
-	files := func(dir string, names ...string) {
-		for i := 0; i < len(names); i += 2 {
-			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, names[i])), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, names[i]), []byte(names[i+1]+"\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
 	whole := []string{"PG_VERSION", "16", "global/pg_control", "77", "base/1", "old", "base/2", "old"}
 	const killed = "kill -9 $PPID; exit 1"
 	for name, tc := range map[string]struct {
@@ -782,7 +773,7 @@ func TestStartScriptCopiesAgainAfterACopyThatDidNotEnd(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			files(dir, tc.has...)
+			writeFiles(t, dir, tc.has...)
 			for i, breaks := range tc.breaks {
 				if out, err := seedStart(t, dir, tc.role, tc.reseed, breaks); err == nil {
 					t.Fatalf("start %d was not killed: %s", i, out)
@@ -814,5 +805,43 @@ func TestStartScriptCopiesAgainAfterACopyThatDidNotEnd(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func writeFiles(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for i := 0; i < len(names); i += 2 {
+		path := filepath.Join(dir, names[i])
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(names[i+1]+"\n"), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func fileIs(dir, name string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, name))
+	return strings.TrimSpace(string(b))
+}
+
+// The primary was a follower that was killed at the end of its copy. Each new follower copied
+// its side directory too, and then could not start.
+func TestStartScriptLeavesNoSideDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 2 {
+		if out, err := seedStart(t, dir, "follower", "", `mkdir "$2/.flynn-copy"`); err != nil {
+			t.Fatalf("start %d: %v: %s", i, err, out)
+		}
+	}
+	for _, role := range []string{"primary", "follower"} {
+		writeFiles(t, dir, ".flynn-copy/base/1", "left")
+		if out, err := seedStart(t, dir, role, "", ""); err != nil {
+			t.Fatalf("%s: %v: %s", role, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".flynn-copy")); err == nil {
+			t.Errorf("%s: .flynn-copy stays", role)
+		}
+		if fileIs(dir, "base/1") != "new" || fileIs(dir, "PG_VERSION") != "16" {
+			t.Errorf("%s: %q %q", role, fileIs(dir, "base/1"), fileIs(dir, "PG_VERSION"))
+		}
 	}
 }
