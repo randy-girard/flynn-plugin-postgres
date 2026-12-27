@@ -371,19 +371,19 @@ func TestWhichFollowersASwitchCompares(t *testing.T) {
 	}
 }
 
-// Without the list of its jobs nobody knows that the only copy is stopped. It has to answer then.
-func TestAnOnlyCopyWithUnknownJobsHasToAnswer(t *testing.T) {
+// The controller does not tell whether the only copy is stopped. It has to answer then.
+func TestAnOnlyCopyThatCanRunHasToAnswer(t *testing.T) {
 	r := notedRig(t)
 	r.node(r.fol.App).unreadable = true
-	r.h.jobs = func(app string) ([]*ct.Job, error) {
+	r.h.formations = func(app string) ([]*ct.Formation, error) {
 		if app == r.fol.App {
 			return nil, errors.New("503")
 		}
-		return r.ctl.JobList(app)
+		return r.ctl.FormationList(app)
 	}
 	r.clearOps()
 	_, err := r.h.promoteFollower(r.fol.ID, promoteOptions{Force: true})
-	if ops := r.opsWith("scale "); err == nil || !strings.Contains(err.Error(), "nothing was changed") || len(ops) != 0 {
+	if ops := r.opsWith("scale "); err == nil || !strings.Contains(err.Error(), "not answering") || len(ops) != 0 {
 		t.Errorf("%v; %v", err, ops)
 	}
 }
@@ -426,5 +426,23 @@ func TestAFollowerThatCannotStartKeepsNoSwitch(t *testing.T) {
 	_, err := r.h.promoteFollower(two.ID, promoteOptions{Force: true})
 	if err == nil || !strings.Contains(err.Error(), "no host has room") || errors.Is(err, errNotMarked) || len(r.marked()) != 0 {
 		t.Errorf("%v; stored %v", err, r.marked())
+	}
+}
+
+// A role without pg_monitor never sees that the follower waits. Two equal looks do then.
+func TestAPromoteOfAStartedFollowerWithoutPgMonitor(t *testing.T) {
+	rig, _, fol := newPromoteRig(t, true)
+	n := rig.node(fol.App)
+	n.replay, n.fresh, n.severed = 4000, true, true
+	run := runSQL
+	runSQL = func(connURL, query string) (string, error) {
+		out, err := run(connURL, query)
+		if query == sqlReceiveReplay {
+			out = strings.TrimSuffix(out, "1") + "0"
+		}
+		return out, err
+	}
+	if at, err := rig.h.waitApplied(fol, 0, false); err != nil || at.replayed != 4000 {
+		t.Errorf("%+v %v", at, err)
 	}
 }
