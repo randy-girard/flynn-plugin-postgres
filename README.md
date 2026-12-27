@@ -1035,6 +1035,31 @@ for an image from before image versions. `GET /version` has the same as
 
 The `/data` volume is sized from the database runtime's disk (`--runtime`, default `small`; see `flynn-host db-runtime`), or from a raw `--disk` when a cluster admin has run `flynn-host db-runtime:allow-custom`. A raw disk sent without that switch is rejected by the provider too, not only by the CLI. A follower gets its own runtime's disk or its leader's volume size, whichever is larger, so a replica always has room for the leader's data. The size is the volume's ZFS refquota, set when the volume is created. Existing volumes keep their size: instances created before this have the 20 GiB host default. There is no in-place resize.
 
+#### A full volume
+
+With no room left, writes fail with `No space left on device`, and the server can stop at its next
+checkpoint. A copy from it fails too, so `pg:maintenance` and `pg:follow` fail, on each image. A
+cluster admin can make the volume bigger, without a new image:
+
+```
+flynn -a <instance> volume      # the ID, HOST and SIZE of its volume
+# on that host:
+sudo zfs get refquota,available flynn-default/data/<volume ID>
+sudo zfs set refquota=<a few GB more than now> flynn-default/data/<volume ID>
+```
+
+Writes work at once, and a server that stopped works at its next start. A new instance gets a
+volume of the size from before (`flynn volume` goes on to show that one). So move to a bigger one:
+
+```
+flynn pg:follow <resource> --runtime <a bigger one>
+flynn pg:wait <follower>
+flynn pg:promote <follower>
+```
+
+The pool is `flynn-default` unless the hosts were started with `--zpool-name`, and it needs that
+much room free (`zpool list`).
+
 ### CPU and memory
 
 The instance job's CPU and memory limits (`processes.postgres.resources` on
