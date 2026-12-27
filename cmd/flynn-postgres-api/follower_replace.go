@@ -686,7 +686,7 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, note foll
 	mixes := fol.HadMore != "" && note.ahead == ""
 	primary, err := h.store.Get(fol.LeaderID)
 	started := false // and fol follows again
-	if note.replaced && recovering && receiver != "" && err == nil && primary != nil {
+	if note.replaced && recovering && receiver != "" && err == nil && primary != nil && !h.replaceRetries.waiting(fol.App, h.now()) {
 		nf, err := h.startedReplacement(fol, primary)
 		started = err == nil && nf != nil
 	}
@@ -780,6 +780,12 @@ func (h *handler) skipFollowerReplace(fol *postgres.Instance) string {
 	}
 	if h.followerJobStarting(fol) {
 		return "follower starting"
+	}
+	// The upgrade can run in the other process, and it copies the followers itself.
+	if h.locks != nil && primary != nil {
+		if held, err := h.locks.Held(); err == nil && held["upgrade/"+primary.App] {
+			return "upgrade in progress"
+		}
 	}
 	if h.replaceRetries.waiting(folApp(fol), h.now()) {
 		return "the last replacement failed"

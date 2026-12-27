@@ -736,6 +736,11 @@ func followerNotes(apps []*ct.App) map[string]followerNote {
 			n.ahead = note
 			notes[app.Name] = n
 		}
+		if app.Meta[replacedResourcesMeta] != "" { // its replacement can have been replaced itself
+			n := notes[app.Name]
+			n.replaced = true
+			notes[app.Name] = n
+		}
 		if old := app.Meta[replacesFollowerMeta]; old != "" {
 			n := notes[old]
 			n.replaced = true
