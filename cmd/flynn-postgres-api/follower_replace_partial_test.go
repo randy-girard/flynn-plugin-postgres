@@ -368,17 +368,18 @@ func TestAReplacementWhosePrimaryIsLost(t *testing.T) {
 	was, every := primaryAway, copyLook
 	primaryAway, copyLook = 100*time.Millisecond, 5*time.Millisecond
 	t.Cleanup(func() { primaryAway, copyLook = was, every })
-	for name, tc := range map[string]struct{ lost, restart, failsAgain bool }{
+	for name, tc := range map[string]struct{ lost, fails, restart, failsAgain bool }{
 		"the primary is lost":                     {lost: true},
 		"and the process restarts":                {lost: true, restart: true},
 		"and the copy does not end the next time": {lost: true, failsAgain: true},
-		"the copy fails, and the primary runs":    {},
+		"and so the copy fails":                   {lost: true, fails: true},
+		"the copy fails, and the primary runs":    {fails: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rig, ctl, leader, old := brokenFollowerRig(t)
 			ctl.failDeploy = nil
 			phase := postgres.PhaseStarting
-			if !tc.lost {
+			if tc.fails {
 				phase = postgres.PhaseFailed
 			}
 			progress := func(inst *postgres.Instance) (*postgres.ReplicaProgress, error) {
@@ -458,17 +459,21 @@ func TestAReplacementWaitsForAPrimaryThatIsSlow(t *testing.T) {
 	was, every := primaryAway, copyLook
 	primaryAway, copyLook = 200*time.Millisecond, 5*time.Millisecond
 	t.Cleanup(func() { primaryAway, copyLook = was, every })
-	for text, takes := range map[string]time.Duration{
-		"FATAL:  sorry, too many clients already": 500 * time.Millisecond,
-		"connection refused":                      50 * time.Millisecond,
+	for name, tc := range map[string]struct {
+		text        string
+		from, takes time.Duration // the primary does not answer then
+	}{
+		"all connections are in use": {"FATAL:  sorry, too many clients already", 0, 500 * time.Millisecond},
+		"it restarts":                {"connection refused", 0, 50 * time.Millisecond},
+		"it restarts in a long copy": {"connection refused", 300 * time.Millisecond, 350 * time.Millisecond},
 	} {
 		rig, ctl, leader, old := brokenFollowerRig(t)
 		ctl.failDeploy = nil
 		var began time.Time
 		run := runSQL
 		runSQL = func(connURL, query string) (string, error) {
-			if !began.IsZero() && time.Since(began) < takes && strings.Contains(connURL, leader.App) {
-				return "", errors.New(text)
+			if d := time.Since(began); !began.IsZero() && d >= tc.from && d < tc.takes && strings.Contains(connURL, leader.App) {
+				return "", errors.New(tc.text)
 			}
 			return run(connURL, query)
 		}
@@ -476,12 +481,12 @@ func TestAReplacementWaitsForAPrimaryThatIsSlow(t *testing.T) {
 			if began.IsZero() {
 				began = time.Now()
 			}
-			return &postgres.ReplicaProgress{Phase: postgres.PhaseStarting, Ready: time.Since(began) > takes}, nil
+			return &postgres.ReplicaProgress{Phase: postgres.PhaseStarting, Ready: time.Since(began) > tc.takes}, nil
 		})
 		err := rig.h.recreateFollower(nil, old, leader)
 		runSQL = run
 		if err != nil || strings.Join(ctl.deleted, ",") != old.App {
-			t.Errorf("%s: deleted %v: %v", text, ctl.deleted, err)
+			t.Errorf("%s: deleted %v: %v", name, ctl.deleted, err)
 		}
 	}
 }
