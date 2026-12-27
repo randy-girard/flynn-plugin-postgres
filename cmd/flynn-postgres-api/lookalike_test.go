@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -186,6 +187,44 @@ func TestATenantTakesTheNameOfADestroyedInstance(t *testing.T) {
 	if len(ctl.wrote()) != 0 {
 		t.Errorf("writes %v", ctl.wrote())
 	}
+}
+
+// An upgrade deletes the instance that it replaced by its name. When that one is gone
+// and a tenant's app has the name now, there is nothing to delete (NEW-201).
+func TestAnUpgradeDeletesNoTenantsApp(t *testing.T) {
+	const evil, aside = "postgresql-evil-33333", "postgresql-plateau-91572-retired1"
+	for why, tc := range map[string]struct {
+		app   string
+		err   error
+		fails bool
+		want  []string
+	}{
+		"a tenant's app has the name": {app: evil},
+		"the app is gone":             {app: "postgresql-gone-44444"},
+		"an unknown app":              {app: evil, err: errors.New("no answer"), fails: true},
+		"what the upgrade put aside":  {app: aside, want: []string{"delete " + aside}},
+	} {
+		ctl := newLookalikeCtl()
+		ctl.apps = append(ctl.apps, &ct.App{ID: "aside", Name: aside, Meta: metaOf(aside)})
+		ctl.envs[aside] = map[string]string{"FLYNN_POSTGRES": "postgresql-plateau-91572", "FLYNN_POSTGRES_ROLE": "deposed"}
+		h := &handler{store: postgres.NewStore(), client: &unreadCtl{ctl, tc.err}, imageID: "img"}
+		if err := h.afterDrop()(&postgres.Instance{App: tc.app}); (err != nil) != tc.fails || !slices.Equal(ctl.wrote(), tc.want) {
+			t.Errorf("%s: %v, writes %v", why, err, ctl.wrote())
+		}
+	}
+}
+
+// unreadCtl fails to read an app.
+type unreadCtl struct {
+	*lookalikeCtl
+	err error
+}
+
+func (c *unreadCtl) GetApp(ref string) (*ct.App, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.lookalikeCtl.GetApp(ref)
 }
 
 // tenantCtl records a release of a tenant's app.

@@ -40,7 +40,14 @@ func (h *handler) afterDrop() func(*postgres.Instance) error {
 		if h == nil || !h.live() || old == nil || strings.TrimSpace(old.App) == "" {
 			return nil
 		}
-		err := datastoreguard.RefuseIfReferenced(datastoreguard.NewControllerSource(h.client), old.App)
+		// The name can be that of a retired instance, so only the mark counts.
+		_, err := pluginkit.InstanceApp(h.client, old.App, func(string) bool { return true })
+		if isNotFound(err) || errors.Is(err, pluginkit.ErrNoInstance) {
+			return nil // It is gone. A tenant's app can have the name now.
+		}
+		if err == nil {
+			err = datastoreguard.RefuseIfReferenced(datastoreguard.NewControllerSource(h.client), old.App)
+		}
 		if err == nil {
 			err = h.refuseWritable(old.App)
 		}
