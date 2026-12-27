@@ -898,6 +898,13 @@ func TestFailoverOfAPrimaryWhosePromoteIsUnfinished(t *testing.T) {
 		} else if on := rig.shopOn(); on != fol.App || mustGet(t, two.store, auto.App).StableService() != fol.App {
 			t.Errorf("deploy fails %s: the app is on %s, want %s, served by %s", deployFails, on, fol.App, auto.App)
 		}
+		if deployFails != "always" {
+			for _, r := range rig.ctl.resources {
+				if r.ID == "res-1" && (r.Env["FLYNN_POSTGRES"] != auto.App || r.Env["FLYNN_POSTGRES_ROLE"] != "primary" || !usesHost(r.Env, "leader."+fol.App+".")) {
+					t.Errorf("deploy fails %s: the resource has %v, want %s behind the name %s", deployFails, r.Env, auto.App, fol.App)
+				}
+			}
+		}
 		if len(rig.marked()) != 0 {
 			t.Errorf("deploy fails %s: still stored %v", deployFails, rig.marked())
 		}

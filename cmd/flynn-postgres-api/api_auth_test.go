@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -11,6 +12,8 @@ import (
 
 func init() {
 	allowUnauthenticatedAPI = func() bool { return true }
+	// A request to a controller that does not exist is tried again for 30 s.
+	os.Setenv("CONTROLLER_URL", httptest.NewServer(http.NotFoundHandler()).URL)
 }
 
 func TestPluginAPIRequiresControllerKey(t *testing.T) {

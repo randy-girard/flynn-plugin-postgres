@@ -377,25 +377,19 @@ func TestControllerGETUsesTimeoutClient(t *testing.T) {
 	defer srv.Close()
 	defer close(hang)
 	t.Setenv("CONTROLLER_URL", srv.URL)
-	shorten(t, &controllerTimeout)
-	client, err := newControllerClient(srv.URL, "key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, get := range map[string]func() error{
-		"GET":    func() error { return controllerGET("/hosts", &struct{}{}) },
-		"client": func() error { _, err := client.AppList(); return err },
-	} {
-		done := make(chan error, 1)
-		go func() { done <- get() }()
-		select {
-		case err := <-done:
-			if err == nil {
-				t.Fatalf("%s: no error", name)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s waits for the controller without a limit", name)
+	shorten(t, &pluginkit.ControllerTimeout)
+	done := make(chan error, 1)
+	go func() {
+		_, err := fetchPostgresAvailability()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("no error")
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("it waits for the controller without a limit")
 	}
 }
 

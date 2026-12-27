@@ -204,7 +204,10 @@ follower and the old primary is started again on its own release; the error
 says so. A promoted auto-failover follower claims the old primary's
 discoverd name instead of step 5, so `DATABASE_URL`
 (`leader.<original>.discoverd`) keeps working, the user followers are
-restarted against it, and a replacement replica is created. When a follower is
+restarted against it, and a replacement replica is created. The resource that had
+the old primary, and its `FLYNN_POSTGRES`, then name the promoted instance, so
+`pg:info`, a backup and the dashboard find the one that serves, also after more
+failovers. When a follower is
 replaced, only the apps attached to that follower move to the replacement,
 never apps on a name its primary serves. The retired old
 primary stays stopped with its volume (role `deposed`). It goes with its own
@@ -216,6 +219,11 @@ replaced it, whichever is destroyed first; see
 not received are lost, and the plugin logs that. It is for a primary that is
 gone or hangs. A primary that answers is still read first, and a follower that
 is behind it is refused.
+
+A primary that runs while the controller lists its job as down cannot be stopped.
+As long as it answers the plugin, or the follower is connected to it, `pg:promote`,
+also with `--force`, and the switch of `pg:upgrade` are refused, and nothing changes:
+look at `flynn-host` on its host, or switch that host off and try again after 2 minutes.
 
 Automatic failover (`--auto-failover`, availability `manual`; platform
 replicas in `system`) runs the same steps when the primary job has been gone
@@ -255,7 +263,7 @@ primary itself, by its name and at its last address:
 
 - While it answers one of the API processes, nothing is promoted, and the log says
   `the primary still runs, and the controller lists its job as down`. Look at
-  `flynn-host` on that host. Do not force a promote. When that process ends, its
+  `flynn-host` on that host, or switch that host off. When that process ends, its
   last answer counts for 2 more minutes.
 - When it answers none of them, it counts as stopped at the first question without
   an answer. When both processes ended with the host, the next one must ask within
@@ -407,7 +415,7 @@ first switch goes to its successor.
 | `did not shut down cleanly in time` | The primary was killed before its shutdown checkpoint (it has 17 seconds for that), so its last writes may be only on its volume. It was started again. Retry when it writes less. `pg:promote --force` accepts the loss |
 | The event **Switch not finished**, or `event#switch-unfinished` in the log | The new primary serves, but apps can still be on the old one. Fix the reason and run the command that it names |
 | `the old primary is not back` | The copy is kept. Start the old primary (`flynn -a <name> ps`, `flynn -a <name> log`). Do not delete the copy before that: it can be the only one that starts |
-| `failover target not promoted: the primary still runs` in the plugin log | Repair `flynn-host` on the primary's host. Do not force a promote: the apps still write to the old primary |
+| `failover target not promoted: the primary still runs` in the plugin log | Repair `flynn-host` on the primary's host, or switch that host off. The apps still write to the old primary, and `pg:promote --force` is refused too |
 | `failover target not promoted` with another reason | Bring the primary's host back. If it is lost: `pg:promote --force <follower>` |
 
 A replica that already ran as a primary when its promotion was undone has WAL of

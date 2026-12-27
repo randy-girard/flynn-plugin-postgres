@@ -71,7 +71,7 @@ func main() {
 	}
 	h.imageID = os.Getenv("POSTGRES_IMAGE_ID")
 	if key := os.Getenv("CONTROLLER_KEY"); key != "" && h.imageID != "" {
-		client, err := newControllerClient("", key)
+		client, err := pluginkit.NewControllerClient("", key)
 		if err != nil {
 			shutdown.Fatal(err)
 		}

@@ -175,16 +175,29 @@ func readsPosition(leader *postgres.Instance) pluginkit.Read {
 	}
 }
 
-// stillRuns is whether the controller lists the primary as down and the watch gets an
-// answer from it. A forced promote would make a second primary then.
-func (h *handler) stillRuns(leader *postgres.Instance) bool {
+// refuseRunsOn is an error while the primary leader runs although the controller lists its
+// job as down. Nothing can stop it then, so fol must not take its place, not even when
+// the user forces that.
+func (h *handler) refuseRunsOn(leader, fol *postgres.Instance) error {
+	at := h.now()
 	jobs, err := h.listAppJobs(leader.App)
-	if err != nil || occupied(jobs) {
-		return false
+	if err != nil {
+		return fmt.Errorf("list the jobs of primary %s: %w; nothing was changed", leader.App, err)
 	}
-	now := h.now()
-	_, err = h.sightings.Last(leader.App, jobs, now, now, failoverSampleMaxAge)
-	return errors.Is(err, pluginkit.ErrRunsOn)
+	if occupied(jobs) {
+		return nil // The controller reaches its host, and stops it.
+	}
+	out, err := runSQL(fol.MaintenanceURL(), sqlReceivers)
+	runs := err == nil && strings.TrimSpace(out) != "0"
+	if !runs {
+		h.look(leader, jobs, at)
+		_, err := h.sightings.Last(leader.App, jobs, at, h.now(), failoverSampleMaxAge)
+		runs = errors.Is(err, pluginkit.ErrRunsOn)
+	}
+	if runs {
+		return fmt.Errorf("primary %s still runs, or did until a moment ago, and the controller lists its job as down; nothing was changed. Look at flynn-host on its host, or switch that host off and try again after 2 minutes", leader.App)
+	}
+	return nil
 }
 
 // laterWAL is whether WAL position a is after b.

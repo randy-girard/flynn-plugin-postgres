@@ -51,6 +51,49 @@ func (h *handler) syncResourceEnv(inst *postgres.Instance) error {
 	return errors.Join(errs...)
 }
 
+// nameServingPrimary gives the resources of the name that the promoted instance
+// took over to it: the CLI, the dashboard and a backup find an instance by its
+// resource, and the one that this resource had is stopped (NEW-175). Such a
+// resource names the first primary, or the one that served the name before this
+// promote. Its URLs keep the name, and its apps stay. The resource that an earlier
+// primary has of its own stays with it.
+func (h *handler) nameServingPrimary(res *postgres.PromoteResult) error {
+	to := res.Promoted
+	served := to.StableService()
+	if served == to.App || !h.live() {
+		return nil
+	}
+	list, err := h.allResources()
+	if err != nil {
+		return fmt.Errorf("list resources: %w", err)
+	}
+	var errs []error
+	for _, r := range list {
+		if r == nil {
+			continue
+		}
+		name := strings.TrimSpace(r.Env["FLYNN_POSTGRES"])
+		if name != served && (name != res.PreviousLeader.App || !usesHost(r.Env, to.StableServiceHost())) {
+			continue
+		}
+		r.Env["FLYNN_POSTGRES"] = to.App
+		setPostgresRoleEnv(to, r.Env, nil)
+		if err := h.client.PutResource(r); err != nil {
+			errs = append(errs, fmt.Errorf("put resource %s: %w", r.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func usesHost(env map[string]string, host string) bool {
+	for _, v := range env {
+		if strings.Contains(v, host) {
+			return true
+		}
+	}
+	return false
+}
+
 // finishCopyLogin gives an unfollowed copy its own writable login and hands
 // that out. Every step can be repeated: pg:unfollow again finishes what a
 // failure or a restart of this process left.

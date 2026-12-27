@@ -1057,7 +1057,11 @@ func (h *handler) finishForSuccessor(s *pluginkit.Switch, was *postgres.Instance
 		// stay on them, and the rest goes there too.
 		target = promotedCopy(was, old.Instance, false)
 	}
-	errs := []error{h.cutoverAttachedApps(old.Instance, target)}
+	errs := []error{
+		// A resource can name cur already, and still have the URLs of old.
+		h.cutoverAttachedApps(old.Instance, target, cur.App),
+		h.nameServingPrimary(&postgres.PromoteResult{Promoted: cur, PreviousLeader: was}),
+	}
 	for _, l := range all {
 		if l.Role == postgres.RoleFollower && l.follows(old.Instance) {
 			errs = append(errs, fmt.Errorf("follower %s copies %s, which is stopped; destroy it and add another one", l.App, old.App))

@@ -181,12 +181,13 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		}
 		sw.target, sw.haveTarget = opts.Target, true
 	} else {
+		if err := h.refuseRunsOn(leader, fol); err != nil {
+			return nil, fmt.Errorf("promote refused: %w", err)
+		}
 		if opts.Force {
 			// The primary may hang, so it is not restarted first. Without its
 			// release there is no proof, and force goes on without one.
 			_, sw.leaderRelease, _, _ = h.recordOf(leader.App)
-		} else if h.stillRuns(leader) {
-			return nil, runsOnRefusal(leader)
 		} else if sw.leaderRelease, err = h.ensureRecords(leader, check); err != nil {
 			return nil, fmt.Errorf("promote refused: %w. Pass --force to promote without the proof that %s has every write", err, fol.App)
 		}
@@ -288,6 +289,7 @@ func (h *handler) recordPromotion(res *postgres.PromoteResult, opts promoteOptio
 	step("record it as the primary", h.stampIsolatedRole(res.Promoted))
 	if res.PreviousLeader != nil && res.PreviousLeader.Role == postgres.RoleDeposed {
 		step("mark "+res.PreviousLeader.App+" as retired", h.stampIsolatedRole(res.PreviousLeader))
+		step("name it in the resource whose name it serves", h.nameServingPrimary(res))
 		h.logSync(res.PreviousLeader)
 		step("restart the other followers", h.retargetFollowerJobs(res.Promoted))
 		_ = h.ensureAutoFailoverReplica(nil, res.Promoted)
@@ -502,25 +504,16 @@ func (h *handler) seeFinished(inst *postgres.Instance) (*postgres.Instance, erro
 	return h.refreshFrom(inst, rel), nil
 }
 
-// runsOnRefusal is the answer to a promote while stillRuns.
-func runsOnRefusal(leader *postgres.Instance) error {
-	return fmt.Errorf("promote refused: primary %s still runs, and the controller lists its job as down; nothing was changed. Look at flynn-host on its host. Use --force only when that host is off: two primaries would take writes", leader.App)
-}
-
 // followerCaughtUp reads the primary's WAL position and waits until the
 // follower is a standby that has replayed it.
 func (h *handler) followerCaughtUp(fol, leader *postgres.Instance, force bool, timeout time.Duration) (int64, bool, error) {
 	target, ok := readPrimaryWAL(leader.MaintenanceURL())
 	if !ok {
-		runs := h.stillRuns(leader)
-		if runs && !force {
-			return 0, false, runsOnRefusal(leader)
-		}
 		if !force {
 			return 0, false, fmt.Errorf("promote refused: cannot read primary %s's WAL position, so %s cannot be shown to have its last writes; nothing was changed. Retry when the primary answers, or pass --force to promote anyway (writes %s has not received are lost)", leader.App, fol.App, fol.App)
 		}
 		if h.log != nil {
-			h.log.Warn("FORCED PROMOTE: primary unreadable; writes the follower has not received are lost", "primary", leader.App, "follower", fol.App, "primary_still_runs", runs)
+			h.log.Warn("FORCED PROMOTE: primary unreadable; writes the follower has not received are lost", "primary", leader.App, "follower", fol.App)
 		}
 		recovering, _, fok := readReplicaRecovery(fol.MaintenanceURL())
 		if !fok {

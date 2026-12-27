@@ -1,36 +1,22 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
-	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/host/volume"
 	"github.com/randy-girard/flynn/pkg/dbruntime"
-	"github.com/randy-girard/flynn/pkg/httphelper"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
-
-func controllerBase() string {
-	base := strings.TrimRight(strings.TrimSpace(os.Getenv("CONTROLLER_URL")), "/")
-	if base == "" {
-		base = "http://controller.discoverd"
-	}
-	return base
-}
 
 func fetchPostgresAvailability() (string, error) {
 	var body struct {
 		Mode string `json:"mode"`
 	}
-	if err := controllerGET("/cluster/postgres-availability", &body); err != nil {
+	if err := pluginkit.ControllerGET("/cluster/postgres-availability", &body); err != nil {
 		return "", err
 	}
 	switch body.Mode {
@@ -39,39 +25,6 @@ func fetchPostgresAvailability() (string, error) {
 	default:
 		return "", fmt.Errorf("postgres availability %q", body.Mode)
 	}
-}
-
-// controllerTimeout is how long one controller request may take, with its
-// body. Only event streams and a provision may take longer: the controller
-// client runs these without it.
-var controllerTimeout = 30 * time.Second
-
-func newControllerClient(uri, key string) (controller.Client, error) {
-	return controller.NewClientWithHTTP(uri, key, &http.Client{Transport: httphelper.RetryClient.Transport, Timeout: controllerTimeout})
-}
-
-func controllerGET(path string, out any) error {
-	req, err := http.NewRequest(http.MethodGet, controllerBase()+path, nil)
-	if err != nil {
-		return err
-	}
-	req.SetBasicAuth("", strings.TrimSpace(os.Getenv("CONTROLLER_KEY")))
-	res, err := (&http.Client{Timeout: controllerTimeout}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return fmt.Errorf("GET %s: %w", path, err)
-	}
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s: status %d", path, res.StatusCode)
-	}
-	if out == nil {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
 }
 
 // replicaNeed is the memory and the disk of a replica of leaderApp that inst
@@ -104,7 +57,7 @@ func (h *handler) loadHostFits() ([]postgres.HostFit, error) {
 		Tags         map[string]string `json:"tags"`
 		MaxProcesses *int              `json:"max_processes"`
 	}
-	if err := controllerGET("/hosts", &listed); err != nil {
+	if err := pluginkit.ControllerGET("/hosts", &listed); err != nil {
 		return nil, err
 	}
 	jobs, err := h.client.JobListActive()
@@ -141,7 +94,7 @@ func (h *handler) loadHostFits() ([]postgres.HostFit, error) {
 			MemoryAvailableBytes uint64 `json:"memory_available_bytes"`
 			DiskFreeBytes        uint64 `json:"disk_free_bytes"`
 		}
-		if err := controllerGET("/hosts/"+host.ID+"/stats", &stats); err != nil {
+		if err := pluginkit.ControllerGET("/hosts/"+host.ID+"/stats", &stats); err != nil {
 			out = append(out, fit)
 			continue
 		}

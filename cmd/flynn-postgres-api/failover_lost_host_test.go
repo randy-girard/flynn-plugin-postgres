@@ -264,37 +264,84 @@ func TestOldPrimaryIsStoppedWhenItsHostIsBack(t *testing.T) {
 	}
 }
 
-// Who runs pg:promote in that state reads that the primary still runs, because a forced
-// promote would make a second one.
+// Who runs pg:promote in that state reads that the primary still runs, because a
+// promote would make a second one, but not while the controller reaches its host.
 func TestPromoteSaysThatThePrimaryStillRuns(t *testing.T) {
 	o := newOutage(t)
 	o.ticks(o.h, true, 3*autoFailoverTick)
-	refusal := func() string {
-		_, _, err := o.h.followerCaughtUp(o.fol, o.leader, false, time.Millisecond)
-		if err == nil {
-			t.Fatal("not refused")
+	refused := func(when string, want bool) {
+		err := o.h.refuseRunsOn(o.leader, o.fol)
+		if got := err != nil && strings.Contains(err.Error(), "still runs") && strings.Contains(err.Error(), "flynn-host"); got != want || err != nil && !want {
+			t.Errorf("%s: %v", when, err)
 		}
-		return err.Error()
 	}
-	const runs = "still runs"
 	o.node(o.leader.App).full = true
-	if got := refusal(); strings.Contains(got, runs) {
-		t.Errorf("with its job up: %s", got)
-	}
+	refused("with its job up", false)
 	o.giveUp()
 	o.ticks(o.h, true, 2*autoFailoverTick)
-	if got := refusal(); !strings.Contains(got, runs) || !strings.Contains(got, "flynn-host") || !strings.Contains(got, "--force") {
-		t.Errorf("listed as down: %s", got)
-	}
+	refused("listed as down", true)
 	o.primary.jobs[0].State = ct.JobStateUp
-	if got := refusal(); strings.Contains(got, runs) {
-		t.Errorf("with its job up again: %s", got)
-	}
+	refused("with its job up again", false)
 	o.primary.jobs[0].State = ct.JobStateDown
 	o.node(o.leader.App).up = false
 	o.ticks(o.h, true, autoFailoverGrace)
-	if got := refusal(); strings.Contains(got, runs) {
-		t.Errorf("without power: %s", got)
+	refused("without power", false)
+	o.h.jobs = func(string) ([]*ct.Job, error) { return nil, errors.New("503") }
+	if err := o.h.refuseRunsOn(o.leader, o.fol); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Errorf("without a list of its jobs: %v", err)
+	}
+}
+
+// Nothing can stop a primary whose host does not obey, so another instance does not take
+// its place: not when the user forces it, and not at the end of an upgrade.
+func TestForceIsRefusedWhileThePrimaryRunsOn(t *testing.T) {
+	for how, change := range map[string]func(*outage) error{
+		"promote": func(o *outage) error {
+			_, err := o.h.promoteFollower(o.fol.ID, promoteOptions{})
+			return err
+		},
+		"forced promote": func(o *outage) error {
+			_, err := o.h.promoteFollower(o.fol.ID, promoteOptions{Force: true})
+			return err
+		},
+		"upgrade": func(o *outage) error {
+			fol, leader := *o.fol, *o.leader
+			return o.h.upgradeSwitch(&fol, &leader)
+		},
+	} {
+		for name, reach := range map[string]func(primary, fol *pgNode){
+			"by its name":     func(_, fol *pgNode) { fol.severed = true },
+			"by its address":  func(primary, fol *pgNode) { primary.unnamed, fol.severed = true, true },
+			"by the follower": func(primary, _ *pgNode) { primary.unreadable = true },
+		} {
+			t.Run(how+", "+name, func(t *testing.T) {
+				o := newOutage(t)
+				o.ticks(o.h, true, 3*autoFailoverTick)
+				primary, fol := o.node(o.leader.App), o.node(o.fol.App)
+				reach(primary, fol)
+				o.giveUp()
+				release := o.ctl.runningRelease(o.leader.App)
+				for range 2 { // before a look of the watch and after it
+					o.clearOps()
+					err := change(o)
+					if err == nil || !strings.Contains(err.Error(), "still runs") || strings.Contains(err.Error(), "--force") {
+						t.Errorf("%v", err)
+					}
+					if ops := append(o.opsWith("scale "), o.opsWith("open ")...); len(ops) > 0 || o.ctl.runningRelease(o.leader.App) != release || len(o.marked()) > 0 {
+						t.Errorf("the switch began: %v", o.ops)
+					}
+					o.ticks(o.h, true, autoFailoverTick)
+				}
+				if how != "forced promote" {
+					return
+				}
+				primary.up, fol.severed = false, true
+				o.h.sightings = pluginkit.Sightings{} // the watch would do it itself
+				if err := change(o); err != nil {
+					t.Errorf("after its host was switched off: %v", err)
+				}
+			})
+		}
 	}
 }
 

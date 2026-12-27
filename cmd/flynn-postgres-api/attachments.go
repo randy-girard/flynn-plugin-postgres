@@ -151,8 +151,10 @@ func (h *handler) cutoverResourceEnv(previous, promoted *postgres.Instance) {
 	_ = h.cutoverAttachedApps(previous, promoted)
 }
 
-func (h *handler) cutoverAttachedApps(previous, promoted *postgres.Instance) error {
-	_, err := h.cutoverAttachedAppsReport(previous, promoted)
+// cutoverAttachedApps is cutoverAttachedAppsReport without the report. also are more
+// names under which a resource can have the apps.
+func (h *handler) cutoverAttachedApps(previous, promoted *postgres.Instance, also ...string) error {
+	_, err := h.moveAttachedApps(nil, previous, promoted, also...)
 	return err
 }
 
@@ -178,7 +180,7 @@ func (h *handler) cutoverAttachedAppsReport(previous, promoted *postgres.Instanc
 
 // moveAttachedApps is cutoverAttachedAppsReport in a task of the watch: it also
 // stops when the lease is lost.
-func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Instance) ([]postgres.Attachment, error) {
+func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Instance, also ...string) ([]postgres.Attachment, error) {
 	if h == nil || promoted == nil || strings.TrimSpace(promoted.App) == "" {
 		return nil, nil
 	}
@@ -208,7 +210,7 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 	if err != nil {
 		return nil, err
 	}
-	refs := []string{promoted.App, promoted.ID}
+	refs := append([]string{promoted.App, promoted.ID}, also...)
 	if previous != nil {
 		// StableService is the name previous took over in a failover. That
 		// resource's apps are on previous too (NEW-113).

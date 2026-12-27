@@ -40,6 +40,9 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance) error {
 	}
 	sw := &dbSwitch{kind: switchUpgrade, check: check, fol: fol, leader: leader}
 	original := leader.App
+	if err := h.refuseRunsOn(leader, fol); err != nil {
+		return fmt.Errorf("switch %s to its upgraded copy: %w", original, err)
+	}
 	err = func() error {
 		if sw.leaderRelease, err = h.ensureRecords(leader, check); err != nil {
 			return err
