@@ -301,6 +301,8 @@ role_signals() {
   if [[ "$1" == "primary" && ( -f "$2/standby.signal" || -f "$2/.flynn-promotes" ) ]]; then
     touch "$2/.flynn-promotes" "$2/recovery.signal"
     chown postgres:postgres "$2/recovery.signal"
+    # After a loss of power it must not be without all three: it would stay on the old timeline.
+    sync "$2/.flynn-promotes" "$2/recovery.signal" "$2"
     rm -f "$2/standby.signal"
   elif [[ "$1" == "follower" ]]; then
     touch "$2/standby.signal"

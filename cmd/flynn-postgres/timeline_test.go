@@ -1296,6 +1296,30 @@ func TestTheSignalFilesOfARole(t *testing.T) {
 	}
 }
 
+// After a loss of power the disk has the start of a promote, or the follower as it was.
+func TestTheStartOfAPromoteIsOnTheDisk(t *testing.T) {
+	dir, bin := t.TempDir(), t.TempDir()
+	log := filepath.Join(bin, "log")
+	if err := errors.Join(
+		os.WriteFile(filepath.Join(dir, "standby.signal"), nil, 0o600),
+		os.WriteFile(filepath.Join(bin, "sync"), []byte("#!/bin/sh\n{ echo \"$@\"; ls -A \"$DATA\"; } >> \"$LOG\"\n"), 0o755),
+	); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DATA", dir)
+	t.Setenv("LOG", log)
+	signals(t, "primary", dir)
+	got, _ := os.ReadFile(log)
+	want := filepath.Join(dir, promotesFile) + " " + filepath.Join(dir, "recovery.signal") + " " + dir + "\n" + promotesFile + "\nrecovery.signal\nstandby.signal\n"
+	if string(got) != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	if exists(filepath.Join(dir, "standby.signal")) {
+		t.Error("it is still a follower")
+	}
+}
+
 // What postgres gets after the files of the role are there.
 func TestTheArgumentsOfARole(t *testing.T) {
 	const promote, own, ends = "-c restore_command=false -c hot_standby=off", "-c recovery_target_timeline=current", "-c restart_after_crash=off"
