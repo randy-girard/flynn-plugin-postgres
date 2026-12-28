@@ -117,34 +117,51 @@ func (h *handler) upgradeInProgress(id string) bool {
 
 // followerStreaming is whether fol is a standby that is connected to its primary.
 func (h *handler) followerStreaming(fol *postgres.Instance) bool {
-	recovering, receiver, ok := queryFollower(fol)
-	return ok && recovering && receiver != ""
+	at, ok := queryFollower(fol)
+	return ok && at.recovering && at.receiver != "" && !at.waits
 }
 
 // followerRecovers is whether fol is a standby, connected or not.
 func (h *handler) followerRecovers(fol *postgres.Instance) bool {
-	recovering, _, ok := queryFollower(fol)
-	return ok && recovering
+	at, ok := queryFollower(fol)
+	return ok && at.recovering
 }
 
-// sqlFollower is whether a server is in recovery, and the process that is connected to its
-// primary, 0 without one. Each connection is another process. Every role may read that much.
-const sqlFollower = `SELECT pg_is_in_recovery()::int, COALESCE((SELECT pid FROM pg_stat_wal_receiver), 0)`
+// sqlFollower is whether a server is in recovery, the process that is connected to its primary, 0
+// without one, whether that waits, and how far the server has replayed. Each connection is another
+// process. Every role may read that. Only the state of the process needs pg_monitor: without it
+// nobody hears that it waits.
+const sqlFollower = `SELECT pg_is_in_recovery()::int, COALESCE((SELECT pid FROM pg_stat_wal_receiver), 0), COALESCE((SELECT status = 'waiting' FROM pg_stat_wal_receiver), false)::int, COALESCE(pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'), 0)`
 
-// queryFollower asks fol for them. receiver is "" when fol is not connected.
-func queryFollower(fol *postgres.Instance) (recovering bool, receiver string, ok bool) {
+// followerLook is an answer to sqlFollower. receiver is "" when the follower is not connected.
+type followerLook struct {
+	recovering bool
+	receiver   string
+	// waits: it has everything of a timeline that its primary has left. A follower that is well
+	// goes on with the new one at once. One that had more than the promoted follower cannot: it
+	// keeps its connection and gets nothing (DATA-112).
+	waits    bool
+	replayed int64
+}
+
+func queryFollower(fol *postgres.Instance) (at followerLook, ok bool) {
 	if fol == nil || strings.TrimSpace(fol.MaintenanceURL()) == "" {
-		return false, "", false
+		return at, false
 	}
 	out, err := runSQL(postgres.ProbeURL(fol.MaintenanceURL(), ""), sqlFollower)
 	if err != nil {
-		return false, "", false
+		return at, false
 	}
-	rec, receiver, ok := strings.Cut(firstSQLLine(out), "|")
-	if receiver == "0" {
-		receiver = ""
+	part := strings.Split(firstSQLLine(out), "|")
+	if len(part) != 4 {
+		return at, false
 	}
-	return rec == "1", receiver, ok
+	at = followerLook{recovering: part[0] == "1", receiver: part[1], waits: part[2] == "1"}
+	if at.receiver == "0" {
+		at.receiver = ""
+	}
+	at.replayed, err = strconv.ParseInt(part[3], 10, 64)
+	return at, err == nil
 }
 
 // followerCutOff is how long a standby has no connection to its primary, which answers,
@@ -172,6 +189,9 @@ type compared struct {
 type cutFollower struct {
 	since, seen time.Time
 	replayed    int64
+	// waits is that a look has seen it wait, when it had replayed waitsAt.
+	waits   bool
+	waitsAt int64
 }
 
 type followed struct {
@@ -184,6 +204,16 @@ func (c *cutFollowers) over(app string) {
 	defer c.mu.Unlock()
 	delete(c.since, app)
 	delete(c.follows, app)
+}
+
+// waits tells whether app, at the look at, cannot go on to the timeline of its primary. Every few
+// seconds it gets the end of the old one again, and streams for a moment. It has not gone on
+// before it replays more.
+func (c *cutFollowers) waits(app string, at followerLook) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cut := c.since[app]
+	return at.waits || cut.waits && cut.waitsAt == at.replayed
 }
 
 // wasCompared tells whether that was done for the connection receiver. After lookGap it counts
@@ -224,7 +254,7 @@ const lookGap = 5 * time.Minute
 // see notes that app has no connection, and returns for how long. It starts anew when app
 // has replayed more: after a restart it first replays the WAL on its own volume. So it does
 // when this process did not look, because another one had the lease.
-func (c *cutFollowers) see(app string, replayed int64, now time.Time) time.Duration {
+func (c *cutFollowers) see(app string, replayed int64, look followerLook, now time.Time) time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.follows, app)
@@ -235,7 +265,9 @@ func (c *cutFollowers) see(app string, replayed int64, now time.Time) time.Durat
 	if !ok || cut.replayed != replayed || now.Sub(cut.seen) > lookGap {
 		cut = cutFollower{since: now, replayed: replayed}
 	}
-	cut.seen = now
+	if cut.seen = now; look.waits {
+		cut.waits, cut.waitsAt = true, look.replayed
+	}
 	c.since[app] = cut
 	return now.Sub(cut.since)
 }
@@ -673,7 +705,11 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, note foll
 		return
 	}
 	// Nearly every follower is connected, and then the controller is not asked (NEW-210).
-	recovering, receiver, ok := queryFollower(fol)
+	look, ok := queryFollower(fol)
+	recovering, receiver := look.recovering, look.receiver
+	if h.cut.waits(fol.App, look) {
+		receiver = ""
+	}
 	if !ok || receiver == "" {
 		h.cut.setCompared(fol.App, "", h.now())
 	}
@@ -714,7 +750,7 @@ func (h *handler) replaceIfBroken(t *workTask, fol *postgres.Instance, note foll
 		if mixes {
 			has.replayed = 0 // It can replay the WAL of its primary, and still counts.
 		}
-		if h.cut.see(fol.App, has.replayed, h.now()) < followerCutOff {
+		if h.cut.see(fol.App, has.replayed, look, h.now()) < followerCutOff {
 			return
 		}
 		if app, err := h.client.GetApp(fol.App); err != nil || h.now().Before(nextCopy(app)) {

@@ -445,7 +445,7 @@ func readPosition(connURL string) (string, error) {
 var runsWithoutAnswer = regexp.MustCompile(`FATAL: +(too many connections|sorry, too many clients|remaining connection slots|the database system is)`)
 
 // startsAgain is said by one that takes no writes yet.
-var startsAgain = regexp.MustCompile(`FATAL: +the database system is (starting up|in recovery mode|not yet accepting connections)`)
+var startsAgain = regexp.MustCompile(`FATAL: +the database system is (starting up|in recovery mode|not (yet )?accepting connections)`)
 
 // startFailoverTick starts one watch tick and returns. Every process adopts the
 // failover targets it did not create; only the lease holder acts (term is nil in the

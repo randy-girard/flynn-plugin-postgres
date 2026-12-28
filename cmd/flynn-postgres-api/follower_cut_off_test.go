@@ -51,6 +51,83 @@ func TestAFollowerThatIsCutOffIsReplaced(t *testing.T) {
 	}
 }
 
+// A follower that had more than the promoted one cannot go on to the new timeline. It keeps its
+// connection, and asks for the end of the old one every 5 seconds: a look can see it stream then
+// (DATA-112, measured with postgres 16).
+func TestAFollowerThatCannotChangeItsTimelineIsReplaced(t *testing.T) {
+	for name, streamsAt := range map[string]int{"it waits": -1, "a look sees it stream": 5, "each second look sees it stream": 2} {
+		t.Run(name, func(t *testing.T) {
+			r := newCutOffRig(t)
+			n := r.node(r.fol.App)
+			n.severed = false
+			watch := func(d time.Duration) {
+				for i := 1; time.Duration(i)*autoFailoverTick <= d; i++ {
+					n.waits = streamsAt < 0 || i%streamsAt != 0
+					r.watch(autoFailoverTick)
+				}
+			}
+			watch(followerCutOff - autoFailoverTick)
+			if len(r.ctl.created) != 0 {
+				t.Fatalf("replaced too soon: %v", r.ctl.created)
+			}
+			n.waits = true
+			if r.h.followerStreaming(r.fol) || r.h.replicaHealthy(r.fol, r.leader) {
+				t.Error("it gets nothing, and counts as a follower that streams")
+			}
+			watch(3 * autoFailoverTick)
+			if len(r.ctl.created) != 1 {
+				t.Errorf("created %v, want one replacement", r.ctl.created)
+			}
+		})
+	}
+}
+
+// A follower that is well waits too, for a moment at the end of the old timeline. Then it replays
+// the first records of the new one.
+func TestAFollowerThatChangesItsTimelineStays(t *testing.T) {
+	r := newCutOffRig(t)
+	n := r.node(r.fol.App)
+	n.severed, n.waits = false, true
+	for range 3 {
+		n.waits = true
+		r.watch(autoFailoverTick)
+		n.waits = false
+		n.replay += 100
+		r.watch(followerCutOff + 3*autoFailoverTick)
+	}
+	if len(r.ctl.created) != 0 {
+		t.Errorf("replaced: %v", r.ctl.created)
+	}
+	if !r.h.followerStreaming(r.fol) {
+		t.Error("it follows, and does not count as a follower that streams")
+	}
+}
+
+// The same, and it goes on between two questions of one look. Then nobody writes for a long time.
+func TestAFollowerThatChangesItsTimelineDuringALookStays(t *testing.T) {
+	r := newCutOffRig(t)
+	n := r.node(r.fol.App)
+	n.severed, n.waits = false, true
+	run := runSQL
+	t.Cleanup(func() { runSQL = run })
+	runSQL = func(url, sql string) (string, error) {
+		out, err := run(url, sql)
+		if sql == sqlFollower && n.waits {
+			n.waits = false
+			n.replay += 100
+		}
+		return out, err
+	}
+	r.watch(autoFailoverTick)
+	if n.waits {
+		t.Fatal("nobody looked")
+	}
+	r.watch(2 * followerCutOff)
+	if len(r.ctl.created) != 0 {
+		t.Errorf("replaced: %v", r.ctl.created)
+	}
+}
+
 // Only the time counts in which the primary runs and the follower does not connect.
 func TestAFollowerThatConnectsAgainStays(t *testing.T) {
 	for name, tc := range map[string]struct{ off, on func(r *cutOffRig) }{

@@ -78,7 +78,7 @@ func stubPromotable(t *testing.T) {
 		case sqlReceivers:
 			return "0", nil
 		case sqlFollower:
-			return "1|1", nil
+			return "1|1|0|10", nil
 		}
 		return "", nil
 	}

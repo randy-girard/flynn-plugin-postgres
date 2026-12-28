@@ -460,6 +460,7 @@ func TestAPrimaryThatStartsTakesNoWrites(t *testing.T) {
 	t.Cleanup(func() { runSQL = run })
 	for msg, want := range map[string]bool{
 		"starting up": true, "in recovery mode": true, "not yet accepting connections": true, "shutting down": false,
+		"not accepting connections": true, // It begins a new timeline.
 	} {
 		runSQL = func(string, string) (string, error) { return "", errors.New("FATAL:  the database system is " + msg) }
 		if _, err := readPosition("postgres://x"); errors.Is(err, pluginkit.ErrStarting) != want || !errors.Is(err, pluginkit.ErrNoPosition) {
