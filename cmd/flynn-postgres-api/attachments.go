@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -216,8 +217,12 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 		// resource's apps are on previous too (NEW-113).
 		refs = append(refs, previous.App, previous.ID, previous.StableService())
 	}
-	seen := map[string]bool{}
 	matched := 0
+	// All rows come before the first deploy: a job may look up the names that the rows of its
+	// app have when it starts, and never another one (DATA-164). An app with a row that was not
+	// written waits for the next try.
+	var apps []string
+	failed := map[string]bool{}
 	var out []postgres.Attachment
 	var errs []error // one app that does not move leaves the others to move
 	for _, r := range list {
@@ -250,24 +255,33 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 		if h.client != nil && !envEqual(before, r.Env) {
 			if err := h.client.PutResource(r); err != nil {
 				errs = append(errs, fmt.Errorf("put resource %s: %w", r.ID, err))
+				for _, appID := range resourceAppIDs(r) {
+					failed[appID] = true
+				}
 				continue
 			}
 		}
 		for _, appID := range resourceAppIDs(r) {
-			if seen[appID] {
-				continue
+			if !slices.Contains(apps, appID) {
+				apps = append(apps, appID)
 			}
-			seen[appID] = true
-			if err := t.mayChange(); err != nil {
-				return out, errors.Join(append(errs, err)...)
-			}
-			changed, err := deployTenantPostgresEnv(h.client, appID, previous, promoted)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err))
-			}
-			if len(changed) > 0 {
-				out = append(out, rewrittenAttachment(h.resolveAppName(appID), changed))
-			}
+		}
+	}
+	deployed := 0
+	for _, appID := range apps {
+		if failed[appID] {
+			continue
+		}
+		if err := t.mayChange(); err != nil {
+			return out, errors.Join(append(errs, err)...)
+		}
+		deployed++
+		changed, err := deployTenantPostgresEnv(h.client, appID, previous, promoted)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("move app %s to %s: %w", h.resolveAppName(appID), promoted.App, err))
+		}
+		if len(changed) > 0 {
+			out = append(out, rewrittenAttachment(h.resolveAppName(appID), changed))
 		}
 	}
 	if h.log != nil {
@@ -275,7 +289,7 @@ func (h *handler) moveAttachedApps(t *workTask, previous, promoted *postgres.Ins
 		if previous != nil {
 			prev = previous.App
 		}
-		h.log.Info("cutover attached apps", "previous", prev, "promoted", promoted.App, "matched", matched, "deployed", len(seen), "failed", len(errs))
+		h.log.Info("cutover attached apps", "previous", prev, "promoted", promoted.App, "matched", matched, "deployed", deployed, "failed", len(errs))
 	}
 	return out, errors.Join(errs...)
 }

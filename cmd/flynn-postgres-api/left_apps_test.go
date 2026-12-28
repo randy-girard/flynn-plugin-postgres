@@ -62,6 +62,36 @@ func TestAppsLeaveANameThatNobodyServes(t *testing.T) {
 	}
 }
 
+// A job may look up only the names that the rows of its app have when it starts. The app has
+// a row of the new primary as well, which needs no change, and was deployed at that one
+// (DATA-164, seen live: its new jobs never found their database).
+func TestAllRowsOfAnAppAreWrittenBeforeItIsDeployed(t *testing.T) {
+	for name, failPut := range map[string]bool{"written": false, "a row is not written": true} {
+		r := newTwiceRig(t)
+		own := *r.ctl.resources[0]
+		own.ID, own.ExternalID = "res-new-primary", r.fol.ID
+		own.Env = map[string]string{"FLYNN_POSTGRES": r.fol.App, "FLYNN_POSTGRES_ROLE": "primary", "DATABASE_URL": "postgres://u:p@leader." + r.fol.App + ".discoverd:5432/db"}
+		r.ctl.resources = append([]*ct.Resource{&own}, r.ctl.resources...)
+		if failPut {
+			r.ctl.failPut = errors.New("the controller restarts")
+		}
+		r.moveLeftApps()
+		deploys := r.opsWith("deploy shop")
+		if failPut {
+			if len(deploys) != 0 {
+				t.Errorf("%s: deployed although a row still has the old name", name)
+			}
+			continue
+		}
+		if len(deploys) != 1 || len(r.opsWith("put resource")) == 0 {
+			t.Fatalf("%s: ops %v", name, r.ops)
+		}
+		if last := r.ops[len(r.ops)-1]; !strings.HasPrefix(last, "deploy shop") {
+			t.Errorf("%s: %q came after the deploy: %v", name, last, r.ops)
+		}
+	}
+}
+
 func TestAppsStayOnANameThatIsServed(t *testing.T) {
 	for name, change := range map[string]func(*procRig){
 		"the primary's old name": func(r *procRig) {
