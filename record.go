@@ -54,6 +54,10 @@ type InstanceRecord struct {
 	// NewTimeline says that a promote of this instance goes on with the newest timeline that it has,
 	// and begins a new one (DATA-112). An older image removes this (TimelineSaved).
 	NewTimeline bool `json:"new_timeline,omitempty"`
+	// Sync is what the API wants of synchronous replication, and SyncState what the instance does
+	// (DATA-151).
+	Sync      *SyncOrder `json:"sync,omitempty"`
+	SyncState *SyncState `json:"sync_state,omitempty"`
 	// Yield is the release that has to stop and must not start, because a follower takes its
 	// place and the controller cannot stop its job. The API writes and removes it.
 	Yield string `json:"yield,omitempty"`

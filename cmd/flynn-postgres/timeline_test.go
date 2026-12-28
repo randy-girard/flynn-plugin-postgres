@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -486,9 +487,11 @@ func TestTheBootstrapStartsAServerThatWrites(t *testing.T) {
 	replayRetryDelay = 20 * time.Millisecond
 	for name, tc := range map[string]struct {
 		promotes, left bool
+		waits          bool // for a follower that is not there (DATA-151)
 		timeline       string
 	}{
 		"a promoted follower":                       {promotes: true, timeline: "2"},
+		"one with synchronous replication":          {promotes: true, waits: true, timeline: "2"},
 		"a promoted follower that left its primary": {promotes: true, left: true, timeline: "3"},
 		"a primary after a crash":                   {timeline: "1"},
 	} {
@@ -527,10 +530,20 @@ func TestTheBootstrapStartsAServerThatWrites(t *testing.T) {
 			}
 			signals(t, "primary", s.Dir())
 			dataDir = s.Dir()
+			if tc.waits {
+				script(t, "sync_config", s.Dir())
+				if err := setSyncNames(s.Dir(), postgres.NoStandby); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := startToWrite(filepath.Join(s.Bin(), "postgres")); err != nil {
 				t.Fatal(err)
 			}
-			h.write(s, "bootstrap", 1)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if out, err := exec.CommandContext(ctx, "psql", s.URL("postgres"), "-X", "-c", "INSERT INTO t VALUES ('bootstrap')").CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
 			s.Stop("fast")
 			begin(t, s, "primary")
 			until(t, s, sqlRows, want)

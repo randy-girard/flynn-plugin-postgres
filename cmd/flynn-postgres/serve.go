@@ -115,6 +115,7 @@ func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *at
 			return err
 		}
 	}
+	go newSyncer(inst).run()
 	postgres.LogEngineVersion(os.Stderr)
 	if _, err := os.Stat(filepath.Join(dataDir, "standby.signal")); err != nil && os.Getenv("FLYNN_POSTGRES_PRIMARY_URL") == "" {
 		// It writes, so it also proves that a primary has left recovery.
@@ -347,11 +348,19 @@ func localPsqlContext(ctx context.Context, query string) (string, error) {
 	}
 	cmd := exec.CommandContext(ctx, "setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all",
 		psql, "-h", "/tmp", "-d", db, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", query)
+	cmd.Env = localCommit()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("psql: %s: %s", err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+// localCommit is the environment of a psql whose commits wait for no follower (DATA-151). Each
+// start of a primary runs these statements again, also one after a failover, so none is lost. With
+// a wait a new primary would never open: its first follower comes after that.
+func localCommit() []string {
+	return append(os.Environ(), "PGOPTIONS=-c synchronous_commit=local")
 }
 
 func ensureWalKeepSize() {
@@ -382,6 +391,7 @@ func ensurePgStatStatements(postgresBin string) {
 	}
 	for db := range names {
 		cmd := exec.Command(asPostgres[0], append(asPostgres[1:], "-d", db, "-c", "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;")...)
+		cmd.Env = localCommit()
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		_ = cmd.Run()
@@ -432,6 +442,7 @@ var runIsolationPsql = func(psql, sql string) error {
 	cmd := exec.Command("setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all",
 		psql, "-h", "/tmp", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", sql)
 	var stderr strings.Builder
+	cmd.Env = localCommit()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
 	if err := cmd.Run(); err != nil {

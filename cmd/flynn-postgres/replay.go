@@ -108,7 +108,9 @@ func startToWrite(bin string) error {
 	i := &instance{role: "primary", controlData: func() (string, error) { return pgControlData(bin) },
 		walRecords: func(timeline uint64, from string, n int) []walRecord { return pgWALRecords(bin, timeline, from, n) }}
 	args := []string{"-D", dataDir, "-W"}
-	if own := i.args()[2:]; len(own) > 0 {
+	// Without configFile: these statements must not wait for a follower (DATA-151). No app finds the
+	// server at this time.
+	if own := i.startArgs(); len(own) > 0 {
 		args = append(args, "-o", strings.Join(own, " "))
 	}
 	cmd := asPostgres(filepath.Join(filepath.Dir(bin), "pg_ctl"), append(args, "start")...)

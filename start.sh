@@ -200,6 +200,14 @@ grep -q "^max_replication_slots" "${conf}" || echo "max_replication_slots = 10" 
 # segments. Without a keep size, an existing follower (upland) requests WAL
 # that is already gone: "requested WAL segment ... has already been removed".
 grep -q "^wal_keep_size" "${conf}" || echo "wal_keep_size = '1GB'" >> "${conf}"
+# flynn-postgres serve starts postgres with this file. The setting of synchronous replication
+# (pg:sync) is in flynn_sync.conf, which only that program writes. postgresql.conf does not
+# include it: the bootstrap below, and an image from before the option, start without it.
+sync_config() {
+  printf "include 'postgresql.conf'\ninclude_if_exists 'flynn_sync.conf'\n" > "$1/flynn.conf"
+  chmod 0644 "$1/flynn.conf"
+}
+sync_config /data
 # The plugin derives shared_buffers and effective_cache_size from the job's
 # memory limit (FLYNN_DB_* on the release, NEW-26). Rewrite them on every
 # start: initdb wrote its own shared_buffers, and a follower copied the

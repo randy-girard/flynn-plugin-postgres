@@ -20,6 +20,15 @@ import (
 // read-only.
 func (i *instance) args() []string {
 	args := []string{"-D", dataDir}
+	if conf := filepath.Join(dataDir, configFile); exists(conf) { // start.sh makes it.
+		args = append(args, "-c", "config_file="+conf)
+	}
+	return append(args, i.startArgs()...)
+}
+
+// startArgs are those of args that do not name files.
+func (i *instance) startArgs() []string {
+	var args []string
 	if i.before.Named {
 		// A standby connects with its cluster_name as the application_name. In the URL of the
 		// primary the name would also be that of a copy that pg_basebackup makes.

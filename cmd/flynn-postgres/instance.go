@@ -53,6 +53,8 @@ type instance struct {
 	// before is the record that starting wrote, and since when on boottime.
 	before postgres.InstanceRecord
 	since  time.Duration
+	// syncState is what the record says about synchronous replication. Only the syncer changes it.
+	syncState postgres.SyncState
 	// last is the stop that this start comes after.
 	last standDown
 
@@ -70,6 +72,8 @@ type instance struct {
 func (i *instance) starting() error {
 	since := boottime()
 	named := i.primaryCountsNames()
+	has := syncNames(dataDir)
+	var names string
 	rec, err := postgres.UpdateInstanceRecord(i.records, i.service, startRecordTimeout, func(rec *postgres.InstanceRecord) error {
 		if rec.IsClosed(i.release) {
 			return errReleaseClosed
@@ -87,13 +91,19 @@ func (i *instance) starting() error {
 			rec.Knows = rec.Followers
 		}
 		rec.CountsNames, rec.Named, rec.NewTimeline = true, named, true
+		var state postgres.SyncState
+		names, state = postgres.SyncAtStart(*rec, i.role, has, time.Now().UTC().Truncate(time.Second))
+		rec.SyncState = &state
 		rec.Open = rec.Open && rec.Release == i.release
 		rec.Release, rec.Role = i.release, i.role
 		rec.Stopped, rec.WAL, rec.TLSOnly = false, 0, true // start.sh writes such a pg_hba.conf.
 		return nil
 	})
 	if err == nil {
-		i.before, i.since = rec, since
+		i.before, i.since, i.syncState = rec, since, *rec.SyncState
+		if names != has {
+			err = setSyncNames(dataDir, names)
+		}
 	}
 	return err
 }
@@ -164,6 +174,15 @@ func (i *instance) guardedBy(g *guard) {
 		fmt.Fprintln(os.Stderr, "postgres does not stop")
 		os.Exit(1)
 	}
+	i.stop()
+}
+
+// again stops postgres, and the job starts it again.
+func (i *instance) again(why string) {
+	i.mu.Lock()
+	i.down = standDown{at: time.Now().UTC().Truncate(time.Second)}
+	i.mu.Unlock()
+	fmt.Printf("postgres starts again: %s\n", why)
 	i.stop()
 }
 
