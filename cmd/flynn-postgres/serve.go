@@ -290,8 +290,36 @@ func logInstanceTopology() {
 	instanceMetricsLog(postgres.FormatTopologyLine(source, event, msg))
 }
 
+// sqlBlocked counts the locks that hold up every new connection to the database %s, or a query about
+// it: those of a VACUUM FULL of its system tables, which can wait for a follower (DATA-151).
+const sqlBlocked = `SELECT count(*) FROM pg_locks WHERE granted AND locktype = 'relation' AND mode = 'AccessExclusiveLock' AND relation < 16384 AND database = (SELECT oid FROM pg_database WHERE datname = '%s')`
+
+// blocked tells whether the database of the tenant takes no new connection until ctx ends. A
+// connection that waits there would stay when its client has gone.
+func blocked(ctx context.Context) bool {
+	db := os.Getenv("POSTGRES_DB")
+	if !postgresIdentOK(db) {
+		return false
+	}
+	for {
+		out, err := serverPsql(ctx, fmt.Sprintf(sqlBlocked, db))
+		if ctx.Err() != nil {
+			return true
+		}
+		if err != nil || strings.TrimSpace(out) == "0" {
+			return false
+		}
+		if !sleep(ctx, 100*time.Millisecond) {
+			return true
+		}
+	}
+}
+
 func collectInstanceSeries(ctx context.Context) map[string]float64 {
 	series := map[string]float64{"service_available": 0, "errors": 1}
+	if blocked(ctx) {
+		return series
+	}
 	raw, err := instancePsql(ctx, postgres.SnapshotSQL)
 	if err != nil {
 		return series

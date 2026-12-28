@@ -457,6 +457,28 @@ func TestTheJobAsksItsServerWhileATenantHasTheDatabase(t *testing.T) {
 		t.Errorf("the guard: %v", err)
 	}
 
+	// flynn-host asks for the metrics once a minute, and this can take hours. A connection that
+	// waits stays, also without its client, and a superuser takes the last ones of the server.
+	for range 3 {
+		scrape, stop := context.WithTimeout(context.Background(), instanceMetricsTimeout)
+		if series := collectInstanceSeries(scrape); series["service_available"] != 0 {
+			t.Errorf("nobody can connect to the database, and it is available: %v", series)
+		}
+		stop()
+	}
+	if n := pg.Admin("postgres", "SELECT count(*) FROM pg_locks WHERE NOT granted"); n != "0" {
+		t.Errorf("%s connections of the metrics stay", n)
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond) // Such a lock is short as a rule, and says nothing.
+		pg.Admin("postgres", "ALTER SYSTEM RESET synchronous_standby_names", "SELECT pg_reload_conf()")
+	}()
+	scrape, end := context.WithTimeout(context.Background(), 10*time.Second)
+	defer end()
+	if series := collectInstanceSeries(scrape); series["service_available"] != 1 {
+		t.Errorf("the lock has ended: %v", series)
+	}
+
 	// Whatever holds up a query, the next look comes.
 	limit := serverPsqlLimit
 	t.Cleanup(func() { serverPsqlLimit = limit })
