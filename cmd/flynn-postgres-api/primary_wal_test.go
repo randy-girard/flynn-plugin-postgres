@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/inconshreveable/log15"
+
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 )
@@ -104,6 +106,58 @@ func TestAFollowerHasReceivedAll(t *testing.T) {
 		}
 		if got := (&handler{}).hasReceived(at("follower"), at("primary")); got != tc.want {
 			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
+// The primary writes on, so a follower that streams never has all of it.
+func TestAFollowerHasReceivedAnEarlierPosition(t *testing.T) {
+	ask := askIdentity
+	t.Cleanup(func() { askIdentity = ask })
+	var said []string
+	h := &handler{log: log15.New()}
+	h.log.SetHandler(log15.FuncHandler(func(r *log15.Record) error {
+		said = append(said, fmt.Sprint(r.Ctx[len(r.Ctx)-1]))
+		return nil
+	}))
+	at := func(app string) *postgres.Instance {
+		return &postgres.Instance{App: app, ServiceHost: app, AppUser: "app_a", AppPassword: "secret", Databases: []postgres.Database{{Name: "db_a"}}}
+	}
+	for i, step := range []struct {
+		leader            string
+		primary, follower int
+		want              bool
+		says              string
+	}{
+		{leader: "one", primary: 100, follower: 90, says: "has not received"},
+		{leader: "one", primary: 200, follower: 99}, // It says that once.
+		{leader: "one", primary: 300, follower: 100, want: true},
+		{leader: "one", primary: 400, follower: 350, says: "has not received"}, // The next time begins anew.
+		{leader: "one", primary: 400, says: "does not answer"},
+		{leader: "one", primary: 500, follower: 399, says: "has not received"},
+		{leader: "two", primary: 600, follower: 450}, // another primary
+		{leader: "two", primary: 700, follower: 600, want: true},
+		{leader: "two", primary: 900, follower: 800, says: "has not received"},
+		{leader: "two", primary: 50, follower: 40}, // It has another volume now.
+		{leader: "two", primary: 60, follower: 50, want: true},
+		{leader: "two", follower: 50, says: "primary does not say"},
+	} {
+		askIdentity = func(url string) (string, error) {
+			wal, recovery := step.follower, "on"
+			if !strings.Contains(url, "follower") {
+				wal, recovery = step.primary, "off"
+			}
+			if wal == 0 {
+				return "", errors.New("connection refused")
+			}
+			return fmt.Sprintf("7724416988197789910|1|0/%X|\n%s\n", wal, recovery), nil
+		}
+		said = nil
+		if got := h.hasReceived(at("follower"), at(step.leader)); got != step.want {
+			t.Errorf("step %d: %v", i, got)
+		}
+		if got := strings.Join(said, ", "); (got == "") != (step.says == "") || !strings.Contains(got, step.says) {
+			t.Errorf("step %d says %q, want %q", i, got, step.says)
 		}
 	}
 }

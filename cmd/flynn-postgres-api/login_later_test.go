@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -351,6 +353,93 @@ func TestALoginIsCompleteWhenTheFollowerHasIt(t *testing.T) {
 	read := fmt.Sprintf("postgres://%s:%s@%s/db_a?sslmode=disable", fol.ReaderUser, fol.ReaderPassword, f.Host())
 	if out, err := run(read, "SELECT count(*) FROM orders"); err != nil || strings.TrimSpace(out) != "1" {
 		t.Errorf("its login reads %q: %v", out, err)
+	}
+}
+
+// late is an address that leads to host, and gives what comes from there later.
+func late(t *testing.T, host string, by time.Duration) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	type part struct {
+		at   time.Time
+		data []byte
+	}
+	lead := func(c net.Conn) {
+		defer c.Close()
+		s, err := net.Dial("tcp", host)
+		if err != nil {
+			return
+		}
+		defer s.Close()
+		go func() { _, _ = io.Copy(s, c); s.Close() }()
+		parts := make(chan part, 1<<16)
+		go func() {
+			defer close(parts)
+			for {
+				b := make([]byte, 64<<10)
+				n, err := s.Read(b)
+				parts <- part{time.Now().Add(by), b[:n]}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		for p := range parts {
+			time.Sleep(time.Until(p.at))
+			_, _ = c.Write(p.data)
+		}
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go lead(c)
+		}
+	}()
+	return l.Addr().String()
+}
+
+// A follower that is well is always a little behind a primary that writes on.
+func TestALoginIsMadeWhileThePrimaryWrites(t *testing.T) {
+	for _, by := range []time.Duration{20 * time.Millisecond, 500 * time.Millisecond} {
+		t.Run(by.String(), func(t *testing.T) {
+			p := startServer(t)
+			app := p.Resource("a")
+			p.Admin("db_a", "GRANT ALL ON SCHEMA public TO app_a", "CREATE TABLE orders (id int)", "ALTER TABLE orders OWNER TO app_a")
+			h, _, fol := newLaterRig(t)
+			f := p.Follow(strings.Replace(app, p.Host(), late(t, p.Host(), by), 1), "-c cluster_name="+postgres.StandbyName(fol.App))
+			onServer(t, func(host string) string {
+				if strings.Contains(host, fol.App) {
+					return strings.Replace(app, p.Host(), f.Host(), 1)
+				}
+				return app
+			})
+			if err := h.startInstance(fol); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.setAppMeta(fol.App, loginLaterMeta, "true"); err != nil {
+				t.Fatal(err)
+			}
+			load := exec.Command("psql", app, "-X", "-c", "DO $$ BEGIN LOOP INSERT INTO orders SELECT generate_series(1, 20); COMMIT; END LOOP; END $$")
+			if err := load.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = load.Process.Kill(); _ = load.Wait() })
+			time.Sleep(2 * time.Second)
+			for tries := 0; loginWaits(t, h, fol.App); tries++ {
+				if tries == 12 {
+					t.Fatalf("the follower streams: %v, and its login is not made", h.followerStreaming(fol))
+				}
+				h.finishLogins(listedApps(h))
+				time.Sleep(100 * time.Millisecond)
+			}
+		})
 	}
 }
 

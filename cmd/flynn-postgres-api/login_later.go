@@ -89,16 +89,58 @@ func (h *handler) finishLogins(apps []*ct.App) {
 	}
 }
 
-// hasReceived tells whether fol runs and has on its disk what leader has written. While it has not,
-// commits can wait for it. A look by SQL can fail or stay: a copy that was made while a VACUUM FULL
-// of the system tables waited takes no connection to that database at first.
+// loginLook is how far the primary of a follower was at an earlier look of hasReceived, and why the
+// follower had to wait then.
+type loginLook struct {
+	primary string
+	wal     int64
+	why     string
+}
+
+// hasReceived tells whether fol runs and has on its disk what leader had written at an earlier look.
+// While it has not, commits can wait for it. A primary that writes on is always a little ahead, so
+// its position of the first look counts until fol has that.
 func (h *handler) hasReceived(fol, leader *postgres.Instance) bool {
-	want, ok := readPrimaryWAL(leader.MaintenanceURL())
-	id, err := readIdentity(fol.MaintenanceURL())
-	if errors.Is(err, errNoReplication) {
-		return h.followerStreaming(fol)
+	was, _ := h.loginLooks.Load(fol.App)
+	look, _ := was.(loginLook)
+	said := look.why
+	if look.why = h.lacksWAL(fol, leader, &look); look.why == "" {
+		h.loginLooks.Delete(fol.App)
+		return true
 	}
-	return ok && id.recovery && id.flushed >= want
+	h.loginLooks.Store(fol.App, look)
+	if look.why != said {
+		h.logFailover("the login of a follower is not made yet; the plugin tries again", "instance", fol.App, "primary", leader.App, "why", look.why)
+	}
+	return false
+}
+
+// lacksWAL is why fol does not have the position of look, which is a new one for another primary. A
+// look by SQL can fail or stay: a copy that was made while a VACUUM FULL of the system tables waited
+// takes no connection to that database at first.
+func (h *handler) lacksWAL(fol, leader *postgres.Instance, look *loginLook) string {
+	now, ok := readPrimaryWAL(leader.MaintenanceURL())
+	if !ok {
+		return "its primary does not say its position"
+	}
+	if look.primary != leader.App || look.wal > now {
+		look.primary, look.wal = leader.App, now
+	}
+	id, err := readIdentity(fol.MaintenanceURL())
+	switch {
+	case errors.Is(err, errNoReplication):
+		if h.followerStreaming(fol) {
+			return ""
+		}
+		return "it is not connected to its primary"
+	case err != nil:
+		return "it does not answer"
+	case !id.recovery:
+		return "it is not a follower"
+	case id.flushed < look.wal:
+		return "it has not received yet what its primary has written"
+	}
+	return ""
 }
 
 // hasReplayed waits until fol has replayed what leader has written up to now.

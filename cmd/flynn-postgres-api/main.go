@@ -168,6 +168,8 @@ type handler struct {
 	sightings pluginkit.Sightings
 	// replaceRetries spaces out the replacements of a follower that fail.
 	replaceRetries replaceRetries
+	// loginLooks has a loginLook for each follower whose login waits.
+	loginLooks sync.Map
 	// unsaid is for syncOrders only.
 	unsaid unsaidSync
 	// cut is for replaceIfBroken only.
