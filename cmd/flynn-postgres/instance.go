@@ -38,8 +38,9 @@ var (
 
 // instance is the postgres process of this job and what discoverd knows of it.
 type instance struct {
-	service, release, role string
-	records                postgres.InstanceRecords
+	// leader is the app of the primary that a follower has.
+	service, release, role, leader string
+	records                        postgres.InstanceRecords
 	// signal, exited and err are the postmaster. exited is closed when it ended.
 	signal func(os.Signal) error
 	exited chan struct{}
@@ -66,6 +67,7 @@ type instance struct {
 // from before could still count when postgres has crashed since.
 func (i *instance) starting() error {
 	since := boottime()
+	named := i.primaryCountsNames()
 	rec, err := postgres.UpdateInstanceRecord(i.records, i.service, startRecordTimeout, func(rec *postgres.InstanceRecord) error {
 		if rec.IsClosed(i.release) {
 			return errReleaseClosed
@@ -82,6 +84,7 @@ func (i *instance) starting() error {
 		if i.role != "follower" { // A follower has no guard.
 			rec.Knows = rec.Followers
 		}
+		rec.CountsNames, rec.Named = true, named
 		rec.Open = rec.Open && rec.Release == i.release
 		rec.Release, rec.Role = i.release, i.role
 		rec.Stopped, rec.WAL, rec.TLSOnly = false, 0, true // start.sh writes such a pg_hba.conf.
@@ -91,6 +94,27 @@ func (i *instance) starting() error {
 		i.before, i.since = rec, since
 	}
 	return err
+}
+
+// primaryCountsNames tells whether a follower can give its name to its primary. The guard of an
+// older image counts only standbys without one: with a name this follower would not keep a primary
+// up that does not hear from discoverd. So also when it is not known (DATA-153).
+func (i *instance) primaryCountsNames() bool {
+	if i.role != "follower" {
+		return false
+	}
+	rec, _, err := i.records.Get(i.leader)
+	return err == nil && rec.CountsNames
+}
+
+// args are those of postgres. A standby connects with its cluster_name as the application_name. In
+// the URL of the primary the name would also be that of a copy that pg_basebackup makes.
+func (i *instance) args() []string {
+	args := []string{"-D", dataDir}
+	if i.before.Named {
+		args = append(args, "-c", "cluster_name="+postgres.StandbyName(i.service))
+	}
+	return args
 }
 
 // confirm records that the guard of this job counts followers. When that fails, the next

@@ -320,7 +320,14 @@ the same as one without power. So a primary that has a follower stops itself (DA
 
 - The process in its job asks discoverd every 2 seconds. When discoverd has no leader, it
   looks for new replies of the followers; each sends one at least every 10 seconds. Every
-  follower counts, because each can be promoted.
+  follower has to be there, because each can be promoted.
+- A follower connects with the name of its app (`application_name` in `pg_stat_replication`), and
+  only that connection counts for it. A replica that you made yourself does not take its place
+  (DATA-153). A follower on an older image has no name (`walreceiver`), and an older primary counts
+  only such ones. So a follower gives its name only if its primary said in its record that it counts
+  names (`counts_names`), and says so in its own (`named`). For one that does not, one connection
+  without a name counts, which can still be a foreign one. That ends when both have the current
+  image and the follower has started after its primary.
 - After 20 seconds without an answer it stops postgres. That ends all sessions, and no
   commit is acknowledged after it. What was acknowledged is on its volume.
 - When discoverd has a leader again and nothing was promoted, postgres starts again in the

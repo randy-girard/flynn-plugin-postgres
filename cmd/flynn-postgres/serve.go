@@ -57,6 +57,7 @@ func servePostgres() error {
 			service:     service,
 			release:     os.Getenv("FLYNN_RELEASE_ID"),
 			role:        strings.ToLower(role),
+			leader:      strings.TrimSpace(firstSet(os.Getenv("FLYNN_POSTGRES_LEADER"), os.Getenv("POSTGRES_LEADER"))),
 			records:     records,
 			exited:      make(chan struct{}),
 			controlData: func() (string, error) { return pgControlData(bin) },
@@ -80,7 +81,7 @@ var serveMetricsOnce sync.Once
 // runPostgres runs postgres until it ends.
 func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *atomic.Pointer[instance]) error {
 	service, role := inst.service, inst.role
-	cmd := exec.Command("setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all", bin, "-D", dataDir)
+	cmd := exec.Command("setpriv", append([]string{"--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all", bin}, inst.args()...)...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -98,6 +99,10 @@ func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *at
 	if role != "follower" {
 		g := newGuard(inst.release, boottime, inst.since, inst.before)
 		g.discoverd, g.replies, g.confirm = discoverdContact(disc, inst.records, service), followerReplies, inst.confirm
+		g.record = func(app string) (postgres.InstanceRecord, error) {
+			rec, _, err := inst.records.Get(app)
+			return rec, err
+		}
 		go inst.guardedBy(g)
 	}
 

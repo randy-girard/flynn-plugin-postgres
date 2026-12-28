@@ -40,6 +40,13 @@ type InstanceRecord struct {
 	// Knows are the Followers that the primary has read. It stops itself only for these. The
 	// API can have written the others after its host was cut off.
 	Knows []string `json:"knows,omitempty"`
+	// CountsNames says that the job that started postgres last can tell its followers by their
+	// StandbyName (DATA-153). An older image counts only those with the default name, and removes
+	// this.
+	CountsNames bool `json:"counts_names,omitempty"`
+	// Named says that this follower connects to its primary with its StandbyName. An older image
+	// has the default name, and removes this.
+	Named bool `json:"named,omitempty"`
 	// Yield is the release that has to stop and must not start, because a follower takes its
 	// place and the controller cannot stop its job. The API writes and removes it.
 	Yield string `json:"yield,omitempty"`
@@ -52,6 +59,10 @@ type InstanceRecord struct {
 func (r InstanceRecord) IsClosed(release string) bool {
 	return release != "" && slices.Contains(r.Closed, release)
 }
+
+// StandbyName is the application_name of the follower app at its primary. postgres cuts a longer
+// one there.
+func StandbyName(app string) string { return app[:min(len(app), 63)] }
 
 // closedMax bounds Closed. An app has one switch at a time, so the job of an
 // older release is long gone.

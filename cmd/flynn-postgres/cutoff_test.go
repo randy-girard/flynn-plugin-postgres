@@ -27,6 +27,9 @@ import (
 	"github.com/randy-girard/flynn/pkg/httphelper"
 )
 
+// noRecord is the record of a follower on an older image, as far as names go.
+func noRecord(string) (postgres.InstanceRecord, error) { return postgres.InstanceRecord{}, nil }
+
 // cutOffRig is a guard whose clock, discoverd and followers the test moves.
 type cutOffRig struct {
 	*guard
@@ -34,7 +37,9 @@ type cutOffRig struct {
 	clock   time.Duration
 	rec     postgres.InstanceRecord
 	away    bool
-	answers map[string]string
+	answers map[string]standby
+	// named are the followers whose record says that they give their name.
+	named map[string]bool
 }
 
 func newCutOffRig(followers ...string) *cutOffRig {
@@ -49,10 +54,18 @@ func newCutOffRig(followers ...string) *cutOffRig {
 		return r.rec, nil
 	}
 	r.guard.confirm = func(followers []string) error { r.set(func() { r.rec.Knows = followers }); return nil }
-	r.guard.replies = func(context.Context) (map[string]string, error) {
+	r.guard.replies = func(context.Context) (map[string]standby, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		return maps.Clone(r.answers), nil
+	}
+	r.guard.record = func(app string) (postgres.InstanceRecord, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.away {
+			return postgres.InstanceRecord{}, errors.New("no known leader")
+		}
+		return postgres.InstanceRecord{Role: "follower", Named: r.named[app]}, nil
 	}
 	return r
 }
@@ -74,6 +87,7 @@ func (r *cutOffRig) step(d time.Duration) string {
 	r.set(func() { r.clock += d })
 	why := r.mustStop()
 	r.askDiscoverd()
+	r.askNames()
 	r.askFollowers(context.Background())
 	if why == "" {
 		why = r.mustStop()
@@ -124,14 +138,14 @@ func TestPrimaryConfirmsItsFollowers(t *testing.T) {
 	}
 	r.set(func() { r.rec.Followers = []string{"a"} })
 	r.step(contactEvery)
-	if fails = false; r.guard.followers != 1 {
+	if fails = false; !slices.Equal(r.guard.followers, []string{"a"}) {
 		t.Error("it does not count a follower that it could not confirm")
 	}
 	for range 3 {
 		r.step(contactEvery)
 	}
-	if len(said) != 1 || !slices.Equal(said[0], []string{"a"}) || r.guard.followers != 1 {
-		t.Errorf("said %v, counts %d", said, r.guard.followers)
+	if len(said) != 1 || !slices.Equal(said[0], []string{"a"}) || !slices.Equal(r.guard.followers, []string{"a"}) {
+		t.Errorf("said %v, counts %v", said, r.guard.followers)
 	}
 	// As long as the record says that it knows one, it stops for that one.
 	fails = true
@@ -193,20 +207,181 @@ func TestFollowersKeepThePrimaryUpWhileDiscoverdIsAway(t *testing.T) {
 			var why string
 			for i := 0; i < 200 && why == ""; i++ {
 				r.set(func() {
-					r.answers = map[string]string{}
+					r.answers = map[string]standby{}
 					for n := range tc.connected {
 						// Not at the same moment.
 						last := (r.clock + time.Duration(n)*4*time.Second) / (10 * time.Second)
 						if n < tc.silent {
 							last = 0
 						}
-						r.answers[fmt.Sprint(n)] = fmt.Sprint(last)
+						r.answers[fmt.Sprint(n)] = standby{"walreceiver", fmt.Sprint(last)}
 					}
 				})
 				why = r.step(contactEvery)
 			}
 			if stopped := why != ""; stopped != tc.stops {
 				t.Errorf("stopped %v (%q) at %s, want %v", stopped, why, r.now(), tc.stops)
+			}
+		})
+	}
+}
+
+// Somebody's own replica stood in for a lost follower: every standby counted that had the default
+// name (DATA-153). A follower on an older image has that name too, and must not stop its primary.
+func TestAForeignStandbyDoesNotStandInForAFollower(t *testing.T) {
+	const old = "walreceiver"
+	long := "postgresql-" + strings.Repeat("x", 70) + "-12345"
+	for name, tc := range map[string]struct {
+		// named and unnamed are the followers, connected the names of the standbys that reply, and
+		// silent those of the ones that do not.
+		named, unnamed, connected, silent []string
+		stops                             bool
+	}{
+		"its follower":                                {named: []string{"a"}, connected: []string{"a"}},
+		"its follower and a foreign one":              {named: []string{"a"}, connected: []string{"a", old, "x"}},
+		"a foreign one in place of its follower":      {named: []string{"a"}, connected: []string{old}, stops: true},
+		"many foreign ones":                           {named: []string{"a"}, connected: []string{old, old, "x", "pg_basebackup"}, stops: true},
+		"its follower says nothing, a foreign does":   {named: []string{"a"}, connected: []string{old}, silent: []string{"a"}, stops: true},
+		"a follower with two connections":             {named: []string{"a"}, connected: []string{"a"}, silent: []string{"a"}},
+		"one of two twice":                            {named: []string{"a", "b"}, connected: []string{"a", "a"}, stops: true},
+		"a name that postgres cuts":                   {named: []string{long}, connected: []string{long[:63]}},
+		"an old follower":                             {unnamed: []string{"b"}, connected: []string{old}},
+		"a foreign one with a name, for an old one":   {unnamed: []string{"b"}, connected: []string{"x", "pg_basebackup"}, stops: true},
+		"a new and an old follower":                   {named: []string{"a"}, unnamed: []string{"b"}, connected: []string{"a", old}},
+		"the old one of these is lost":                {named: []string{"a"}, unnamed: []string{"b"}, connected: []string{"a", "a"}, stops: true},
+		"the new one of these is lost":                {named: []string{"a"}, unnamed: []string{"b"}, connected: []string{old, old}, stops: true},
+		"one of two old ones is lost":                 {unnamed: []string{"b", "c"}, connected: []string{old}, stops: true},
+		"two old ones":                                {unnamed: []string{"b", "c"}, connected: []string{old, old}},
+		"an old one got the new image since":          {unnamed: []string{"b"}, connected: []string{"b"}},
+		"one of two old ones got the new image since": {unnamed: []string{"b", "c"}, connected: []string{"c", old}},
+		"the first of two old ones got it":            {unnamed: []string{"b", "c"}, connected: []string{"b", old}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newCutOffRig(slices.Concat(tc.named, tc.unnamed)...)
+			r.named = map[string]bool{}
+			for _, app := range tc.named {
+				r.named[app] = true
+			}
+			if why := r.step(contactEvery); why != "" {
+				t.Fatal(why)
+			}
+			r.set(func() { r.away = true })
+			var why string
+			for i := 0; i < 100 && why == ""; i++ {
+				r.set(func() {
+					r.answers = map[string]standby{}
+					for n, name := range slices.Concat(tc.connected, tc.silent) {
+						last := (r.clock + time.Duration(n)*4*time.Second) / (10 * time.Second)
+						if n >= len(tc.connected) {
+							last = 0
+						}
+						r.answers[fmt.Sprint(n)] = standby{name, fmt.Sprint(last)}
+					}
+				})
+				why = r.step(contactEvery)
+			}
+			if stopped := why != ""; stopped != tc.stops {
+				t.Errorf("stopped %v (%q) at %s, want %v", stopped, why, r.now(), tc.stops)
+			}
+		})
+	}
+}
+
+// It counts from the follower that was heard least lately, and of the connections of one from the
+// newest.
+func TestAllHeardCountsFromTheLeastRecentFollower(t *testing.T) {
+	for range 20 { // The order of a map is a new one each time.
+		r := newCutOffRig()
+		r.guard.seenAt = 9 * time.Second
+		r.guard.seen, r.guard.fresh = map[string]standby{}, map[string]time.Duration{"gone": 8 * time.Second}
+		for id, s := range map[string]struct {
+			name string
+			at   int
+		}{"1": {"a", 3}, "2": {"a", 7}, "3": {"a", 5}, "4": {noName, 2}, "5": {noName, 6}, "6": {noName, 4}} {
+			r.guard.seen[id], r.guard.fresh[id] = standby{s.name, "x"}, time.Duration(s.at)*time.Second
+		}
+		for _, tc := range []struct {
+			followers []string
+			want      time.Duration
+		}{{[]string{"a"}, 7}, {[]string{"b"}, 6}, {[]string{"a", "b"}, 6}, {[]string{"b", "a"}, 6}, {[]string{"b", "c"}, 4}, {[]string{"b", "c", "d"}, 2}, {[]string{"b", "c", "d", "e"}, 0}} {
+			if got, ok := r.guard.allHeard(tc.followers); got != tc.want*time.Second || ok != (tc.want > 0) {
+				t.Fatalf("%v: %s %v, want %ds", tc.followers, got, ok, tc.want)
+			}
+		}
+	}
+}
+
+// The guard goes by what a follower said last: it can move to another image while its primary runs.
+func TestTheGuardLearnsWhetherAFollowerGivesItsName(t *testing.T) {
+	r := newCutOffRig("a")
+	runs := func(name string) string {
+		for range 20 {
+			r.set(func() { r.answers = map[string]standby{"1": {name, fmt.Sprint(r.clock / (10 * time.Second))}} })
+			if why := r.step(contactEvery); why != "" {
+				return why
+			}
+		}
+		return ""
+	}
+	for _, named := range []bool{false, true, false} {
+		r.set(func() { r.away, r.named = false, map[string]bool{"a": named} })
+		if why := r.step(contactEvery); why != "" {
+			t.Fatal(why)
+		}
+		if named {
+			continue
+		}
+		r.set(func() { r.away = true })
+		if why := runs("walreceiver"); why != "" {
+			t.Fatalf("a follower without a name does not count: %s", why)
+		}
+	}
+	r.set(func() { r.away, r.named = false, map[string]bool{"a": true} })
+	if why := r.step(contactEvery); why != "" {
+		t.Fatal(why)
+	}
+	r.set(func() { r.away = true })
+	if why := runs("walreceiver"); why == "" {
+		t.Error("a foreign standby counts for a follower that gives its name")
+	}
+}
+
+// A primary on an older image counts only standbys with the default name. When it does not hear
+// from discoverd, a follower with another name would not keep it up.
+func TestAFollowerGivesItsNameOnlyToAPrimaryThatCountsNames(t *testing.T) {
+	for name, tc := range map[string]struct {
+		leader string
+		rec    *postgres.InstanceRecord
+		role   string
+		named  bool
+	}{
+		"a new primary":               {"pg-b", &postgres.InstanceRecord{Role: "primary", CountsNames: true}, "follower", true},
+		"an old primary":              {"pg-b", &postgres.InstanceRecord{Role: "primary", CutOffAfter: 20}, "follower", false},
+		"a primary without a record":  {"pg-b", nil, "follower", false},
+		"nobody says who the primary": {"", nil, "follower", false},
+		"it is a primary":             {"pg-b", &postgres.InstanceRecord{CountsNames: true}, "primary", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			i, _, records := testInstance(t, syscall.SIGINT, cleanControlData)
+			i.role, i.leader = tc.role, tc.leader
+			if tc.rec != nil {
+				if err := records.Put("pg-b", *tc.rec, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// What it said on the last start does not stay.
+			if err := records.Put("pg", postgres.InstanceRecord{Named: !tc.named}, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := i.starting(); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"-D", dataDir}
+			if tc.named {
+				want = append(want, "-c", "cluster_name=pg")
+			}
+			if rec := mustRecord(t, records); rec.Named != tc.named || !rec.CountsNames || !slices.Equal(i.args(), want) {
+				t.Errorf("named %v, counts names %v, postgres gets %q", rec.Named, rec.CountsNames, i.args())
 			}
 		})
 	}
@@ -251,9 +426,11 @@ func TestAContactCountsFromTheQuestion(t *testing.T) {
 	}
 
 	r = newCutOffRig("fol-1")
-	r.set(func() { r.away, r.answers, r.clock = true, map[string]string{"1": "a"}, 10*time.Second })
+	r.set(func() {
+		r.away, r.answers, r.clock = true, map[string]standby{"1": {"walreceiver", "a"}}, 10*time.Second
+	})
 	r.askFollowers(context.Background())
-	r.set(func() { r.answers, r.clock = map[string]string{"1": "b"}, 18*time.Second })
+	r.set(func() { r.answers, r.clock = map[string]standby{"1": {"walreceiver", "b"}}, 18*time.Second })
 	r.askFollowers(context.Background())
 	r.set(func() { r.clock = 30 * time.Second })
 	if why := r.mustStop(); why != "" {
@@ -269,7 +446,9 @@ func TestAContactCountsFromTheQuestion(t *testing.T) {
 	r.set(func() { r.away = true })
 	why := ""
 	for n := 0; n < 60 && why == ""; n++ {
-		r.set(func() { r.answers = map[string]string{"1": fmt.Sprint(n), "2": fmt.Sprint(min(n, 5))} })
+		r.set(func() {
+			r.answers = map[string]standby{"1": {"walreceiver", fmt.Sprint(n)}, "2": {"walreceiver", fmt.Sprint(min(n, 5))}}
+		})
 		why = r.step(time.Second)
 	}
 	if at := r.now(); why == "" || at > 5*time.Second+cutOffAfter+3*time.Second {
@@ -278,13 +457,19 @@ func TestAContactCountsFromTheQuestion(t *testing.T) {
 
 	// The follower is gone. Its last reply counts no more.
 	r = newCutOffRig("fol-1")
-	r.set(func() { r.away, r.answers, r.clock = true, map[string]string{"1": "a"}, 10*time.Second })
+	r.set(func() {
+		r.away, r.answers, r.clock = true, map[string]standby{"1": {"walreceiver", "a"}}, 10*time.Second
+	})
 	r.askFollowers(context.Background())
-	r.set(func() { r.answers, r.clock = map[string]string{"1": "b", "2": "a"}, 12*time.Second })
+	r.set(func() {
+		r.answers, r.clock = map[string]standby{"1": {"walreceiver", "b"}, "2": {"walreceiver", "a"}}, 12*time.Second
+	})
 	r.askFollowers(context.Background())
-	r.set(func() { r.guard.heard, r.answers, r.clock = 0, map[string]string{"3": "a"}, 13*time.Second })
+	r.set(func() {
+		r.guard.heard, r.answers, r.clock = 0, map[string]standby{"3": {"walreceiver", "a"}}, 13*time.Second
+	})
 	r.guard.fresh = map[string]time.Duration{"1": 12 * time.Second}
-	r.guard.seen = map[string]string{"3": "a"}
+	r.guard.seen = map[string]standby{"3": {"walreceiver", "a"}}
 	r.askFollowers(context.Background())
 	if r.guard.heard != 0 {
 		t.Error("a follower that is gone is a contact")
@@ -349,7 +534,8 @@ func TestAPrimaryGoesOnWhenADiscoverdOfAnotherHostIsAway(t *testing.T) {
 			start := time.Now()
 			g := newGuard("rel-1", func() time.Duration { return time.Since(start) }, 0, postgres.InstanceRecord{Release: "rel-1", Followers: []string{"a"}})
 			g.discoverd = discoverdContact(disc, postgres.NewInstanceRecords(disc), "pg")
-			g.replies = func(context.Context) (map[string]string, error) { return nil, nil }
+			g.replies = func(context.Context) (map[string]standby, error) { return nil, nil }
+			g.record = noRecord
 			g.confirm = func([]string) error { return nil }
 			g.after, g.every = 8*time.Second, 100*time.Millisecond
 			end := make(chan struct{})
@@ -371,7 +557,7 @@ func TestPrimaryStopsWhenAnotherTakesItsPlace(t *testing.T) {
 	if why := r.step(contactEvery); why != whyYields {
 		t.Errorf("goes on: %q", why)
 	}
-	r.guard.followers = 1
+	r.guard.followers = []string{"a"}
 	if why := r.step(time.Hour); why != whyYields { // pg:info would call it cut off.
 		t.Errorf("the reason changed: %q", why)
 	}
@@ -397,7 +583,8 @@ func TestGuardStopsPostgres(t *testing.T) {
 		}
 		return postgres.InstanceRecord{Followers: []string{"a"}}, nil
 	}
-	g.replies = func(context.Context) (map[string]string, error) { return nil, nil }
+	g.replies = func(context.Context) (map[string]standby, error) { return nil, nil }
+	g.record = noRecord
 	go i.guardedBy(g)
 	time.Sleep(3 * g.after)
 	select {
@@ -528,7 +715,8 @@ func TestNoCommitIsAcknowledgedAfterTheStop(t *testing.T) {
 	g := newGuard("rel-1", boottime, boottime(), postgres.InstanceRecord{Followers: []string{"a"}})
 	g.after, g.every = time.Second, 50*time.Millisecond
 	g.discoverd = func() (postgres.InstanceRecord, error) { return postgres.InstanceRecord{}, errors.New("away") }
-	g.replies = func(context.Context) (map[string]string, error) { return nil, nil }
+	g.replies = func(context.Context) (map[string]standby, error) { return nil, nil }
+	g.record = noRecord
 	begun := time.Now()
 	go i.guardedBy(g)
 	select {
@@ -555,7 +743,10 @@ func TestNoCommitIsAcknowledgedAfterTheStop(t *testing.T) {
 	}
 }
 
-func TestRepliesOfARealFollower(t *testing.T) {
+// The names are those that a real postgres reports. The guard of an older image, whose query this
+// is, sees a follower only when that gives no name, and a new one tells them apart.
+func TestRepliesOfRealFollowers(t *testing.T) {
+	const oldReplies = `SELECT pid || '/' || backend_start, reply_time FROM pg_stat_replication WHERE application_name = 'walreceiver' AND reply_time IS NOT NULL`
 	pg := pgtest.Start(t)
 	psql := instancePsql
 	t.Cleanup(func() { instancePsql = psql })
@@ -563,19 +754,40 @@ func TestRepliesOfARealFollower(t *testing.T) {
 	if got, err := followerReplies(context.Background()); err != nil || len(got) != 0 {
 		t.Fatalf("without a follower: %v, %v", got, err)
 	}
-	pg.Follow(pg.Resource("a"))
-	var before map[string]string
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+	long := "postgresql-" + strings.Repeat("x", 70) + "-12345"
+	url := pg.Resource("a")
+	pg.Follow(url, (&instance{service: "postgresql-old-00001"}).args()[2:]...)
+	for _, app := range []string{"postgresql-mesa-51779", long} {
+		pg.Follow(url, (&instance{service: app, before: postgres.InstanceRecord{Named: true}}).args()[2:]...)
+	}
+	want := []string{"postgresql-mesa-51779", long[:63], noName}
+	first := map[string]standby{}
+	for deadline := time.Now().Add(40 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		got, err := followerReplies(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got) == 1 && len(before) == 1 && !maps.Equal(got, before) {
-			return // The second reply. An idle follower sends one every 10 seconds.
+		var names []string
+		again := len(got) == len(want)
+		for id, s := range got {
+			names = append(names, s.name)
+			if _, ok := first[id]; !ok {
+				first[id] = s
+			}
+			again = again && first[id].last != s.last // An idle follower replies every 10 seconds.
 		}
-		if before = got; time.Now().After(deadline) {
-			t.Fatalf("no new reply: %v", got)
+		if slices.Sort(names); again {
+			if !slices.Equal(names, want) {
+				t.Errorf("names %q, want %q", names, want)
+			}
+			break
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no new reply of each: %v, first %v", got, first)
+		}
+	}
+	if old := pg.Admin("postgres", oldReplies); len(strings.Split(old, "\n")) != 1 || old == "" {
+		t.Errorf("an older image counts %q, want only the one without a name", old)
 	}
 }
 
@@ -636,7 +848,11 @@ func TestPrimaryStopsWhenTheNetworkToItsFollowerIsCut(t *testing.T) {
 	}
 	link := newWire(t, resource.Host)
 	resource.Host = "127.0.0.1:" + link.port
-	fol := pg.Follow(resource.String())
+	const app = "postgresql-mesa-51779"
+	fol := pg.Follow(resource.String(), (&instance{service: app, before: postgres.InstanceRecord{Named: true}}).args()[2:]...)
+	// Somebody's own replica, on a host that is not cut off. It does not take the follower's place.
+	foreign := pg.Follow(pg.Resource("b"))
+	foreign.Admin("postgres", "ALTER SYSTEM SET wal_receiver_status_interval = 1", "SELECT pg_reload_conf()")
 	fol.Admin("postgres", "ALTER SYSTEM SET wal_receiver_status_interval = 1", "SELECT pg_reload_conf()")
 	pg.Admin("postgres", "CREATE TABLE writes (id int PRIMARY KEY)")
 
@@ -655,10 +871,11 @@ func TestPrimaryStopsWhenTheNetworkToItsFollowerIsCut(t *testing.T) {
 		}
 		close(i.exited)
 	}()
-	g := newGuard("rel-1", boottime, boottime(), postgres.InstanceRecord{Followers: []string{"a"}})
+	g := newGuard("rel-1", boottime, boottime(), postgres.InstanceRecord{Followers: []string{app}})
 	g.after, g.every = 4*time.Second, 200*time.Millisecond
 	g.discoverd = func() (postgres.InstanceRecord, error) { return postgres.InstanceRecord{}, errors.New("away") }
 	g.replies = followerReplies
+	g.record = func(string) (postgres.InstanceRecord, error) { return postgres.InstanceRecord{Named: true}, nil }
 	go i.guardedBy(g)
 
 	in, out, wait := pg.Session("postgres")

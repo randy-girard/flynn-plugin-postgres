@@ -203,8 +203,8 @@ func (s *Server) SetCertificate(cert, key string) {
 }
 
 // Follow starts a standby of the server at url, which has to be the URL of a login for
-// replication. It ends with the test.
-func (s *Server) Follow(url string) *Server {
+// replication. It ends with the test. args are further ones of postgres.
+func (s *Server) Follow(url string, args ...string) *Server {
 	s.t.Helper()
 	dir, err := os.MkdirTemp("", "flynn-pgtest-")
 	if err != nil {
@@ -219,7 +219,7 @@ func (s *Server) Follow(url string) *Server {
 	}
 	f.run("pg_basebackup", "-d", url, "-D", f.data, "-R", "-X", "stream", "--checkpoint=fast", "--no-password")
 	f.write("postgresql.conf", "port = "+f.port+"\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = off\nwal_retrieve_retry_interval = '200ms'\n")
-	f.run("pg_ctl", "-D", f.data, "-l", filepath.Join(dir, "log"), "-w", "start")
+	f.run("pg_ctl", "-D", f.data, "-l", filepath.Join(dir, "log"), "-o", strings.Join(args, " "), "-w", "start")
 	s.t.Cleanup(func() { f.run("pg_ctl", "-D", f.data, "-m", "immediate", "-w", "stop") })
 	return f
 }

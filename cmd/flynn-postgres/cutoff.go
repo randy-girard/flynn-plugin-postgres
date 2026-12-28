@@ -42,26 +42,39 @@ type guard struct {
 	// discoverd returns the record of this instance when discoverd has a leader.
 	discoverd func() (postgres.InstanceRecord, error)
 	// replies returns the last reply of each follower that is connected.
-	replies func(context.Context) (map[string]string, error)
+	replies func(context.Context) (map[string]standby, error)
+	// record reads what a follower says about itself.
+	record func(app string) (postgres.InstanceRecord, error)
 	// confirm writes that this primary stops itself for these followers.
 	confirm func(followers []string) error
 
 	mu sync.Mutex
 	// heard is when the last question was asked that somebody has answered.
-	heard     time.Duration
-	followers int
+	heard time.Duration
+	// followers are the apps that can be promoted in the place of this primary. named are those
+	// that say that they connect with their name.
+	followers []string
+	named     map[string]bool
 	why       string
 
 	// These belong to askFollowers. seen are the replies at the time seenAt, and fresh is when
-	// each follower was known to be there.
-	seen   map[string]string
+	// each standby was known to be there.
+	seen   map[string]standby
 	seenAt time.Duration
 	fresh  map[string]time.Duration
 }
 
+// standby is a connected standby: its application_name, and the time of its last reply.
+type standby struct{ name, last string }
+
+// noName is the application_name that postgres gives a standby without one: a follower on an
+// older image, one that started when its primary did not count names, and a foreign standby.
+// pg_basebackup and pg_receivewal have others.
+const noName = "walreceiver"
+
 // newGuard is the guard of a primary that wrote rec at the time at.
 func newGuard(release string, now func() time.Duration, at time.Duration, rec postgres.InstanceRecord) *guard {
-	return &guard{release: release, after: cutOffAfter, every: contactEvery, now: now, heard: at, followers: len(rec.Followers)}
+	return &guard{release: release, after: cutOffAfter, every: contactEvery, now: now, heard: at, followers: rec.Followers, named: map[string]bool{}}
 }
 
 // mustStop is why postgres has to stop, "" when it may go on. It never changes back: a
@@ -73,14 +86,14 @@ func (g *guard) mustStop() string {
 }
 
 func (g *guard) stopReason() string {
-	if g.why == "" && g.followers > 0 && g.now()-g.heard > g.after {
+	if g.why == "" && len(g.followers) > 0 && g.now()-g.heard > g.after {
 		g.why = fmt.Sprintf("cut off: no answer from discoverd and from its followers for %s, so one of them can be promoted", g.after)
 	}
 	return g.why
 }
 
 // contact notes an answer to a question from the time at.
-func (g *guard) contact(at time.Duration, followers int) {
+func (g *guard) contact(at time.Duration, followers []string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	// The host can have slept since the last check.
@@ -106,9 +119,24 @@ func (g *guard) askDiscoverd() {
 	// question tries again when confirm fails.
 	all := slices.Concat(rec.Followers, rec.Knows)
 	slices.Sort(all)
-	g.contact(at, len(slices.Compact(all)))
+	g.contact(at, slices.Compact(all))
 	if !slices.Equal(rec.Followers, rec.Knows) {
 		_ = g.confirm(rec.Followers)
+	}
+}
+
+// askNames reads whether each follower gives its name. One whose record cannot be read stays as
+// it was.
+func (g *guard) askNames() {
+	g.mu.Lock()
+	followers := g.followers
+	g.mu.Unlock()
+	for _, app := range followers {
+		if rec, err := g.record(app); err == nil {
+			g.mu.Lock()
+			g.named[app] = rec.Named
+			g.mu.Unlock()
+		}
 	}
 }
 
@@ -118,9 +146,9 @@ func (g *guard) askDiscoverd() {
 func (g *guard) askFollowers(ctx context.Context) {
 	at := g.now()
 	g.mu.Lock()
-	want, silent := g.followers, at-g.heard
+	followers, silent := g.followers, at-g.heard
 	g.mu.Unlock()
-	if want == 0 || g.seen == nil && silent < g.every {
+	if len(followers) == 0 || g.seen == nil && silent < g.every {
 		return
 	}
 	replies, err := g.replies(ctx)
@@ -131,24 +159,48 @@ func (g *guard) askFollowers(ctx context.Context) {
 	if g.seen == nil {
 		g.fresh = map[string]time.Duration{}
 	} else {
-		for id, last := range replies {
-			if g.seen[id] != last {
+		for id, now := range replies {
+			if g.seen[id].last != now.last {
 				g.fresh[id] = g.seenAt
 			}
 		}
 	}
 	g.seen, g.seenAt = replies, at
-	var fresh []time.Duration
-	for id, seen := range g.fresh {
-		if _, ok := replies[id]; ok {
-			fresh = append(fresh, seen)
+	if heard, ok := g.allHeard(followers); ok {
+		g.contact(heard, followers)
+	}
+}
+
+// allHeard is since when no follower was heard any more. Each one can be the one that is
+// promoted, so false when one is not there. A standby counts for the follower that has its name.
+// One without a name can be anybody's (DATA-153). It counts for a follower only if that does not
+// say that it gives its name, and only for one: else an update of the images would stop primaries
+// that are well.
+func (g *guard) allHeard(followers []string) (heard time.Duration, ok bool) {
+	byName := map[string]time.Duration{}
+	var others []time.Duration
+	for id, at := range g.fresh {
+		if name := g.seen[id].name; name == noName {
+			others = append(others, at)
+		} else { // One that is gone has no name here, and no follower has that.
+			byName[name] = max(byName[name], at)
 		}
 	}
-	// Each follower can be the one that is promoted, so all of them have to be there.
-	if len(fresh) >= want {
-		slices.Sort(fresh)
-		g.contact(fresh[len(fresh)-want], want)
+	slices.Sort(others)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	heard = g.seenAt
+	for _, app := range followers {
+		at, there := byName[postgres.StandbyName(app)]
+		if last := len(others) - 1; !there && !g.named[app] && last >= 0 {
+			at, there, others = others[last], true, others[:last]
+		}
+		if !there {
+			return 0, false
+		}
+		heard = min(heard, at)
 	}
+	return heard, true
 }
 
 // watch returns why postgres has to stop, or "" when it has ended.
@@ -164,8 +216,9 @@ func (g *guard) watch(exited <-chan struct{}) string {
 			}
 		}
 	}
-	// Each can hang while the other one answers.
+	// Each can hang while another one answers.
 	go loop(g.askDiscoverd)
+	go loop(g.askNames)
 	go loop(func() {
 		ctx, cancel := context.WithTimeout(ctx, 2*g.every)
 		defer cancel()
@@ -197,19 +250,18 @@ func discoverdContact(disc *discoverd.Client, records postgres.InstanceRecords, 
 	}
 }
 
-// sqlReplies is the last reply of each follower. walreceiver is the name that a standby has
-// by default; pg_basebackup and pg_receivewal have others.
-const sqlReplies = `SELECT pid || '/' || backend_start, reply_time FROM pg_stat_replication WHERE application_name = 'walreceiver' AND reply_time IS NOT NULL`
+// sqlReplies is the last reply of each standby. The name comes last: a client can choose it.
+const sqlReplies = `SELECT pid || '/' || backend_start, reply_time, application_name FROM pg_stat_replication WHERE reply_time IS NOT NULL`
 
-func followerReplies(ctx context.Context) (map[string]string, error) {
+func followerReplies(ctx context.Context) (map[string]standby, error) {
 	out, err := instancePsql(ctx, sqlReplies)
 	if err != nil {
 		return nil, err
 	}
-	replies := map[string]string{}
+	replies := map[string]standby{}
 	for _, line := range strings.Split(out, "\n") {
-		if id, last, ok := strings.Cut(strings.TrimSpace(line), "|"); ok {
-			replies[id] = last
+		if part := strings.SplitN(line, "|", 3); len(part) == 3 {
+			replies[part[0]] = standby{name: part[2], last: part[1]}
 		}
 	}
 	return replies, nil
