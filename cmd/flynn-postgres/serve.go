@@ -337,15 +337,30 @@ func localPsql(query string) (string, error) {
 }
 
 func localPsqlContext(ctx context.Context, query string) (string, error) {
+	db := os.Getenv("POSTGRES_DB")
+	if db == "" {
+		db = "postgres"
+	}
+	return databasePsql(ctx, db, query)
+}
+
+// serverPsqlLimit is how long a query of serverPsql may take.
+var serverPsqlLimit = 10 * time.Second
+
+// serverPsql is a query about the whole server. It uses a database that no tenant can lock: a
+// VACUUM FULL of the system tables that waits for a follower stops every connection to its own one.
+var serverPsql = func(ctx context.Context, query string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, serverPsqlLimit)
+	defer cancel()
+	return databasePsql(ctx, "postgres", query)
+}
+
+func databasePsql(ctx context.Context, db, query string) (string, error) {
 	bin := os.Getenv("POSTGRES_BIN")
 	if bin == "" || strings.TrimSpace(query) == "" {
 		return "", fmt.Errorf("missing POSTGRES_BIN or query")
 	}
 	psql := filepath.Join(filepath.Dir(bin), "psql")
-	db := os.Getenv("POSTGRES_DB")
-	if db == "" {
-		db = "postgres"
-	}
 	cmd := exec.CommandContext(ctx, "setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all",
 		psql, "-h", "/tmp", "-d", db, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", query)
 	cmd.Env = localCommit()

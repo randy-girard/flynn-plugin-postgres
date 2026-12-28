@@ -96,7 +96,7 @@ type syncer struct {
 }
 
 func newSyncer(i *instance) *syncer {
-	return &syncer{i: i, dir: dataDir, sql: instancePsql, silent: 15 * time.Second, pause: 50 * time.Millisecond, prove: 5 * time.Second, confirms: 3 * time.Second}
+	return &syncer{i: i, dir: dataDir, sql: serverPsql, silent: 15 * time.Second, pause: 50 * time.Millisecond, prove: 5 * time.Second, confirms: 3 * time.Second}
 }
 
 func (s *syncer) run() {

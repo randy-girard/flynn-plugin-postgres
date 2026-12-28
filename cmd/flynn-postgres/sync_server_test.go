@@ -222,9 +222,9 @@ func TestNoConfirmedRowIsLostWithSynchronousReplication(t *testing.T) {
 			g.after, g.every = 4*time.Second, 200*time.Millisecond
 			g.discoverd = func() (postgres.InstanceRecord, error) { return postgres.InstanceRecord{}, errors.New("away") }
 			g.record = func(string) (postgres.InstanceRecord, error) { return postgres.InstanceRecord{Named: true}, nil }
-			psql := instancePsql
-			t.Cleanup(func() { instancePsql = psql })
-			instancePsql = superuser(h.p.Server)
+			psql := serverPsql
+			t.Cleanup(func() { serverPsql = psql })
+			serverPsql = superuser(h.p.Server)
 			g.replies = followerReplies
 			go func() {
 				for h.p.Runs() {
@@ -269,9 +269,13 @@ type commit struct {
 }
 
 func (h *syncPair) commit(s *pgtest.Server, id string, set ...string) *commit {
+	return statement(s.URL("postgres"), id, append(set, "INSERT INTO writes VALUES ('"+id+"')")...)
+}
+
+func statement(url, id string, sql ...string) *commit {
 	c := &commit{id: id, done: make(chan struct{})}
-	args := []string{s.URL("postgres"), "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1"}
-	for _, q := range append(set, "INSERT INTO writes VALUES ('"+id+"')") {
+	args := []string{url, "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1"}
+	for _, q := range sql {
 		args = append(args, "-c", q)
 	}
 	go func() {
@@ -330,9 +334,11 @@ func TestWritesWaitWithoutTheFollower(t *testing.T) {
 		t.Errorf("canceled: %v %s", err, canceled.out)
 	}
 
+	vacuum := statement(h.p.URL("db_a"), "vacuum full", "VACUUM FULL pg_class")
+	vacuum.waits(t)
 	h.p.order(postgres.SyncOrder{})
 	h.p.steps("off", isOff)
-	if err := errors.Join(waiting.ends(t), limited.ends(t)); err != nil {
+	if err := errors.Join(waiting.ends(t), limited.ends(t), vacuum.ends(t)); err != nil {
 		t.Error(err)
 	}
 	if err := h.commit(h.p.Server, "off").ends(t); err != nil {
@@ -341,20 +347,71 @@ func TestWritesWaitWithoutTheFollower(t *testing.T) {
 }
 
 func TestANewFollowerEndsTheWait(t *testing.T) {
-	h := newSyncPair(t)
-	h.on(h.f)
-	h.f.Stop("immediate")
-	h.p.order(postgres.SyncOrder{On: true})
-	h.p.steps("no follower", isWaiting)
-	waiting := h.commit(h.p.Server, "waits")
-	waiting.waits(t)
-	next := h.follower("postgresql-second-2")
-	waiting.waits(t) // Nobody has named it yet.
-	h.on(next)
-	if err := waiting.ends(t); err != nil {
-		t.Error(err)
+	// The second one keeps its table, and the third one the whole database.
+	for name, sql := range map[string]string{
+		"insert": "INSERT INTO orders VALUES (1)", "alter table": "ALTER TABLE orders ADD COLUMN note text", "vacuum full": "VACUUM FULL pg_class",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newSyncPair(t)
+			h.p.Admin("db_a", "CREATE TABLE orders (id int)", "ALTER TABLE orders OWNER TO app_a")
+			h.on(h.f)
+			h.f.Stop("immediate")
+			h.p.order(postgres.SyncOrder{On: true})
+			h.p.steps("no follower", isWaiting)
+			waiting := statement(h.url, name, sql)
+			waiting.waits(t)
+			next := h.follower("postgresql-second-2")
+			waiting.waits(t) // Nobody has named it yet.
+			h.on(next)
+			if err := waiting.ends(t); err != nil || strings.Contains(string(waiting.out), "WARNING") {
+				t.Errorf("%v %s", err, waiting.out)
+			}
+			until(t, next.Server, "SELECT pg_last_wal_replay_lsn() >= '"+h.p.Admin("postgres", "SELECT pg_current_wal_flush_lsn()")+"'", "t")
+		})
 	}
-	until(t, next.Server, "SELECT count(*) FROM writes WHERE id = 'waits'", "1")
+}
+
+// A VACUUM FULL of the system tables that waits for a follower stops every new connection to its
+// database. The job has to go on asking its server: else pg:sync off, and a new follower, do not
+// end the wait, and the guard hears no follower.
+func TestTheJobAsksItsServerWhileATenantHasTheDatabase(t *testing.T) {
+	pg := pgtest.Start(t)
+	app, err := url.Parse(pg.Resource("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the job has: the socket, and the environment of its release.
+	pg.Admin("postgres", "ALTER SYSTEM SET unix_socket_directories = '/tmp'")
+	pg.Admin("postgres", "ALTER SYSTEM SET synchronous_standby_names = '\""+postgres.NoStandby+"\"'")
+	pg.Restart()
+	t.Setenv("PGPORT", app.Port())
+	t.Setenv("POSTGRES_BIN", filepath.Join(pg.Bin(), "postgres"))
+	t.Setenv("POSTGRES_DB", "db_a")
+	ctx, cancel := context.WithCancel(context.Background())
+	waiting := exec.CommandContext(ctx, "psql", app.String(), "-X", "-c", "VACUUM FULL pg_class")
+	if err := waiting.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); _ = waiting.Wait() })
+	until(t, pg, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'", "1")
+
+	ask, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if out, err := newSyncer(&instance{}).sql(ask, sqlSyncWaits); err != nil || strings.TrimSpace(out) != "1" {
+		t.Errorf("the syncer: %q %v", out, err)
+	}
+	if _, err := followerReplies(ask); err != nil {
+		t.Errorf("the guard: %v", err)
+	}
+
+	// Whatever holds up a query, the next look comes.
+	limit := serverPsqlLimit
+	t.Cleanup(func() { serverPsqlLimit = limit })
+	serverPsqlLimit = 500 * time.Millisecond
+	start := time.Now()
+	if _, err := newSyncer(&instance{}).sql(context.Background(), "SELECT pg_sleep(20)"); err == nil || time.Since(start) > 10*time.Second {
+		t.Errorf("it ends after %s: %v", time.Since(start), err)
+	}
 }
 
 // The stop of the guard, and of a job, gives nobody a success.

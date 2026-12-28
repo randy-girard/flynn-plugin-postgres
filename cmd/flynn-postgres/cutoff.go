@@ -254,7 +254,7 @@ func discoverdContact(disc *discoverd.Client, records postgres.InstanceRecords, 
 const sqlReplies = `SELECT pid || '/' || backend_start, reply_time, application_name FROM pg_stat_replication WHERE reply_time IS NOT NULL`
 
 func followerReplies(ctx context.Context) (map[string]standby, error) {
-	out, err := instancePsql(ctx, sqlReplies)
+	out, err := serverPsql(ctx, sqlReplies)
 	if err != nil {
 		return nil, err
 	}

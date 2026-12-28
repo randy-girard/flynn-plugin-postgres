@@ -748,9 +748,9 @@ func TestNoCommitIsAcknowledgedAfterTheStop(t *testing.T) {
 func TestRepliesOfRealFollowers(t *testing.T) {
 	const oldReplies = `SELECT pid || '/' || backend_start, reply_time FROM pg_stat_replication WHERE application_name = 'walreceiver' AND reply_time IS NOT NULL`
 	pg := pgtest.Start(t)
-	psql := instancePsql
-	t.Cleanup(func() { instancePsql = psql })
-	instancePsql = func(_ context.Context, sql string) (string, error) { return pg.Admin("postgres", sql) + "\n", nil }
+	psql := serverPsql
+	t.Cleanup(func() { serverPsql = psql })
+	serverPsql = func(_ context.Context, sql string) (string, error) { return pg.Admin("postgres", sql) + "\n", nil }
 	if got, err := followerReplies(context.Background()); err != nil || len(got) != 0 {
 		t.Fatalf("without a follower: %v, %v", got, err)
 	}
@@ -859,9 +859,9 @@ func TestPrimaryStopsWhenTheNetworkToItsFollowerIsCut(t *testing.T) {
 	fol.Admin("postgres", "ALTER SYSTEM SET wal_receiver_status_interval = 1", "SELECT pg_reload_conf()")
 	pg.Admin("postgres", "CREATE TABLE writes (id int PRIMARY KEY)")
 
-	psql := instancePsql
-	t.Cleanup(func() { instancePsql = psql })
-	instancePsql = func(_ context.Context, sql string) (string, error) {
+	psql := serverPsql
+	t.Cleanup(func() { serverPsql = psql })
+	serverPsql = func(_ context.Context, sql string) (string, error) {
 		out, err := exec.Command("psql", pg.URL("postgres"), "-X", "-A", "-t", "-q", "-c", sql).Output()
 		return string(out), err
 	}
