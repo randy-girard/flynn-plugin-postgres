@@ -314,6 +314,7 @@ func (c *commit) ends(t *testing.T) error {
 
 func TestWritesWaitWithoutTheFollower(t *testing.T) {
 	h := newSyncPair(t)
+	h.p.Admin("postgres", "CREATE TABLE parts (id int)")
 	h.on(h.f)
 	if err := h.commit(h.p.Server, "with the follower").ends(t); err != nil {
 		t.Fatal(err)
@@ -332,6 +333,12 @@ func TestWritesWaitWithoutTheFollower(t *testing.T) {
 	if got := h.p.Admin("postgres", "SELECT string_agg(id, ',') FROM writes"); got != "with the follower" {
 		t.Errorf("reads see %q", got)
 	}
+	// README.md: who reads a table whose ALTER waits, waits too.
+	alter := statement(h.p.URL("postgres"), "alter table", "ALTER TABLE parts ADD COLUMN name text")
+	alter.waits(t)
+	if out, err := tryAdmin(h.p.Server, "SET lock_timeout = '500ms'; SELECT * FROM parts"); err == nil || !strings.Contains(out, "lock timeout") {
+		t.Errorf("a read of its table: %v %s", err, out)
+	}
 	// The statements of the job.
 	if _, err := h.p.s.sql(context.Background(), "CREATE ROLE while_writes_wait"); err != nil {
 		t.Error(err)
@@ -346,7 +353,7 @@ func TestWritesWaitWithoutTheFollower(t *testing.T) {
 	vacuum.waits(t)
 	h.p.order(postgres.SyncOrder{})
 	h.p.steps("off", isOff)
-	if err := errors.Join(waiting.ends(t), limited.ends(t), vacuum.ends(t)); err != nil {
+	if err := errors.Join(waiting.ends(t), limited.ends(t), alter.ends(t), vacuum.ends(t)); err != nil {
 		t.Error(err)
 	}
 	if err := h.commit(h.p.Server, "off").ends(t); err != nil {

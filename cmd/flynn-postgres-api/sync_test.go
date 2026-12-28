@@ -549,21 +549,33 @@ func TestANewFollowerConfirmsAfterAPromote(t *testing.T) {
 	rig.wantSync("with a new follower", fol.App, next.App)
 }
 
+// README.md tells what an upgrade costs: writes do not wait for the new copies. Both modes copy the
+// volume, so the followers of before go on with the new primary, and confirm.
 func TestSyncStaysThroughAnUpgrade(t *testing.T) {
+	for _, mode := range []postgres.ReplicationMode{postgres.ModeStreaming, postgres.ModeLogical} {
+		t.Run(string(mode), func(t *testing.T) { syncThroughAnUpgrade(t, mode) })
+	}
+}
+
+func syncThroughAnUpgrade(t *testing.T, mode postgres.ReplicationMode) {
 	rig, leader := upgradeRig(t)
 	fol := rig.addFollower(leader, true)
 	withSync(rig)
 	rig.mustSync(leader.App, "on")
-	opts := rig.h.upgradeOptions(postgres.ModeStreaming, "")
+	opts := rig.h.upgradeOptions(mode, "")
 	// The followers of before confirm the commits until each has its new copy.
-	replaceable := opts.Replaceable
+	replaceable, asked := opts.Replaceable, false
 	name := leader.App
 	opts.Replaceable = func(old, primary *postgres.Instance) error {
+		asked = true
 		rig.wantSync("before the follower is replaced", name, fol.App)
 		return replaceable(old, primary)
 	}
 	if _, _, err := rig.runUpgrade(leader, opts); err != nil {
 		t.Fatal(err)
+	}
+	if !asked {
+		t.Fatal("fixture: no follower was replaced")
 	}
 	rig.wantSync("after the upgrade", name, fol.App)
 	// The one that has the name now has other data than the one before.

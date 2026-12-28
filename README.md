@@ -490,16 +490,25 @@ What it costs:
 - Each commit takes at least one round trip to the other host, and a write to its disk. Many
   connections that write at the same time share that, one connection does not.
 - **Writes pause while that follower is down or cut off.** They go on by themselves when it is
-  back. Reads go on all the time. `pg:info` says since when writes wait, and why. When the network
-  is cut without a word, it can take 15 seconds until it says so.
+  back. `pg:info` says since when writes wait, and why. When the network is cut without a word, it
+  can take 15 seconds until it says so.
+- Reads go on, but not of what a waiting statement has locked. An `ALTER TABLE` that waits keeps its
+  table, so a `SELECT` on that table waits too. A `VACUUM FULL` of the whole database that waits can
+  stop every new connection to it. `off` ends both, and so does a new follower.
 - Writes also pause for the restart of the follower: `pg:maintenance`, a deploy of it, a drain of its
-  host.
+  host. `pg:upgrade` pauses them for its switch, and for a moment when the new copy of the follower
+  takes the place of the old one. Until then the old one confirms. When it cannot go on with the new
+  primary, writes wait for the whole copy.
+- **When you destroy that follower, writes wait until there is another one.** Turn the option off
+  first.
 - **After a failover or a `pg:promote`, writes wait until the new primary has a follower with a whole
   copy.** The option goes with the database, and the new primary has no follower at first. With
   availability `system` the platform makes the next one by itself. With `manual`, add one:
   `pg:follow <resource> --auto-failover`. The copy of a big database takes long: 100 GB at 100 MB per
   second are about 17 minutes. When you would rather write without a second copy for that time,
   turn the option off, and on again later.
+- A new follower can start before its own login is complete, because a statement that waits has the
+  locks for that. Apps can log in to it some seconds after the wait has ended.
 - A write that waits keeps its connection. The connections of an app can all be in use soon, and
   then its reads fail too.
 
@@ -510,14 +519,17 @@ replica with availability `system`. It must run on another host and have caught 
 says what is missing, and the option stays off. Both must have the current image, so run
 `pg:maintenance` first after an update of the plugin. Only that one follower confirms commits, by its
 name. Any other follower or client of the replication protocol never does. When the follower is
-replaced, the new one confirms as soon as it has its copy.
+replaced, the new one confirms as soon as it has its copy, also when the old one is still there but
+does not answer.
 
 The option stays through a restart, `pg:maintenance`, `pg:upgrade`, a promote and a failover. The
 plugin keeps it in the record of each instance in discoverd, and each primary keeps it in its data
 directory too, so a primary that cannot reach discoverd does not write without its follower.
 **Before you go back to an older version of the plugin, turn it off:** the older one does not know the
 option and cannot turn it off. A database whose own release goes back to an older image runs without
-it: commits do not wait there.
+it: commits do not wait there. `pg:promote` refuses a follower on such an image while the option is on:
+run `pg:maintenance` first. With `--force` it promotes that one all the same, and says that the option is
+off on the new primary.
 
 What an app must know:
 
@@ -536,11 +548,15 @@ The plugin's own changes must not hang while writes wait, so they use `synchrono
 the rights and extensions that each start sets again, and roles and passwords. Creating
 a database, creating or dropping a user, and a restore are refused while writes wait. Else the
 plugin waits up to 10 seconds until the follower has the change, and gives an error when it has not. Backups
-read only and do not wait. The rows that `pg:restore` writes wait as those of an app do.
+read only and do not wait. The rows that `pg:restore` writes wait as those of an app do. So do those of
+`flynn apps:import`, when the database that it loads has the option on. A new one has not.
 
 A failover goes only to the follower that had every confirmed commit. While that is not sure, for
 example because the option was turned on but no follower had caught up yet, nothing is promoted by
-itself. `pg:promote --force` still works, and says what can be missing.
+itself. The follower must also have all WAL that the primary was last seen with. Writes that waited are
+a part of that, although no app got an OK for them. So when a primary is lost while writes wait, it can
+be that nothing is promoted by itself, and the log of the plugin says `behind the primary's last
+sighting`. In both cases `pg:promote <follower> --force` still works, and says what can be missing.
 
 ### Destroy after a promote or an upgrade
 
