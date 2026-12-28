@@ -138,6 +138,8 @@ type syncPair struct {
 	p, f      *syncNode
 	link      *wire
 	url, read string
+	// direct is url without the wire.
+	direct string
 }
 
 const syncFollower = "postgresql-mesa-51779"
@@ -149,6 +151,7 @@ func newSyncPair(t *testing.T) *syncPair {
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.direct = at.String()
 	h.link = newWire(t, at.Host)
 	at.Host = "127.0.0.1:" + h.link.port
 	h.url, h.read = at.String(), pg.URL("postgres")
@@ -203,6 +206,18 @@ func (h *syncPair) writers(n int) (acked func() []string) {
 	return func() []string { all.Wait(); return rows }
 }
 
+// lacks counts the rows that n does not have.
+func (n *syncNode) lacks(rows []string) (lost int) {
+	there := strings.Fields(n.Admin("postgres", "SELECT id FROM writes"))
+	slices.Sort(there)
+	for _, id := range rows {
+		if _, ok := slices.BinarySearch(there, id); !ok {
+			lost++
+		}
+	}
+	return lost
+}
+
 // DATA-151: the cut of TestPrimaryStopsWhenTheNetworkToItsFollowerIsCut, with writers on more
 // connections. The follower is promoted then.
 func TestNoConfirmedRowIsLostWithSynchronousReplication(t *testing.T) {
@@ -244,14 +259,7 @@ func TestNoConfirmedRowIsLostWithSynchronousReplication(t *testing.T) {
 			h.f.Stop("immediate")
 			h.f = runSync(t, h.records, h.f.Server, h.f.app, "primary", "")
 			until(t, h.f.Server, sqlWritable, "t")
-			there := strings.Fields(h.f.Admin("postgres", "SELECT id FROM writes"))
-			slices.Sort(there)
-			lost := 0
-			for _, id := range rows {
-				if _, ok := slices.BinarySearch(there, id); !ok {
-					lost++
-				}
-			}
+			lost := h.f.lacks(rows)
 			t.Logf("%d rows confirmed, %d of them lost", len(rows), lost)
 			if len(rows) < 100 || on != (lost == 0) {
 				t.Errorf("%d rows confirmed, %d of them lost", len(rows), lost)
@@ -368,6 +376,44 @@ func TestANewFollowerEndsTheWait(t *testing.T) {
 			}
 			until(t, next.Server, "SELECT pg_last_wal_replay_lsn() >= '"+h.p.Admin("postgres", "SELECT pg_current_wal_flush_lsn()")+"'", "t")
 		})
+	}
+}
+
+// Another follower takes over from one that is dead. It lacks rows that only that one had confirmed,
+// so it does not count before it has them.
+func TestAnotherFollowerCountsWhenItHasEverything(t *testing.T) {
+	h := newSyncPair(t)
+	near := h.p.Follow(h.direct)
+	near.Stop("fast")
+	first := runSync(t, h.records, near, "postgresql-first-9", "follower", h.p.app)
+	h.on(first)
+	h.link.cut.Store(true) // h.f gets nothing from now on.
+	acked := h.writers(4)
+	time.Sleep(2 * time.Second)
+	first.Stop("immediate")
+	h.p.steps("the first one is dead", isWaiting)
+
+	h.p.order(postgres.SyncOrder{On: true, Standby: h.f.app, Of: h.f.i.release})
+	for range 3 {
+		h.p.s.step(context.Background())
+		if s := h.p.record().SyncState; s.Standby != "" || s.Waits == nil {
+			t.Fatalf("a follower that lacks confirmed rows counts: %+v", s)
+		}
+	}
+	if n := "SELECT count(*) FROM writes"; h.f.Admin("postgres", n) == h.p.Admin("postgres", n) {
+		t.Fatal("fixture: it lacks nothing")
+	}
+	h.link.cut.Store(false)
+	h.p.steps("the other one is there again", confirmedBy(h.f.app))
+	time.Sleep(time.Second)
+	h.p.Stop("immediate")
+	rows := acked()
+
+	h.f.Stop("immediate")
+	h.f = runSync(t, h.records, h.f.Server, h.f.app, "primary", "")
+	until(t, h.f.Server, sqlWritable, "t")
+	if lost := h.f.lacks(rows); lost > 0 || len(rows) < 100 {
+		t.Errorf("%d rows confirmed, %d of them lost", len(rows), lost)
 	}
 }
 
