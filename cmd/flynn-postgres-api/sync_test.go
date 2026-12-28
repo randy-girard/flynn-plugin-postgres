@@ -868,6 +868,8 @@ func TestSyncOrders(t *testing.T) {
 		"an older image":                    {primary: postgres.InstanceRecord{Sync: order(true, "", "")}, a: ready},
 		"on":                                {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready, b: ready},
 		"on, and one lacks it":              {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready, b: with(func(r *postgres.InstanceRecord) { r.Sync = nil; r.SyncState = &postgres.SyncState{} }), want: "b:on"},
+		"on, after an off":                  {primary: postgres.InstanceRecord{Sync: &postgres.SyncOrder{On: true, Standby: "a", Of: "1", Offs: 2}, SyncState: state("a", "1", false)}, a: ready, b: ready},
+		"it waits, after an off":            {primary: postgres.InstanceRecord{Sync: &postgres.SyncOrder{On: true, Offs: 2}, SyncState: state("", "", true)}, a: ready, b: ready, want: "p:a/1 after 2"},
 		"on, one is on an old image":        {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready},
 		"its order is gone":                 {primary: postgres.InstanceRecord{SyncState: state("a", "1", false)}, a: ready, want: "p:a/1"},
 		"nobody is asked":                   {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, a: ready, b: ready, want: "p:a/1"},
@@ -912,6 +914,9 @@ func TestSyncOrders(t *testing.T) {
 			switch app {
 			case leader.App:
 				got = append(got, "p:"+strings.NewReplacer(a.App, "a", b.App, "b").Replace(o.Standby)+"/"+o.Of)
+				if o.Offs > 0 {
+					got[len(got)-1] += fmt.Sprintf(" after %d", o.Offs)
+				}
 			case a.App, b.App:
 				got = append(got, map[string]string{a.App: "a", b.App: "b"}[app]+map[bool]string{true: ":on", false: ":off"}[o.On])
 			}
@@ -947,14 +952,21 @@ type changedMeanwhile struct {
 	postgres.InstanceRecords
 	app    string
 	change func()
+	// later is what was written in the record of app after change.
+	later []postgres.InstanceRecord
 }
 
 func (c *changedMeanwhile) Put(service string, rec postgres.InstanceRecord, index uint64) error {
 	if change := c.change; service == c.app && change != nil {
 		c.change = nil
 		change()
+		return c.InstanceRecords.Put(service, rec, index) // It is refused, because change was first.
 	}
-	return c.InstanceRecords.Put(service, rec, index)
+	err := c.InstanceRecords.Put(service, rec, index)
+	if err == nil && service == c.app {
+		c.later = append(c.later, rec)
+	}
+	return err
 }
 
 // pg:sync off needs no lock, so it can come while the watch corrects an order.
@@ -1029,6 +1041,13 @@ func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
 			}
 			start := time.Now()
 			_, err := rig.h.setSync(leader.App, "on")
+			if at == "the order of the primary" {
+				for _, rec := range rig.h.records.(*changedMeanwhile).later {
+					if rec.Sync.On {
+						t.Error("the primary gets an on after the off") // Its writes would wait for that moment.
+					}
+				}
+			}
 			if err == nil || !strings.Contains(err.Error(), "pg:sync off") {
 				t.Errorf("on ended with %v", err)
 			}
@@ -1130,15 +1149,16 @@ func TestARecordWithoutAStateDoesNotTurnTheOptionOff(t *testing.T) {
 		defer rig.syncs.mu.Unlock()
 		rig.syncs.stuck[leader.App] = yes
 	}
-	for name, change := range map[string]func(*postgres.InstanceRecord){
-		"an older API wrote it": func(rec *postgres.InstanceRecord) { rec.Sync, rec.SyncState = nil, nil },
-		"it is lost":            func(rec *postgres.InstanceRecord) { *rec = postgres.InstanceRecord{} },
-	} {
+	for _, name := range []string{"an older API wrote it", "an older API wrote it again", "it is lost"} {
+		change, wait := func(rec *postgres.InstanceRecord) { rec.Sync, rec.SyncState = nil, nil }, olderImageAfter*2/3
+		if name == "it is lost" {
+			change, wait = func(rec *postgres.InstanceRecord) { *rec = postgres.InstanceRecord{} }, 2*olderImageAfter
+		}
 		before := rig.recordOf(leader.App)
 		stuck(true)
 		rig.change(leader.App, change)
 		rig.syncTick()
-		now = now.Add(olderImageAfter / 2)
+		now = now.Add(wait)
 		rig.syncTick()
 		if at := rig.recordOf(fol.App); !at.Sync.On {
 			t.Errorf("%s: the watch turns it off for the follower", name)
@@ -1153,6 +1173,9 @@ func TestARecordWithoutAStateDoesNotTurnTheOptionOff(t *testing.T) {
 		}
 		if at := rig.recordOf(fol.App); !at.Sync.On {
 			t.Errorf("%s: a promote turns it off", name)
+		}
+		if err := rig.h.copySync(leader.App, fol.App); err != nil {
+			t.Errorf("%s: maintenance: %v", name, err)
 		}
 		back.Stop()
 		rig.change(leader.App, func(rec *postgres.InstanceRecord) { *rec = before })
@@ -1169,6 +1192,11 @@ func TestARecordWithoutAStateDoesNotTurnTheOptionOff(t *testing.T) {
 	rig.syncTick()
 	if at := rig.recordOf(fol.App); at.Sync.On {
 		t.Error("the image of the primary is older, and a failover to its follower turns the option on")
+	}
+	rig.wantSync("the follower of an older image", fol.App, "")
+	before := rig.recordOf(fol.App).Offs()
+	if err := rig.h.copySync(leader.App, fol.App); err != nil || rig.recordOf(fol.App).Offs() != before {
+		t.Errorf("it is off already, and maintenance waits for the older image: %v", err)
 	}
 }
 
