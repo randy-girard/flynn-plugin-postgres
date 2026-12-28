@@ -320,6 +320,47 @@ func TestContactNeedsADiscoverdWithALeader(t *testing.T) {
 	}
 }
 
+// Another host that is away says nothing about this one. The client asked it first in a third of
+// all requests and waited five seconds each time, so that a primary on a healthy host stopped
+// after a failover (seen live on 2026-12-28).
+func TestAPrimaryGoesOnWhenADiscoverdOfAnotherHostIsAway(t *testing.T) {
+	serve := func() string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/raft/leader" {
+				fmt.Fprint(w, `{"host":"10.0.0.1:1111"}`)
+				return
+			}
+			fmt.Fprint(w, `{"data":{"release":"rel-1","followers":["a"],"knows":["a"]},"index":7}`)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	away, err := net.Listen("tcp", "127.0.0.1:0") // Takes connections and never answers.
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { away.Close() })
+	a, b := serve(), serve()
+	for range 8 { // The order in which a client asks is random.
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			disc := discoverd.NewClientWithURL("http://" + away.Addr().String() + "," + a + "," + b)
+			start := time.Now()
+			g := newGuard("rel-1", func() time.Duration { return time.Since(start) }, 0, postgres.InstanceRecord{Release: "rel-1", Followers: []string{"a"}})
+			g.discoverd = discoverdContact(disc, postgres.NewInstanceRecords(disc), "pg")
+			g.replies = func(context.Context) (map[string]string, error) { return nil, nil }
+			g.confirm = func([]string) error { return nil }
+			g.after, g.every = 8*time.Second, 100*time.Millisecond
+			end := make(chan struct{})
+			time.AfterFunc(20*time.Second, func() { close(end) })
+			if why := g.watch(end); why != "" {
+				t.Errorf("stopped after %s: %s", time.Since(start), why)
+			}
+		})
+	}
+}
+
 func TestPrimaryStopsWhenAnotherTakesItsPlace(t *testing.T) {
 	r := newCutOffRig() // Also when it does not know that it has a follower.
 	r.set(func() { r.rec.Yield = "rel-0" })
