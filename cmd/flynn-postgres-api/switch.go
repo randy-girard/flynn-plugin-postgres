@@ -126,6 +126,9 @@ type dbSwitch struct {
 	onlyCopy, stopped bool
 	// force goes on without the proof that fol has every write, and unproved is whether it did.
 	force, unproved bool
+	// syncLost is why fol does not take over the synchronous replication of leader, nil when it
+	// does, or when that is off.
+	syncLost error
 	// canRun is why leader can still run when fol was promoted by force, "" when it does not.
 	canRun string
 	// locks is whether the other followers of leader have postgres.MaxLocks.

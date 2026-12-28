@@ -211,6 +211,13 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if err := h.refuseRunsOn(leader, fol); err != nil {
 			return nil, fmt.Errorf("promote refused: %w", err)
 		}
+		if sw.syncLost = h.keepSync(leader.App, fol.App); sw.syncLost != nil && !opts.Force {
+			advice := "Try again"
+			if errors.Is(sw.syncLost, errNoSync) {
+				advice = "Run pg:maintenance first"
+			}
+			return nil, fmt.Errorf("promote refused: %s would not go on with the synchronous replication of %s: %w. %s, or pass --force to promote it without that. Nothing was changed", fol.App, leader.App, sw.syncLost, advice)
+		}
 		var why string
 		sw.ahead, err = h.onlyCopy(leader, fol)
 		if sw.onlyCopy = sw.ahead != nil; err == nil && !sw.onlyCopy {
@@ -320,6 +327,11 @@ func (h *handler) missing(sw *dbSwitch) string {
 		said = append(said, fmt.Sprintf("%s did not follow %s, so it can lack what was written since %s was promoted. %s that", fol, leader, leader, keeps))
 	case sw.unproved:
 		said = append(said, fmt.Sprintf("Nothing shows that %s has every write, so it can lack the last ones of %s. %s them", fol, leader, keeps))
+	}
+	if errors.Is(sw.syncLost, errNoSync) {
+		said = append(said, fmt.Sprintf("Synchronous replication is off on %s, because %s. Run pg:maintenance, and then pg:sync %s on", fol, sw.syncLost, fol))
+	} else if sw.syncLost != nil {
+		said = append(said, fmt.Sprintf("Synchronous replication can be off on %s: %s. pg:info %s tells", fol, sw.syncLost, fol))
 	}
 	for _, key := range slices.Sorted(maps.Keys(sw.note)) {
 		app, ok := strings.CutPrefix(key, noteHadMorePrefix)

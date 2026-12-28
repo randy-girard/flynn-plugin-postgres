@@ -475,6 +475,22 @@ func (h *handler) syncLacks(fol *postgres.Instance) string {
 	return ""
 }
 
+// keepSync makes sure that fol goes on with the synchronous replication of leader after a promote.
+// An error is why it does not. The watch gives a follower the setting only in its next tick.
+func (h *handler) keepSync(leader, fol string) error {
+	if h.records == nil {
+		return nil
+	}
+	rec, _, err := h.records.Get(leader)
+	if err != nil {
+		return fmt.Errorf("whether that is on is not known: %w", err)
+	}
+	if on, _ := rec.SyncWanted(); !on {
+		return nil
+	}
+	return h.orderSync(fol, postgres.SyncOrder{On: true})
+}
+
 // refuseWaiting is for a change that a user gets an OK for: while writes wait nobody can say when
 // a follower has it.
 func (h *handler) refuseWaiting(app string) error {

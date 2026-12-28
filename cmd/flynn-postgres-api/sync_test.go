@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -714,6 +715,87 @@ func TestSyncWithAPlainFollowerOnAnOlderImage(t *testing.T) {
 	if rec := rig.recordOf(plain.App); rec.Sync != nil {
 		t.Errorf("it got the order %+v", rec.Sync)
 	}
+}
+
+func TestPromoteOfAFollowerThatCannotKeepTheOption(t *testing.T) {
+	for _, down := range []bool{false, true} {
+		t.Run(fmt.Sprintf("down=%v", down), func(t *testing.T) {
+			rig, leader, _ := newSyncRig(t)
+			plain := rig.addFollower(leader, false)
+			rig.syncs.mu.Lock()
+			rig.syncs.old[plain.App] = true
+			rig.syncs.mu.Unlock()
+			rig.change(plain.App, func(rec *postgres.InstanceRecord) { rec.SyncState = nil })
+			rig.mustSync(leader.App, "on")
+			if down {
+				rig.set(leader.App, func(n *pgNode) { n.up = false })
+			}
+			before := rig.ctl.runningRelease(leader.App)
+			rec := rig.post("/databases/"+plain.App+"/promote", `{}`)
+			if rec.Code == http.StatusOK || !down && (!strings.Contains(rec.Body.String(), "Run pg:maintenance first") || !strings.Contains(rec.Body.String(), "--force")) {
+				t.Fatalf("promote: %d %s", rec.Code, rec.Body)
+			}
+			if now := rig.ctl.runningRelease(leader.App); now != before {
+				t.Errorf("the refused promote changed %s to %s", before, now)
+			}
+
+			rec = rig.post("/databases/"+plain.App+"/promote", `{"force":true}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("with --force: %d %s", rec.Code, rec.Body)
+			}
+			var res postgres.PromoteResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+				t.Fatal(err)
+			}
+			if want := "Synchronous replication is off on " + plain.App + ", because its image is from before synchronous replication. Run pg:maintenance, and then pg:sync " + plain.App + " on"; !strings.Contains(res.Warning, want) {
+				t.Errorf("it says %q, want %q", res.Warning, want)
+			}
+		})
+	}
+}
+
+// unreadable are records that give no answer to the next question about app.
+type unreadable struct {
+	postgres.InstanceRecords
+	app string
+}
+
+func (u *unreadable) Get(service string) (postgres.InstanceRecord, uint64, error) {
+	if service == u.app {
+		u.app = ""
+		return postgres.InstanceRecord{}, 0, errors.New("discoverd: timeout")
+	}
+	return u.InstanceRecords.Get(service)
+}
+
+func TestPromoteWhenNobodyKnowsWhetherTheOptionIsOn(t *testing.T) {
+	rig, leader, fol := newSyncRig(t)
+	rig.mustSync(leader.App, "on")
+	rig.h.records = &unreadable{rig.records, leader.App}
+	rec := rig.post("/databases/"+fol.App+"/promote", `{}`)
+	if body := rec.Body.String(); rec.Code == http.StatusOK || !strings.Contains(body, "not known: discoverd: timeout. Try again, or pass --force") {
+		t.Fatalf("promote: %d %s", rec.Code, body)
+	}
+	rig.h.records = &unreadable{rig.records, leader.App}
+	rec = rig.post("/databases/"+fol.App+"/promote", `{"force":true}`)
+	if body := rec.Body.String(); rec.Code != http.StatusOK || !strings.Contains(body, "can be off on "+fol.App) {
+		t.Fatalf("with --force: %d %s", rec.Code, body)
+	}
+}
+
+// The watch gives a new follower the setting of its primary, in its next tick.
+func TestAPromoteKeepsTheOption(t *testing.T) {
+	rig, leader, _ := newSyncRig(t)
+	rig.mustSync(leader.App, "on")
+	plain := rig.addFollower(leader, false)
+	rig.change(plain.App, func(rec *postgres.InstanceRecord) {
+		rec.Sync, rec.SyncState = &postgres.SyncOrder{}, &postgres.SyncState{}
+	})
+	rec := rig.post("/databases/"+plain.App+"/promote", `{}`)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Synchronous") {
+		t.Fatalf("promote: %d %s", rec.Code, rec.Body)
+	}
+	eventually(t, "the new primary confirms what only it has", func() bool { return rig.h.writesWait(plain.App) })
 }
 
 func TestSyncTargets(t *testing.T) {
