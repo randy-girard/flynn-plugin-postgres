@@ -17,6 +17,9 @@ type SyncOrder struct {
 	// Of is the release of Standby's job. A follower that is replaced keeps its name, and has other
 	// data.
 	Of string `json:"of,omitempty"`
+	// Offs counts the orders that were off. pg:sync on takes long, and off has no lock: an on that
+	// began before an off does not count, also when it was off all the time.
+	Offs int64 `json:"offs,omitempty"`
 }
 
 // SyncState is what the instance says about it. An image from before the option has none.
@@ -48,6 +51,14 @@ func (r InstanceRecord) SyncWanted() (on, known bool) {
 		return r.Sync.On, true
 	}
 	return r.SyncState.On, true
+}
+
+// Offs is that of the order of r.
+func (r InstanceRecord) Offs() int64 {
+	if r.Sync == nil {
+		return 0
+	}
+	return r.Sync.Offs
 }
 
 // NoStandby is a name that no standby has. A primary that asks it to confirm its commits waits.

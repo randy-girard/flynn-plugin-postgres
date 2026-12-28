@@ -56,6 +56,9 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance, before ...func()
 		if sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, nil, false, upgradeCatchupTimeout); err != nil {
 			return err
 		}
+		if err := h.copySync(leader.App, fol.App); err != nil {
+			return fmt.Errorf("the synchronous replication of %s: %w", original, err)
+		}
 		sw.promoted = promotedCopy(fol, leader, false)
 		sw.promoted.ReplicaPending = leader.ReplicaPending
 		// Apps and followers may still use the name of an earlier primary.

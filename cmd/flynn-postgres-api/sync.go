@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/julienschmidt/httprouter"
@@ -31,12 +32,16 @@ var (
 	syncCopyWait = time.Minute
 	// syncChangeWait is how long a change of the plugin waits for the follower.
 	syncChangeWait = 10 * time.Second
+	// olderImageAfter is how long the record of an instance that runs has to be without a state. The
+	// job puts one back within 2 seconds.
+	olderImageAfter = 10 * time.Second
 )
 
 var (
 	errNoSync = errors.New("its image is from before synchronous replication")
 	// errOtherOrder is the answer when somebody has changed an order since it was read.
 	errOtherOrder = errors.New("its order was changed meanwhile")
+	errSaidOff    = errors.New("pg:sync off was given meanwhile")
 )
 
 // syncAnswer is the answer to pg:sync.
@@ -117,6 +122,7 @@ func (h *handler) syncOn(primary *postgres.Instance) error {
 	if err != nil {
 		return refused("read its record: %w", err)
 	}
+	offs := rec.Offs()
 	if on, known := rec.SyncWanted(); !known {
 		return refused("%w. Run pg:maintenance first", errNoSync)
 	} else if on && rec.SyncState.On {
@@ -156,12 +162,23 @@ func (h *handler) syncOn(primary *postgres.Instance) error {
 			return undo(refused("follower %s is not connected, or has not caught up. pg:wait %s tells when it has", fol.App, fol.App))
 		}
 	}
-	if err := h.orderSync(primary.App, postgres.SyncOrder{On: true, Standby: fol.App, Of: at.Release}); err != nil {
+	err = h.changeOrder(primary.App, postgres.SyncOrder{On: true, Standby: fol.App, Of: at.Release}, func(now postgres.InstanceRecord) bool {
+		return now.Offs() == offs
+	})
+	if errors.Is(err, errOtherOrder) {
+		return undo(refused("%w", errSaidOff))
+	}
+	if err != nil {
 		return undo(refused("%w", err))
 	}
-	if !h.waitSync(primary.App, syncConfirmWait, func(rec postgres.InstanceRecord) bool {
-		return rec.SyncState != nil && rec.SyncState.On && rec.SyncState.Standby == fol.App
-	}) {
+	confirms := h.waitSync(primary.App, syncConfirmWait, func(rec postgres.InstanceRecord) bool {
+		at = rec
+		return rec.Offs() != offs || rec.SyncState != nil && rec.SyncState.On && rec.SyncState.Standby == fol.App
+	})
+	if at.Offs() != offs {
+		return undo(refused("%w", errSaidOff))
+	}
+	if !confirms {
 		return undo(refused("follower %s did not confirm a commit within %s", fol.App, syncConfirmWait))
 	}
 	return nil
@@ -232,14 +249,19 @@ func (h *handler) syncTargets(primary *postgres.Instance, system bool) (out []*p
 // syncOff ends the waiting of commits. It needs no follower, and no lock: also while a promote
 // hangs, a user can let the writes go on.
 func (h *handler) syncOff(primary *postgres.Instance) error {
-	// First the followers: when one of them is promoted meanwhile, it is off there too.
-	for _, app := range h.followerApps(primary) {
-		_ = h.orderSync(app, postgres.SyncOrder{}) // tendSync does it again.
+	// First the followers: when one of them is promoted meanwhile, it is off there too. And once
+	// more after the primary: until then a promote gives its follower the option (keepSync).
+	followers := func() {
+		for _, app := range h.followerApps(primary) {
+			_ = h.orderSync(app, postgres.SyncOrder{}) // tendSync does it again.
+		}
 	}
+	followers()
 	err := h.orderSync(primary.App, postgres.SyncOrder{})
 	if errors.Is(err, errNoSync) {
 		return nil
 	}
+	followers()
 	if err != nil {
 		return fmt.Errorf("synchronous replication of %s is not turned off: %w", primary.App, err)
 	}
@@ -253,7 +275,7 @@ func (h *handler) syncOff(primary *postgres.Instance) error {
 
 // orderSync writes order in the record of app.
 func (h *handler) orderSync(app string, order postgres.SyncOrder) error {
-	return h.changeOrder(app, order, func(*postgres.SyncOrder) bool { return true })
+	return h.changeOrder(app, order, func(postgres.InstanceRecord) bool { return true })
 }
 
 // syncChange is an order that takes the place of was.
@@ -265,20 +287,25 @@ type syncChange struct {
 // correctOrder writes change, unless was is not the order any more. pg:sync off has no lock, and
 // its user got an OK.
 func (h *handler) correctOrder(app string, change syncChange) error {
-	return h.changeOrder(app, change.SyncOrder, func(now *postgres.SyncOrder) bool {
+	return h.changeOrder(app, change.SyncOrder, func(rec postgres.InstanceRecord) bool {
+		now := rec.Sync
 		return now == change.was || now != nil && change.was != nil && *now == *change.was
 	})
 }
 
-func (h *handler) changeOrder(app string, order postgres.SyncOrder, may func(now *postgres.SyncOrder) bool) error {
+func (h *handler) changeOrder(app string, order postgres.SyncOrder, may func(now postgres.InstanceRecord) bool) error {
 	_, err := postgres.UpdateInstanceRecord(h.records, app, recordTimeout, func(rec *postgres.InstanceRecord) error {
 		if rec.SyncState == nil {
 			return errNoSync
 		}
-		if !may(rec.Sync) {
+		if !may(*rec) {
 			return errOtherOrder
 		}
-		rec.Sync = &order
+		next := order
+		if next.Offs = rec.Offs(); !next.On {
+			next.Offs++
+		}
+		rec.Sync = &next
 		return nil
 	})
 	return err
@@ -349,9 +376,11 @@ func (h *handler) correctSync(primary *postgres.Instance, followers []*postgres.
 func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.Instance, system bool) map[string]syncChange {
 	rec, _, err := h.records.Get(primary.App)
 	on, known := rec.SyncWanted()
-	if err != nil || !known {
+	if older := h.unsaid.older(primary.App, !known && rec.Release != "", h.now()); err != nil || !known && !older {
 		return nil
 	}
+	// A primary on an image from before the option has it off. Its followers can have it on: their
+	// volumes are copies of one that has the setting.
 	orders, ready := map[string]syncChange{}, map[string]string{}
 	for _, fol := range followers {
 		at, _, err := h.records.Get(fol.App)
@@ -372,7 +401,7 @@ func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.I
 	if rec.Sync != nil {
 		now = *rec.Sync
 	}
-	next := postgres.SyncOrder{On: true}
+	next := postgres.SyncOrder{On: true, Offs: now.Offs}
 	targets := h.syncTargets(primary, system)
 	present := slices.IndexFunc(targets, func(f *postgres.Instance) bool { return f.App == now.Standby })
 	if present >= 0 {
@@ -398,6 +427,30 @@ func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.I
 		orders[primary.App] = syncChange{next, rec.Sync}
 	}
 	return orders
+}
+
+// unsaidSync is since when the record of a primary that runs says nothing about the option.
+type unsaidSync struct {
+	mu    sync.Mutex
+	since map[string]time.Time
+}
+
+// older tells whether the image of app is from before the option. An API from before it takes the
+// state out of a record that it writes too, and then the job puts it back.
+func (u *unsaidSync) older(app string, unsaid bool, now time.Time) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !unsaid {
+		delete(u.since, app)
+		return false
+	}
+	if u.since == nil {
+		u.since = map[string]time.Time{}
+	}
+	if _, seen := u.since[app]; !seen {
+		u.since[app] = now
+	}
+	return now.Sub(u.since[app]) >= olderImageAfter
 }
 
 // syncState is the line of pg:info about app, a primary with this record. It is empty for an
@@ -475,8 +528,10 @@ func (h *handler) syncLacks(fol *postgres.Instance) string {
 	return ""
 }
 
-// keepSync makes sure that fol goes on with the synchronous replication of leader after a promote.
-// An error is why it does not. The watch gives a follower the setting only in its next tick.
+// keepSync makes sure that fol goes on with the synchronous replication of leader after a promote, or
+// without it. An error is why it does not go on with it. The watch gives a follower the setting only
+// in its next tick. A leader on an image from before the option has it off, and the volume of fol, a
+// copy, can have the setting all the same.
 func (h *handler) keepSync(leader, fol string) error {
 	if h.records == nil {
 		return nil
@@ -485,10 +540,53 @@ func (h *handler) keepSync(leader, fol string) error {
 	if err != nil {
 		return fmt.Errorf("whether that is on is not known: %w", err)
 	}
-	if on, _ := rec.SyncWanted(); !on {
+	if on, _ := rec.SyncWanted(); on {
+		if err := h.orderSync(fol, postgres.SyncOrder{On: true}); err != nil {
+			return err
+		}
+		if rec, _, err = h.records.Get(leader); err != nil {
+			return fmt.Errorf("whether it is still on is not known: %w", err)
+		}
+	}
+	switch on, known := rec.SyncWanted(); {
+	case on, !known && rec.Release == "": // A record that is lost does not say that it is off.
+		return nil
+	case !known:
+		at, _, err := h.records.Get(fol)
+		if has, _ := at.SyncWanted(); err == nil && !has {
+			return nil
+		}
+		if h.waitSync(leader, olderImageAfter, func(rec postgres.InstanceRecord) bool { return rec.SyncState != nil }) {
+			return h.keepSync(leader, fol)
+		}
+	}
+	if err := h.orderSync(fol, postgres.SyncOrder{}); err != nil && !errors.Is(err, errNoSync) {
+		return fmt.Errorf("it is off, and that is not in the record of %s: %w", fol, err)
+	}
+	return nil
+}
+
+// copySync is keepSync for a copy that gets the name of leader, and its record with that. When the
+// image of leader is from before the option, that one says nothing, and the volume of the copy
+// decides. So the job of the copy has to take the setting away first.
+func (h *handler) copySync(leader, fol string) error {
+	if h.records == nil {
 		return nil
 	}
-	return h.orderSync(fol, postgres.SyncOrder{On: true})
+	if err := h.keepSync(leader, fol); err != nil {
+		return err
+	}
+	rec, _, err := h.records.Get(leader)
+	if err != nil {
+		return fmt.Errorf("whether that is on is not known: %w", err)
+	}
+	if _, known := rec.SyncWanted(); known || rec.Release == "" {
+		return nil
+	}
+	if !h.waitSync(fol, syncConfirmWait, func(rec postgres.InstanceRecord) bool { return rec.SyncState == nil || !rec.SyncState.On }) {
+		return fmt.Errorf("it is off, and the job of %s has not taken the setting away within %s", fol, syncConfirmWait)
+	}
+	return nil
 }
 
 // refuseWaiting is for a change that a user gets an OK for: while writes wait nobody can say when

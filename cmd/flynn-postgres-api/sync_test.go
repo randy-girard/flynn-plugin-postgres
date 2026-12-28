@@ -142,10 +142,14 @@ func withSync(rig *promoteRig) *promoteRig {
 		}
 		rig.change(app, func(rec *postgres.InstanceRecord) { rig.syncs.start(app, rel, *rec, rec) })
 	}
-	confirm, copied, change := syncConfirmWait, syncCopyWait, syncChangeWait
-	syncConfirmWait, syncCopyWait, syncChangeWait = 300*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond
+	confirm, copied, change, older := syncConfirmWait, syncCopyWait, syncChangeWait, olderImageAfter
+	syncConfirmWait, syncCopyWait, syncChangeWait, olderImageAfter = 300*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond
 	done, ended := make(chan struct{}), make(chan struct{})
-	t.Cleanup(func() { close(done); <-ended; syncConfirmWait, syncCopyWait, syncChangeWait = confirm, copied, change })
+	t.Cleanup(func() {
+		close(done)
+		<-ended
+		syncConfirmWait, syncCopyWait, syncChangeWait, olderImageAfter = confirm, copied, change, older
+	})
 	go func() {
 		defer close(ended)
 		for {
@@ -989,6 +993,182 @@ func TestOffStaysOffWhileTheWatchCorrects(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// pg:sync on can take minutes. Who ends the command and says off gets an OK, and that counts, also
+// when the option was off before: on has written nothing to the primary then.
+func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
+	for _, at := range []string{"the order of the follower", "the order of the primary", "the wait for the follower"} {
+		t.Run(at, func(t *testing.T) {
+			rig, leader, fol := newSyncRig(t)
+			rig.mustSync(leader.App, "off") // so that both have an order
+			other := rig.otherProcess()
+			said := make(chan error, 1)
+			off := func() { said <- other.syncOff(leader) }
+			app := leader.App
+			if at == "the order of the follower" {
+				app = fol.App
+			}
+			if at == "the wait for the follower" {
+				rig.syncs.mu.Lock()
+				rig.syncs.deaf[fol.App] = true
+				rig.syncs.mu.Unlock()
+				syncConfirmWait = 5 * time.Second
+				go func() {
+					for {
+						if rec, _, err := rig.records.Get(leader.App); err == nil && rec.Sync != nil && rec.Sync.On {
+							break
+						}
+						time.Sleep(time.Millisecond)
+					}
+					off()
+				}()
+			} else {
+				rig.h.records = &changedMeanwhile{InstanceRecords: rig.records, app: app, change: off}
+			}
+			start := time.Now()
+			_, err := rig.h.setSync(leader.App, "on")
+			if err == nil || !strings.Contains(err.Error(), "pg:sync off") {
+				t.Errorf("on ended with %v", err)
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Errorf("on goes on for %s", d)
+			}
+			select {
+			case err := <-said:
+				if err != nil {
+					t.Fatalf("off: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("fixture: nobody said off")
+			}
+			for range 3 {
+				rig.syncTick()
+			}
+			for _, app := range []string{leader.App, fol.App} {
+				eventually(t, app+" does not stay off", func() bool {
+					rec := rig.recordOf(app)
+					return !rec.Sync.On && rec.SyncState.Equal(postgres.SyncState{})
+				})
+			}
+			rig.syncs.mu.Lock()
+			rig.syncs.deaf[fol.App] = false
+			rig.syncs.mu.Unlock()
+			rig.mustSync(leader.App, "on") // The next one counts.
+		})
+	}
+}
+
+// A promote gives the follower the option of the primary, and off has no lock.
+func TestOffStaysOffDuringAPromote(t *testing.T) {
+	for _, first := range []string{"off", "promote"} {
+		t.Run(first, func(t *testing.T) {
+			rig, leader, fol := newSyncRig(t)
+			rig.mustSync(leader.App, "on")
+			rig.change(fol.App, func(rec *postgres.InstanceRecord) { rec.Sync = &postgres.SyncOrder{} })
+			other, asked := rig.otherProcess(), false
+			off := func() error { return other.syncOff(leader) }
+			keep := func() error { return rig.h.keepSync(leader.App, fol.App) }
+			var err error
+			if first == "off" { // The follower has its off already, and the primary has not.
+				other.records = &changedMeanwhile{InstanceRecords: rig.records, app: leader.App, change: func() { asked, err = true, keep() }}
+				err = errors.Join(off(), err)
+			} else {
+				rig.h.records = &changedMeanwhile{InstanceRecords: rig.records, app: fol.App, change: func() { asked, err = true, off() }}
+				err = errors.Join(keep(), err)
+			}
+			if err != nil || !asked {
+				t.Fatalf("fixture: %v %v", asked, err)
+			}
+			if rec := rig.recordOf(fol.App); rec.Sync.On {
+				t.Error("the follower is promoted with the option")
+			}
+		})
+	}
+}
+
+// pg:promote --force of a follower on an older image says that the option is off. The volume of that
+// one can have the setting all the same: the older image does not read it, and each copy has it.
+func TestMaintenanceDoesNotTurnTheOptionOn(t *testing.T) {
+	rig, leader := upgradeRig(t)
+	fol := rig.addFollower(leader, true)
+	withSync(rig)
+	rig.syncs.mu.Lock()
+	for _, app := range []string{leader.App, fol.App} {
+		rig.syncs.names[app], rig.syncs.old[app] = postgres.NoStandby, true
+	}
+	rig.syncs.mu.Unlock()
+	for _, app := range []string{leader.App, fol.App} {
+		rig.change(app, func(rec *postgres.InstanceRecord) { rec.Sync, rec.SyncState = nil, nil })
+	}
+	name := leader.App
+	if _, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeStreaming, "")); err != nil {
+		t.Fatal(err)
+	}
+	rig.wantSync("after the maintenance", name, "")
+	if rig.h.writesWait(name) {
+		t.Error("writes wait")
+	}
+}
+
+// An API from before the option takes the order and the state out of a record that it writes, and the
+// job puts its state back at its next look. A record that is lost says nothing either. Only an older
+// image goes on without a state.
+func TestARecordWithoutAStateDoesNotTurnTheOptionOff(t *testing.T) {
+	rig, leader, fol := newSyncRig(t)
+	rig.mustSync(leader.App, "on")
+	now := time.Now()
+	rig.h.clock = func() time.Time { return now }
+	eventually(t, "the follower does not get the option", func() bool {
+		rig.syncTick()
+		s := rig.recordOf(fol.App).SyncState
+		return s != nil && s.On
+	})
+	stuck := func(yes bool) {
+		rig.syncs.mu.Lock()
+		defer rig.syncs.mu.Unlock()
+		rig.syncs.stuck[leader.App] = yes
+	}
+	for name, change := range map[string]func(*postgres.InstanceRecord){
+		"an older API wrote it": func(rec *postgres.InstanceRecord) { rec.Sync, rec.SyncState = nil, nil },
+		"it is lost":            func(rec *postgres.InstanceRecord) { *rec = postgres.InstanceRecord{} },
+	} {
+		before := rig.recordOf(leader.App)
+		stuck(true)
+		rig.change(leader.App, change)
+		rig.syncTick()
+		now = now.Add(olderImageAfter / 2)
+		rig.syncTick()
+		if at := rig.recordOf(fol.App); !at.Sync.On {
+			t.Errorf("%s: the watch turns it off for the follower", name)
+		}
+		back := time.AfterFunc(50*time.Millisecond, func() {
+			if before.Release == rig.recordOf(leader.App).Release {
+				stuck(false)
+			}
+		})
+		if err := rig.h.keepSync(leader.App, fol.App); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if at := rig.recordOf(fol.App); !at.Sync.On {
+			t.Errorf("%s: a promote turns it off", name)
+		}
+		back.Stop()
+		rig.change(leader.App, func(rec *postgres.InstanceRecord) { *rec = before })
+		stuck(false)
+		rig.syncTick()
+	}
+
+	rig.syncs.mu.Lock()
+	rig.syncs.old[leader.App] = true
+	rig.syncs.mu.Unlock()
+	rig.change(leader.App, func(rec *postgres.InstanceRecord) { rec.Sync, rec.SyncState = nil, nil })
+	rig.syncTick()
+	now = now.Add(olderImageAfter)
+	rig.syncTick()
+	if at := rig.recordOf(fol.App); at.Sync.On {
+		t.Error("the image of the primary is older, and a failover to its follower turns the option on")
 	}
 }
 

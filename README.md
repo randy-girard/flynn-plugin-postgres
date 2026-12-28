@@ -513,7 +513,8 @@ What it costs:
 - A write that waits keeps its connection, also when its client has gone. The 20 connections of an
   app can all be in use soon, and then its reads fail too. A new follower does not need one of them.
 
-`off` ends the wait at once, also when the follower is gone. The writes that waited get their OK.
+`off` ends the wait at once, also when the follower is gone. The writes that waited get their OK. It
+also ends an `on` that still waits for its follower.
 
 `on` needs a follower that a failover promotes: one made with `--auto-failover`, or the platform
 replica with availability `system`. It must run on another host and have caught up. Else the command
@@ -530,7 +531,8 @@ directory too, so a primary that cannot reach discoverd does not write without i
 option and cannot turn it off. A database whose own release goes back to an older image runs without
 it: commits do not wait there. `pg:promote` refuses a follower on such an image while the option is on:
 run `pg:maintenance` first. With `--force` it promotes that one all the same, and says that the option is
-off on the new primary.
+off on the new primary. After an older image the option stays off, also after `pg:maintenance`: turn it
+on again.
 
 What an app must know:
 

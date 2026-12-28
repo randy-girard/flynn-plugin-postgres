@@ -168,6 +168,8 @@ type handler struct {
 	sightings pluginkit.Sightings
 	// replaceRetries spaces out the replacements of a follower that fail.
 	replaceRetries replaceRetries
+	// unsaid is for syncOrders only.
+	unsaid unsaidSync
 	// cut is for replaceIfBroken only.
 	cut cutFollowers
 	// adoptSeen is the release each instance app was last adopted from.
