@@ -218,6 +218,9 @@ type Info struct {
 	TLS string `json:"tls,omitempty"`
 	// CutOff says what a primary with followers does when its host is cut off.
 	CutOff string `json:"cut_off,omitempty"`
+	// Synchronous says whether each commit of a primary waits for a follower, and since when writes
+	// wait because that one is not there.
+	Synchronous string `json:"synchronous,omitempty"`
 	// Failovers says what the failovers that led to this primary can have lost, each one that
 	// can (LostWrites). It is there as long as the volume with these writes is.
 	Failovers []string `json:"failovers,omitempty"`

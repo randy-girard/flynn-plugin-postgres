@@ -44,7 +44,7 @@ func (h *handler) jobAttached(job *plugincaller.PluginJob, name string) bool {
 
 // pluginJobAllowed is "" when a plugin CLI job may make this request, or why
 // not. The job may run the pg tasks (info, create, follow, wait, promote,
-// unfollow, upgrade, maintenance, dump, backups, restore) on resources
+// unfollow, sync, upgrade, maintenance, dump, backups, restore) on resources
 // attached to its own app and nothing else. Only the follow and maintenance
 // bodies are read here (small JSON); every other body is left untouched.
 func (h *handler) pluginJobAllowed(r *http.Request, job *plugincaller.PluginJob) string {
@@ -54,7 +54,7 @@ func (h *handler) pluginJobAllowed(r *http.Request, job *plugincaller.PluginJob)
 	switch {
 	case r.Method == http.MethodGet && db && len(parts) == 2,
 		r.Method == http.MethodGet && db && len(parts) == 3 && (parts[2] == "progress" || parts[2] == "backups"),
-		r.Method == http.MethodPost && db && len(parts) == 3 && (parts[2] == "databases" || parts[2] == "promote" || parts[2] == "unfollow" || parts[2] == "upgrade" || parts[2] == "backups"),
+		r.Method == http.MethodPost && db && len(parts) == 3 && (parts[2] == "databases" || parts[2] == "promote" || parts[2] == "unfollow" || parts[2] == "sync" || parts[2] == "upgrade" || parts[2] == "backups"),
 		r.Method == http.MethodPost && db && len(parts) == 4 && parts[2] == "backups" && parts[3] == "restore":
 		if !h.jobAttached(job, parts[1]) {
 			return notAttached

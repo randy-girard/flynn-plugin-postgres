@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +38,7 @@ func upgradeRig(t *testing.T) (*promoteRig, *postgres.Instance) {
 func (r *promoteRig) runUpgrade(leader *postgres.Instance, opts postgres.UpgradeOptions) (copyApp string, res *postgres.UpgradeResult, err error) {
 	opts.AfterFollow = func(fol *postgres.Instance) error {
 		copyApp = fol.App
-		r.ctl.addApp(fol.App, map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_LEADER": leader.App, "FLYNN_POSTGRES_PRIMARY_URL": leader.ReplicationURL(), "HOST": fol.ServiceHost})
+		r.ctl.addApp(fol.App, map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_LEADER": leader.App, "FLYNN_POSTGRES_PRIMARY_URL": leader.ReplicationURL(), "HOST": fol.ServiceHost, postgres.EnvAutoFailover: strconv.FormatBool(fol.AutoFailover)})
 		r.ctl.apps[fol.App].Meta = map[string]string{"flynn-system-app": "true"}
 		*r.node(fol.App) = pgNode{up: true, recovery: true, replay: 5000}
 		return nil

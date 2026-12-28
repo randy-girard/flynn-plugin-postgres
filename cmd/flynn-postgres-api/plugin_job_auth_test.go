@@ -113,6 +113,7 @@ func TestPluginJobCallerIsScopedToItsAppsResources(t *testing.T) {
 		{"GET", "/databases/" + mine + "/backups", "", f.shop, jobTestPlugin, false},
 		{"POST", "/databases/" + mine + "/backups", "{}", f.shop, jobTestPlugin, false},
 		{"POST", "/databases/" + mine + "/backups/restore", `{"timestamp":"20261111T120000Z"}`, f.shop, jobTestPlugin, false},
+		{"POST", "/databases/" + mine + "/sync", `{"state":"on"}`, f.shop, jobTestPlugin, false},
 		// The other app's job may use its own resource.
 		{"GET", "/databases/" + theirs, "", other, jobTestPlugin, false},
 
@@ -123,6 +124,7 @@ func TestPluginJobCallerIsScopedToItsAppsResources(t *testing.T) {
 		{"POST", "/databases/" + theirs + "/promote", "{}", f.shop, jobTestPlugin, true},
 		{"POST", "/databases/" + theirs + "/promote", `{"force":true}`, f.shop, jobTestPlugin, true},
 		{"POST", "/databases/" + theirs + "/unfollow", "{}", f.shop, jobTestPlugin, true},
+		{"POST", "/databases/" + theirs + "/sync", `{"state":"off"}`, f.shop, jobTestPlugin, true},
 		{"POST", "/databases/" + theirs + "/upgrade", `{"replication":"logical"}`, f.shop, jobTestPlugin, true},
 		{"GET", "/databases/" + theirs + "/backups", "", f.shop, jobTestPlugin, true},
 		{"POST", "/databases/" + theirs + "/backups", "{}", f.shop, jobTestPlugin, true},

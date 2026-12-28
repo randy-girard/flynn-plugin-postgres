@@ -317,6 +317,7 @@ func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 	}
 	term.down.waits.Over("")
 	system := mode == postgres.AvailabilitySystem
+	h.work.start(term.ctx, h.checks, []string{"synchronous"}, func(*workTask) { h.tendSync(apps, system) })
 	type failoverGroup struct {
 		names   []string
 		targets []*postgres.Instance

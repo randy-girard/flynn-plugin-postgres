@@ -29,6 +29,8 @@ var BackupPolicy = tenantbackup.PolicyFuncs{
 type PGCommand struct {
 	Args     []string
 	Password string
+	// Options are server settings of the session, as in PGOPTIONS.
+	Options string
 }
 
 // PgDumpCommand builds pg_dump --format=custom for one database. The
@@ -115,7 +117,10 @@ func PgRestoreCheckCommand(archive string) PGCommand {
 
 // PsqlURLStatement runs psql against connURL's own database, which may be the
 // catalog database postgres (maintenance and metrics SQL). connURL must be the
-// plugin's own instance URL. The password is not placed on argv.
+// plugin's own instance URL. The password is not placed on argv. The commit
+// waits for no follower: with synchronous replication (DATA-151) a statement of
+// the plugin would hang while the follower is away, also one that is needed to
+// bring it back.
 func PsqlURLStatement(connURL string, extra ...string) (PGCommand, error) {
 	u, password, err := splitLibpqPassword(connURL)
 	if err != nil {
@@ -123,7 +128,7 @@ func PsqlURLStatement(connURL string, extra ...string) (PGCommand, error) {
 	}
 	args := []string{"psql", u.String(), "-v", "ON_ERROR_STOP=1"}
 	args = append(args, extra...)
-	return PGCommand{Args: args, Password: password}, nil
+	return PGCommand{Args: args, Password: password, Options: "-c synchronous_commit=local"}, nil
 }
 
 // PgRestoreListCommand prints the table of contents of a dump file. It reads

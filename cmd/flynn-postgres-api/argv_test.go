@@ -140,6 +140,29 @@ func TestRunSQLRedactsPasswordInErrors(t *testing.T) {
 	}
 }
 
+// The statements of the plugin must not hang while writes wait for a follower (DATA-151). A dump
+// that is restored is the data of a user.
+func TestOnlyStatementsOfThePluginWaitForNoFollower(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "psql"), []byte("#!/bin/sh\nprintf '%s' \"$PGOPTIONS\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PGOPTIONS", "-c a.b=c")
+	got, err := runSQL(argvURL("appdb"), "SELECT 1")
+	if err != nil || !strings.HasPrefix(got, "-c a.b=c -c synchronous_commit=local -c statement_timeout=") {
+		t.Errorf("%q, %v", got, err)
+	}
+	cmd, err := postgres.PsqlStatement(argvURL("appdb"), "appdb", "-c", "SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if _, err := execPG(context.Background(), cmd, nil, &out); err != nil || out.String() != "-c a.b=c" {
+		t.Errorf("a restore has %q, %v", out.String(), err)
+	}
+}
+
 // EDGE-82: a client that read the dump slowly had more than waitDelay to go when
 // pg_dump had ended, and the export of a whole database failed at its last bytes.
 func TestPgDumpWaitsForItsReader(t *testing.T) {

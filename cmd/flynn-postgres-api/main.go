@@ -207,6 +207,7 @@ func newHandler(store *postgres.Store) *handler {
 	h.router.POST("/databases/:id/follow", h.follow)
 	h.router.POST("/databases/:id/promote", h.promote)
 	h.router.POST("/databases/:id/unfollow", h.unfollow)
+	h.router.POST("/databases/:id/sync", h.sync)
 	h.router.POST("/databases/:id/attach", h.attach)
 	h.router.POST("/databases/:id/detach", h.detach)
 	h.router.POST("/databases/:id/env-set", pluginkit.EnvSetHandler(func(id, app string, updates map[string]*string) error {
@@ -465,6 +466,7 @@ func (h *handler) info(w http.ResponseWriter, _ *http.Request, p httprouter.Para
 	info.CrashLoop = h.crashNote(info.App)
 	info.TLS = h.tlsState(inst)
 	info.CutOff = h.cutOffState(inst, info.Followers)
+	info.Synchronous = h.syncInfo(inst)
 	if info.Failovers, err = h.lostWrites(inst); err != nil {
 		writeAPIError(w, err)
 		return

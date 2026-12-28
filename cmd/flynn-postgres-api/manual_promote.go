@@ -528,6 +528,19 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 	if err := h.refuseUnsaved(before); err != nil {
 		return nil, fmt.Errorf("unfollow refused: %s: %w. Run it again then. Nothing was changed", before.App, err)
 	}
+	if leader != nil {
+		if system, err := h.systemReplicas(); err != nil {
+			return nil, fmt.Errorf("unfollow refused: %w; nothing was changed", err)
+		} else if on, _, err := h.syncComplete(leader.App, before.App); err != nil {
+			return nil, fmt.Errorf("unfollow refused: read whether writes of %s wait for a follower: %w; nothing was changed", leader.App, err)
+		} else if on && slices.ContainsFunc(h.syncTargets(leader, system), func(f *postgres.Instance) bool { return f.App == before.App }) {
+			return nil, fmt.Errorf("unfollow refused: each commit of %s waits for %s, so writes would stop. Run pg:sync %s off first. Nothing was changed", leader.App, before.App, leader.App)
+		}
+	}
+	// It has no follower as a copy. Its job reads this before it starts postgres.
+	if err := h.orderSync(before.App, postgres.SyncOrder{}); err != nil && !errors.Is(err, errNoSync) {
+		return nil, fmt.Errorf("unfollow refused: %w; nothing was changed", err)
+	}
 	next := *before
 	next.Role = postgres.RoleStandalone
 	next.ReadOnly = false

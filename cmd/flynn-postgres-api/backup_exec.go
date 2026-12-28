@@ -453,10 +453,13 @@ func execPG(ctx context.Context, cmd postgres.PGCommand, stdin io.Reader, stdout
 	if os.Getenv("PGCONNECT_TIMEOUT") == "" {
 		c.Env = append(c.Env, "PGCONNECT_TIMEOUT=10")
 	}
+	options := cmd.Options
 	if end, ok := ctx.Deadline(); ok {
 		// Killing psql does not stop its statement on the server.
-		limit := fmt.Sprintf("-c statement_timeout=%d", max(time.Until(end).Milliseconds(), 1))
-		c.Env = append(c.Env, "PGOPTIONS="+strings.TrimSpace(os.Getenv("PGOPTIONS")+" "+limit))
+		options += fmt.Sprintf(" -c statement_timeout=%d", max(time.Until(end).Milliseconds(), 1))
+	}
+	if options != "" {
+		c.Env = append(c.Env, "PGOPTIONS="+strings.TrimSpace(os.Getenv("PGOPTIONS")+" "+strings.TrimSpace(options)))
 	}
 	// The reader of a dump can be slower than that. It ends the copy itself: a job
 	// whose client is gone is stopped, and a request or an upload closes its end.

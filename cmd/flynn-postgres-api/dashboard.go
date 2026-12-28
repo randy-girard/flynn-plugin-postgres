@@ -1827,6 +1827,10 @@ func (h *handler) dashRestore(w http.ResponseWriter, r *http.Request, sess *dash
 		return
 	}
 	defer unlock()
+	if err := h.refuseWaiting(inst.App); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	// A closed browser tab, or the dashboard's own timeout, does not stop a
 	// restore that has started.
 	if err := runRestore(context.WithoutCancel(r.Context()), inst.MaintenanceURL(), src); err != nil {

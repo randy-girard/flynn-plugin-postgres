@@ -151,7 +151,7 @@ func (r *promoteRig) addPrimary(app string) *postgres.Instance {
 		r.t.Fatal(err)
 	}
 	r.ctl.addApp(leader.App, map[string]string{"FLYNN_POSTGRES": leader.App, "FLYNN_POSTGRES_ROLE": "primary"})
-	*r.node(leader.App) = pgNode{up: true, wal: 5000}
+	r.set(leader.App, func(n *pgNode) { *n = pgNode{up: true, wal: 5000} })
 	return leader
 }
 
@@ -166,7 +166,7 @@ func (r *promoteRig) addFollower(leader *postgres.Instance, auto bool) *postgres
 		env[postgres.EnvAutoFailover] = "true"
 	}
 	r.ctl.addApp(fol.App, env)
-	*r.node(fol.App) = pgNode{up: true, recovery: true, replay: 5000}
+	r.set(fol.App, func(n *pgNode) { *n = pgNode{up: true, recovery: true, replay: 5000} })
 	return fol
 }
 

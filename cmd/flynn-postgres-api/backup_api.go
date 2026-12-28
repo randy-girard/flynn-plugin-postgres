@@ -259,6 +259,9 @@ func (l liveBackups) Restore(ref, timestamp string) error {
 	if err != nil {
 		return err
 	}
+	if err := l.h.refuseWaiting(target.App); err != nil {
+		return err
+	}
 	if target.Siblings, err = l.h.siblings(target); err != nil {
 		return err
 	}

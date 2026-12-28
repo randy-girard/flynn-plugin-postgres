@@ -143,12 +143,14 @@ func (h *handler) createLogicalDatabase(id, name string) error {
 	if inst.ReadOnly || inst.Role == postgres.RoleFollower {
 		return postgres.ErrReadOnly
 	}
-	if h.live() {
-		if err := createDatabaseOnInstance(inst, name); err != nil {
-			return err
+	return h.confirmed(inst, func() error {
+		if h.live() {
+			if err := createDatabaseOnInstance(inst, name); err != nil {
+				return err
+			}
 		}
-	}
-	return h.store.AddDatabase(id, name)
+		return h.store.AddDatabase(id, name)
+	})
 }
 
 func instanceDatabaseURL(inst *postgres.Instance, db string) string {
@@ -319,12 +321,14 @@ func (h *handler) createUserOnInstance(id, name, password, database string) erro
 	if inst.AppUser != "" && strings.EqualFold(inst.AppUser, name) {
 		return fmt.Errorf("user %s already exists", name)
 	}
-	if h.live() {
-		if err := createUserOnInstance(inst, name, password, database); err != nil {
-			return err
+	return h.confirmed(inst, func() error {
+		if h.live() {
+			if err := createUserOnInstance(inst, name, password, database); err != nil {
+				return err
+			}
 		}
-	}
-	return h.store.AddUser(id, name, password, database)
+		return h.store.AddUser(id, name, password, database)
+	})
 }
 
 func (h *handler) dropUserOnInstance(id, name, database string) error {
@@ -342,16 +346,18 @@ func (h *handler) dropUserOnInstance(id, name, database string) error {
 	if h.followerReader()(name) {
 		return fmt.Errorf("cannot drop %s: it is a follower's login", name)
 	}
-	if h.live() {
-		if err := dropUserOnInstance(inst, name, database); err != nil {
-			return err
+	return h.confirmed(inst, func() error {
+		if h.live() {
+			if err := dropUserOnInstance(inst, name, database); err != nil {
+				return err
+			}
+			if err := h.store.DropUser(id, name); err != nil && !strings.Contains(err.Error(), "not found") {
+				return err
+			}
+			return nil
 		}
-		if err := h.store.DropUser(id, name); err != nil && !strings.Contains(err.Error(), "not found") {
-			return err
-		}
-		return nil
-	}
-	return h.store.DropUser(id, name)
+		return h.store.DropUser(id, name)
+	})
 }
 
 // followerReader returns a func that reports whether a login belongs to a

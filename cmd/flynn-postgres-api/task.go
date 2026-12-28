@@ -74,6 +74,11 @@ func runPluginTask(args []string) error {
 		return runBackupTask(args)
 	case "export", "import":
 		return runAppCopy(context.Background(), args[0], os.Getenv("DATABASE_URL"), os.Stdin, os.Stdout)
+	case "sync":
+		if len(args) < 2 || len(args) > 3 {
+			return fmt.Errorf("usage: flynn-postgres-api task sync <resource> [on | off]")
+		}
+		return runSyncTask(strings.TrimSpace(args[1]), strings.TrimSpace(strings.Join(args[2:], "")))
 	case "promote", "unfollow":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: flynn-postgres-api task %s <resource> [--force]", args[0])
@@ -159,6 +164,9 @@ func runInfoTask(resource string) error {
 	}
 	if info.CutOff != "" {
 		fmt.Printf("cut_off\t%s\n", info.CutOff)
+	}
+	if info.Synchronous != "" {
+		fmt.Printf("synchronous\t%s\n", info.Synchronous)
 	}
 	for _, lost := range info.Failovers {
 		fmt.Printf("failover\t%s\n", lost)
@@ -257,6 +265,29 @@ func runInstanceActionTask(action, resource string, force bool) error {
 	if action == "promote" {
 		printMovedApps(raw)
 	}
+	return nil
+}
+
+// runSyncTask is pg:sync. Without a state it only asks.
+func runSyncTask(resource, state string) error {
+	body, err := json.Marshal(map[string]string{"state": state})
+	if err != nil {
+		return err
+	}
+	resp, err := pluginapi.Do(nil, http.MethodPost, pluginAPIBase()+"/databases/"+resource+"/sync", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("sync %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+	}
+	var said syncAnswer
+	if err := json.Unmarshal(raw, &said); err != nil {
+		return fmt.Errorf("sync decode: %w", err)
+	}
+	fmt.Printf("app\t%s\nsynchronous\t%s\n", said.App, said.Synchronous)
 	return nil
 }
 

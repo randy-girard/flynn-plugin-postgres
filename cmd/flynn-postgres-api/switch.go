@@ -669,7 +669,7 @@ func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 			if sw.kind != switchUpgrade {
 				deposed.LeaderID = sw.fol.ID
 			}
-			if !sw.readAt.IsZero() {
+			if _, complete, _ := h.syncComplete(sw.leader.App, sw.fol.App); !sw.readAt.IsZero() && !complete {
 				sw.lostAfter = postgres.LostAfter(sw.target, sw.readAt, volumeOfLast(slices.Concat(sw.down, sw.crashing)))
 			}
 			deposed.LostAfter = sw.lostAfter

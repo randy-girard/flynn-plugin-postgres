@@ -28,7 +28,7 @@ func killPrimary(rig *promoteRig, leader *postgres.Instance) {
 		scale[id] = 0
 	}
 	rig.ctl.mu.Unlock()
-	rig.node(key).up = false
+	rig.set(key, func(n *pgNode) { n.up = false })
 	rig.mu.Lock()
 	rig.ops = nil
 	rig.mu.Unlock()

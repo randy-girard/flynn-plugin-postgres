@@ -741,6 +741,9 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 		if err := h.refuseUnsaved(fol); err != nil {
 			return true, err.Error()
 		}
+		if why := h.syncLacks(fol); why != "" {
+			return true, why
+		}
 		return false, ""
 	}
 	if !all {

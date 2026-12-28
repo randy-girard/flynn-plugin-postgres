@@ -86,6 +86,8 @@ type promoteRig struct {
 	onRestart func(app string, rel *ct.Release)
 	records   *fakerecords.Records
 	discoverd *pluginkittest.Discoverd
+	// syncs, when it is there, is what the jobs do about synchronous replication.
+	syncs *syncJobs
 }
 
 // connect gives h the locks and records of the cluster. addr is its API job.
@@ -145,7 +147,9 @@ func (r *promoteRig) start(app string, rel *ct.Release) {
 		return
 	}
 	r.change(service, func(rec *postgres.InstanceRecord) {
+		was := *rec
 		*rec = postgres.InstanceRecord{Release: rel.ID, Role: role, Open: open, Closed: rec.Closed, NewTimeline: true}
+		r.syncs.start(app, rel, was, rec)
 	})
 	if open {
 		r.op("open %s", app)
@@ -210,11 +214,26 @@ func (r *promoteRig) at(connURL string) (app string, byName bool) {
 // receives is whether the standby app has a connection to its primary.
 func (r *promoteRig) receives(app string) bool {
 	rel, err := r.ctl.GetAppRelease(app)
-	if err != nil || r.node(app).severed {
+	if err != nil || r.look(app).severed {
 		return false
 	}
 	primary := r.ctl.serving(rel.Env["FLYNN_POSTGRES_LEADER"])
-	return primary != "" && r.node(primary).up
+	return primary != "" && r.look(primary).up
+}
+
+// look is a copy of the node app, and set changes it, while other goroutines use it.
+func (r *promoteRig) look(app string) pgNode {
+	n := r.node(app)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return *n
+}
+
+func (r *promoteRig) set(app string, change func(*pgNode)) {
+	n := r.node(app)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	change(n)
 }
 
 func (r *promoteRig) opsWith(prefix string) []string {
@@ -305,7 +324,9 @@ func (c *promoteCtl) addApp(name string, env map[string]string) {
 	if postgres.IsolatedInstanceApp(name) {
 		c.rig.node(name)
 		c.rig.change(name, func(rec *postgres.InstanceRecord) {
+			was := *rec
 			*rec = postgres.InstanceRecord{Release: rel.ID, Role: env["FLYNN_POSTGRES_ROLE"], Open: true, NewTimeline: true}
+			c.rig.syncs.start(name, rel, was, rec)
 		})
 	}
 }
