@@ -243,6 +243,9 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 			return nil, fmt.Errorf("promote refused: %w. Pass --force to promote without the proof that %s has every write", err, fol.App)
 		}
 		if !sw.stopped {
+			if err := h.refuseUnsaved(fol); err != nil {
+				return nil, fmt.Errorf("promote refused: follower %s: %w. Run it again then. Nothing was changed", fol.App, err)
+			}
 			sw.target, sw.haveTarget, err = h.followerCaughtUp(fol, leader, sw.ahead, opts.Force, manualCatchupTimeout)
 			if err != nil {
 				return nil, err
@@ -521,6 +524,9 @@ func (h *handler) unfollowFollower(id string) (*postgres.Instance, error) {
 		return nil, fmt.Errorf("unfollow refused: %w; nothing was changed", err)
 	} else if why != "" {
 		return nil, fmt.Errorf("unfollow refused: %s. Nothing was changed", why)
+	}
+	if err := h.refuseUnsaved(before); err != nil {
+		return nil, fmt.Errorf("unfollow refused: %s: %w. Run it again then. Nothing was changed", before.App, err)
 	}
 	next := *before
 	next.Role = postgres.RoleStandalone

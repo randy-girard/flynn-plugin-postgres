@@ -2,7 +2,11 @@ package postgres
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	discoverd "github.com/randy-girard/flynn/discoverd/client"
@@ -47,6 +51,9 @@ type InstanceRecord struct {
 	// Named says that this follower connects to its primary with its StandbyName. An older image
 	// has the default name, and removes this.
 	Named bool `json:"named,omitempty"`
+	// NewTimeline says that a promote of this instance goes on with the newest timeline that it has,
+	// and begins a new one (DATA-112). An older image removes this (TimelineSaved).
+	NewTimeline bool `json:"new_timeline,omitempty"`
 	// Yield is the release that has to stop and must not start, because a follower takes its
 	// place and the controller cannot stop its job. The API writes and removes it.
 	Yield string `json:"yield,omitempty"`
@@ -63,6 +70,24 @@ func (r InstanceRecord) IsClosed(release string) bool {
 // StandbyName is the application_name of the follower app at its primary. postgres cuts a longer
 // one there.
 func StandbyName(app string) string { return app[:min(len(app), 63)] }
+
+// TimelinesSQL asks a follower for the timeline that its data directory names, and for the newest
+// one of which it has WAL. The login of the app may ask that.
+const TimelinesSQL = `SELECT GREATEST(c.timeline_id, r.min_recovery_end_timeline), COALESCE((SELECT max(substr(name, 1, 8)) FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), '0') FROM pg_control_checkpoint() c, pg_control_recovery() r`
+
+// TimelineSaved reads the answer to TimelinesSQL. It is false for a while after a follower has
+// changed to a new timeline, until its next restartpoint or clean stop: when its processes are
+// killed then, and an image from before DATA-112 starts it as a primary, postgres takes the old
+// timeline, and all since the promote before is lost.
+func TimelineSaved(answer string) (bool, error) {
+	saved, newest, _ := strings.Cut(strings.TrimSpace(answer), "|")
+	has, err := strconv.ParseUint(saved, 10, 32)
+	wal, werr := strconv.ParseUint(newest, 16, 32)
+	if err := errors.Join(err, werr); err != nil {
+		return false, fmt.Errorf("read the timelines of a follower: %w", err)
+	}
+	return has >= wal, nil
+}
 
 // closedMax bounds Closed. An app has one switch at a time, so the job of an
 // older release is long gone.

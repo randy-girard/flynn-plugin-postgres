@@ -613,7 +613,7 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 	if behind, why := h.failoverTargetBehind(fol, end.wal); behind {
 		if down.firstNote(fol.ID, why) {
 			msg := "failover target not promotable"
-			if why != stillConnected { // A forced promote would make a second primary.
+			if why != stillConnected && why != unsavedTimeline { // A forced promote would make a second primary, or lose more.
 				msg += "; when the reason stays, run " + forcedPromote(fol) + " to promote it anyway"
 			}
 			h.logFailover(msg, "primary", leader.App, "target", fol.App, "reason", why)
@@ -685,6 +685,30 @@ func (h *handler) stoppedTarget(app, release string) (primaryEnd, bool) {
 
 const stillConnected = "still connected to the primary, so that can run"
 
+// unsavedTimeline is why nothing starts a follower as a primary for up to five minutes, the
+// checkpoint_timeout of its server.
+const unsavedTimeline = "its server has changed to a new timeline and has not saved that yet; on its older image a kill during the start as a primary would lose all since the last promote. It saves that within about 5 minutes"
+
+// refuseUnsaved is for a follower that is about to be started as a primary. --force does not help:
+// it is for writes that the follower never got.
+func (h *handler) refuseUnsaved(fol *postgres.Instance) error {
+	if h.records != nil {
+		if rec, _, err := h.records.Get(fol.App); err == nil && rec.NewTimeline {
+			return nil
+		}
+	}
+	out, err := runSQL(fol.MaintenanceURL(), postgres.TimelinesSQL)
+	if err != nil {
+		return fmt.Errorf("ask follower %s for its timeline: %w", fol.App, err)
+	}
+	if saved, err := postgres.TimelineSaved(out); err != nil {
+		return err
+	} else if !saved {
+		return errors.New(unsavedTimeline)
+	}
+	return nil
+}
+
 // failoverTargetBehind is checked before anything is stopped: with its
 // primary gone a follower receives nothing more, so one that has applied
 // all it received but is still short of target cannot catch up.
@@ -713,6 +737,9 @@ func (h *handler) failoverTargetBehind(fol *postgres.Instance, target int64) (bo
 			return true, "the controller does not tell whether it has data that its primary lacked"
 		} else if why != "" {
 			return true, "it has data that its primary lacked, so each of the two can lack writes of the other: " + why
+		}
+		if err := h.refuseUnsaved(fol); err != nil {
+			return true, err.Error()
 		}
 		return false, ""
 	}

@@ -84,7 +84,7 @@ func (i *instance) starting() error {
 		if i.role != "follower" { // A follower has no guard.
 			rec.Knows = rec.Followers
 		}
-		rec.CountsNames, rec.Named = true, named
+		rec.CountsNames, rec.Named, rec.NewTimeline = true, named, true
 		rec.Open = rec.Open && rec.Release == i.release
 		rec.Release, rec.Role = i.release, i.role
 		rec.Stopped, rec.WAL, rec.TLSOnly = false, 0, true // start.sh writes such a pg_hba.conf.

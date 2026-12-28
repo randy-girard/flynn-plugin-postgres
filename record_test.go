@@ -3,6 +3,7 @@ package postgres
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -147,5 +148,17 @@ func TestInstanceRecordKeepsTheLastClosedReleases(t *testing.T) {
 	}
 	if len(rec.Closed) != closedMax || !rec.IsClosed(strings.Repeat("r", closedMax+5)) || rec.IsClosed("") {
 		t.Fatalf("%v", rec.Closed)
+	}
+}
+
+func TestTimelineSaved(t *testing.T) {
+	for answer, want := range map[string]string{
+		"1|00000001\n": "true", "1|00000002\n": "false", "2|00000002\n": "true", "16|0000000F\n": "true", "10|00000010\n": "false",
+		"1|0": "true", "": "error", "1": "error", "x|1": "error", "|": "error",
+	} {
+		saved, err := TimelineSaved(answer)
+		if got := fmt.Sprint(saved); err != nil && want != "error" || err == nil && got != want {
+			t.Errorf("%q: %v, %v", answer, saved, err)
+		}
 	}
 }

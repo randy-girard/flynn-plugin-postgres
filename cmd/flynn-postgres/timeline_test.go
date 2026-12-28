@@ -372,11 +372,13 @@ func TestWhileStarting(t *testing.T) {
 		ready  time.Duration
 		err    error
 		works  bool
+		pauses bool // It works, but one cannot see that at each look.
 		gone   error
 		want   string
 		atMost time.Duration
 	}{
 		"it works for longer than the limit": {ready: 4 * replayIdle, works: true},
+		"it works with pauses":               {ready: 4 * replayIdle, pauses: true},
 		"it does nothing":                    {want: "has done nothing", atMost: 4 * replayIdle},
 		"it has ended":                       {works: true, gone: errors.New("it has ended"), want: "it has ended", atMost: replayIdle},
 		"another error":                      {err: errors.New("syntax error"), works: true, want: "syntax error", atMost: replayIdle},
@@ -390,6 +392,9 @@ func TestWhileStarting(t *testing.T) {
 		}, func() (string, error) {
 			if tc.works {
 				n++
+			}
+			if tc.pauses {
+				n = int(time.Since(start) / (replayIdle / 2))
 			}
 			return fmt.Sprint(n), tc.gone
 		})
@@ -697,6 +702,72 @@ func TestTimelinesBetweenOldAndNewImages(t *testing.T) {
 			tc.promote(t, h.g, "follower")
 			until(t, h.g, sqlRows, "after:10 again:10 first:100")
 			until(t, h.f, sqlTimeline, tc.timeline)
+		})
+	}
+}
+
+// An older image starts a promoted follower without recovery.signal. Then postgres takes the
+// timeline that is in its data directory. The API asks for that (postgres.TimelinesSQL).
+func TestAnOldImagePromotesWhenTheTimelineIsSaved(t *testing.T) {
+	for name, tc := range map[string]struct {
+		save, stop string
+		loses      bool
+	}{
+		"killed too early":            {stop: "immediate", loses: true},
+		"a clean stop":                {save: "clean stop", stop: "fast"},
+		"killed after a restartpoint": {save: "restartpoint", stop: "immediate"},
+		"killed after a clean stop":   {save: "restart", stop: "immediate"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHistory(t)
+			login, err := url.Parse(h.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			login.Host = h.g.Host()
+			saved := func() bool {
+				t.Helper()
+				out, err := exec.Command("psql", login.String(), "-XAtc", postgres.TimelinesSQL).CombinedOutput()
+				if err != nil {
+					t.Fatalf("the login of the app: %v: %s", err, out)
+				}
+				is, err := postgres.TimelineSaved(string(out))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return is
+			}
+			if !saved() {
+				t.Error("a follower that has changed nothing has not saved its timeline")
+			}
+			h.p.Stop("fast")
+			h.f.Stop("fast")
+			h.promote(h.f)
+			until(t, h.g, sqlReceiver, "streaming 2")
+			h.write(h.f, "acknowledged", 1000)
+			const want = "acknowledged:1000 first:100"
+			until(t, h.g, sqlRows, want)
+			if saved() {
+				t.Error("it has saved the new timeline at once")
+			}
+			switch tc.save {
+			case "restartpoint":
+				h.g.Admin("postgres", "CHECKPOINT")
+			case "restart":
+				h.g.Stop("fast")
+				beginOld(t, h.g, "follower")
+				until(t, h.g, "SELECT pg_is_in_recovery()", "t")
+			}
+			if got := saved(); tc.save != "clean stop" && got == tc.loses {
+				t.Errorf("saved: %v", got)
+			}
+			h.f.Stop("fast")
+			h.g.Stop(tc.stop)
+			beginOld(t, h.g, "primary")
+			until(t, h.g, sqlWritable, "t")
+			if got := h.g.Admin("postgres", sqlRows); (got != want) != tc.loses {
+				t.Errorf("it has %s", got)
+			}
 		})
 	}
 }

@@ -64,6 +64,8 @@ type pgNode struct {
 	// locks is its max_locks_per_transaction, 0 for the default of 64, and dataLocks what
 	// its data has as a primary.
 	locks, dataLocks int
+	// unsaved: its data directory still names the timeline before the one that it follows.
+	unsaved bool
 }
 
 // shutdownWAL is what a primary writes while it shuts down.
@@ -143,7 +145,7 @@ func (r *promoteRig) start(app string, rel *ct.Release) {
 		return
 	}
 	r.change(service, func(rec *postgres.InstanceRecord) {
-		*rec = postgres.InstanceRecord{Release: rel.ID, Role: role, Open: open, Closed: rec.Closed}
+		*rec = postgres.InstanceRecord{Release: rel.ID, Role: role, Open: open, Closed: rec.Closed, NewTimeline: true}
 	})
 	if open {
 		r.op("open %s", app)
@@ -303,7 +305,7 @@ func (c *promoteCtl) addApp(name string, env map[string]string) {
 	if postgres.IsolatedInstanceApp(name) {
 		c.rig.node(name)
 		c.rig.change(name, func(rec *postgres.InstanceRecord) {
-			*rec = postgres.InstanceRecord{Release: rel.ID, Role: env["FLYNN_POSTGRES_ROLE"], Open: true}
+			*rec = postgres.InstanceRecord{Release: rel.ID, Role: env["FLYNN_POSTGRES_ROLE"], Open: true, NewTimeline: true}
 		})
 	}
 }
@@ -763,6 +765,11 @@ func newPromoteRig(t *testing.T, autoFailover bool) (*promoteRig, *postgres.Inst
 				written, recovery = 0, 1
 			}
 			return fmt.Sprintf("id%s|%d|%d|%d|%d", n.system, recovery, replayed, written, 1000+n.starts), nil
+		case postgres.TimelinesSQL:
+			if n.unsaved {
+				return "1|00000002", nil
+			}
+			return "2|00000002", nil
 		case sqlMaxLocks:
 			return strconv.Itoa(max(n.locks, 64)), nil
 		case sqlReceivers:

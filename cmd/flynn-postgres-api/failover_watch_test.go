@@ -79,6 +79,8 @@ func stubPromotable(t *testing.T) {
 			return "0", nil
 		case sqlFollower:
 			return "1|1|0|10", nil
+		case postgres.TimelinesSQL:
+			return "1|00000001", nil
 		}
 		return "", nil
 	}

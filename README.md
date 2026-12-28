@@ -620,6 +620,15 @@ one has a part of that record too. The plugin asks all followers at the same tim
 at most. The comparison is stored with the switch, so another API process that finishes the
 promote has it too.
 
+A follower on an image from before this can follow a server that began a new timeline. But its
+data directory still names the old one until its server saves that, about 5 minutes later at the
+latest, or at its next clean stop. If its processes were killed before that, and it was then
+started as a primary, postgres would take the old timeline, and all since the last promote would
+be lost. So `pg:promote`, also with `--force`, `pg:unfollow` and a failover wait: a command says
+that nothing was changed and that you can run it again then, and a failover goes on by itself. The
+log says `has changed to a new timeline and has not saved that yet`. A follower on the current
+image has no such gap, so run `pg:maintenance` after an update of the plugin.
+
 The release of a follower that had more says so: `FLYNN_POSTGRES_HAD_MORE` has the position of
 the promoted follower and its own. The plugin does not restart it, no failover goes to it, and
 `pg:promote` refuses it without `--force`. After 10 minutes a new copy of the data replaces it,
