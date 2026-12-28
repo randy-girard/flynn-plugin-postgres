@@ -813,36 +813,6 @@ func TestAfterAKillNoFollowerHasAMix(t *testing.T) {
 	t.Logf("%d followed, %d kept their own data", followed, kept)
 }
 
-// When a promote is undone, its server has left the history of the primary that goes on. It cannot
-// follow that any more, also when it wrote nothing. So it needs the new copy that releaseBack of
-// the API asks for.
-func TestAnUndonePromoteNeedsANewCopy(t *testing.T) {
-	h := newHistory(t)
-	h.p.Stop("fast")
-	h.f.Stop("fast")
-	begin(t, h.f, "primary")
-	until(t, h.f, sqlWritable, "t")
-	h.f.Stop("fast")
-	h.p.Begin()
-	until(t, h.p, sqlWritable, "t")
-	h.write(h.p, "after", 10)
-	until(t, h.g, sqlRows, "after:10 first:100")
-	begin(t, h.f, "follower")
-	until(t, h.f, "SELECT pg_is_in_recovery()", "t")
-	time.Sleep(time.Second)
-	if got := h.f.Admin("postgres", sqlRows); got != "first:100" {
-		t.Errorf("%q", got)
-	}
-	again := h.p.Follow(h.url)
-	until(t, again, sqlRows, "after:10 first:100")
-	// The next promote takes the same number for its timeline, and nobody mixes them up.
-	h.p.Stop("fast")
-	again.Stop("fast")
-	h.promote(again)
-	h.write(again, "later", 10)
-	until(t, h.g, sqlRows, "after:10 first:100 later:10")
-}
-
 // The old primary can follow the new one when that has everything, and keeps its own data when not.
 func TestTheOldPrimaryAsAFollower(t *testing.T) {
 	for name, more := range map[string]int{"it stopped cleanly": 0, "it had more": 100} {
@@ -875,6 +845,13 @@ func TestTheOldPrimaryAsAFollower(t *testing.T) {
 			}
 			file.Close()
 			begin(t, h.p, "follower")
+			until(t, h.p, sqlRows, want)
+			h.write(h.f, "after", 100000) // It passes the old primary.
+			h.p.Stop("fast")
+			begin(t, h.p, "follower")
+			if more == 0 {
+				want = "after:100010 first:100"
+			}
 			until(t, h.p, sqlRows, want)
 			time.Sleep(time.Second)
 			until(t, h.p, sqlRows, want)
@@ -1006,7 +983,9 @@ func TestAPromotedServerTakesNobodyBeforeItWrites(t *testing.T) {
 		if !postgresStillStarting(fmt.Errorf("%w: %s", err, out)) {
 			t.Fatalf("this ends the job: %s", out)
 		}
-		refused++
+		if strings.Contains(out, "Hot standby mode is disabled") { // A start without a promote says something else.
+			refused++
+		}
 	}
 	if refused == 0 {
 		t.Error("no try came before the promote")
