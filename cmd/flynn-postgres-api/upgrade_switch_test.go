@@ -300,17 +300,42 @@ func TestUpgradeStopsThePrimaryOnItsRunningRelease(t *testing.T) {
 	}
 }
 
+const firstName = "postgresql-first-00001"
+
+// afterFailover is a leader that serves the name of a primary before it, and shop-a uses that.
+func (r *promoteRig) afterFailover(leader *postgres.Instance) {
+	leader.ServiceAlias = firstName
+	r.store.Refresh(leader)
+	r.ctl.releases[r.ctl.current[leader.App]].Env[postgres.EnvServiceAlias] = firstName
+	url := "postgres://u:p@leader." + firstName + ".discoverd:5432/db"
+	r.ctl.releases["rel-shop"].Env["DATABASE_URL"] = url
+	r.ctl.resources[0].Env["DATABASE_URL"] = url
+}
+
+// DATA-165: the apps moved to the name of the primary itself, which the next failover does not
+// hand on, and moved back after it.
+func (r *promoteRig) appStaysOnFirstName(name string) {
+	r.t.Helper()
+	for what, got := range map[string]string{"app": r.ctl.currentRelease(r.t, "shop-a").Env["DATABASE_URL"], "resource": r.ctl.resources[0].Env["DATABASE_URL"]} {
+		if !strings.Contains(got, "@leader."+firstName+".discoverd:") {
+			r.t.Errorf("%s: the %s is on %s", name, what, got)
+		}
+	}
+	if d := r.opsWith("deploy shop-a"); len(d) != 0 {
+		r.t.Errorf("%s: %v, but nothing changed for the app", name, d)
+	}
+}
+
 // S6: apps and followers dial the name of the primary before a failover.
 func TestUpgradeKeepsTheServiceAlias(t *testing.T) {
 	rig, leader := upgradeRig(t)
-	const alias = "postgresql-first-00001"
-	leader.ServiceAlias = alias
-	rig.store.Refresh(leader)
+	const alias = firstName
+	rig.afterFailover(leader)
 	_ = rig.store.SetReplicaPending(leader.ID, true)
-	rig.ctl.releases[rig.ctl.current[leader.App]].Env[postgres.EnvServiceAlias] = alias
 	if _, _, err := rig.runUpgrade(leader, rig.h.upgradeOptions(postgres.ModeLogical, "")); err != nil {
 		t.Fatal(err)
 	}
+	rig.appStaysOnFirstName("an upgrade")
 	if got := rig.ctl.currentRelease(t, leader.App).Env[postgres.EnvServiceAlias]; got != alias {
 		t.Fatalf("release alias %q", got)
 	}

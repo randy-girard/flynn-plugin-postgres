@@ -70,9 +70,7 @@ func (h *handler) movePassedOver(t *workTask, promoted *postgres.Instance) (move
 	if err != nil {
 		return nil, fmt.Errorf("list the retired primaries: %w", err)
 	}
-	// A later failover hands on only the name that promoted serves now.
-	to := *promoted
-	to.ServiceHost, to.ServiceAlias = promoted.StableServiceHost(), ""
+	to := byStableName(promoted)
 	names := placesOf(all).PassedOver(promoted.App)
 	var errs []error
 	for _, l := range all {
@@ -89,12 +87,20 @@ func (h *handler) movePassedOver(t *workTask, promoted *postgres.Instance) (move
 				t.leave() // It waits for deploys.
 			}
 			var done []postgres.Attachment
-			done, err = h.moveAttachedApps(t, &old, &to, promoted.StableService())
+			done, err = h.moveAttachedApps(t, &old, to, promoted.StableService())
 			moved = append(moved, done...)
 		}
 		errs = append(errs, err)
 	}
 	return moved, errors.Join(errs...)
+}
+
+// byStableName is a primary as its apps have to see it. A later failover hands on only the
+// name that it serves for others, not its own.
+func byStableName(primary *postgres.Instance) *postgres.Instance {
+	to := *primary
+	to.ServiceHost, to.ServiceAlias = primary.StableServiceHost(), ""
+	return &to
 }
 
 // appsStillOn is whether a resource of old or promoted, or an app that has one,

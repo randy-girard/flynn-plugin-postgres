@@ -143,7 +143,7 @@ func (h *handler) afterPromote() func(*postgres.PromoteResult) error {
 		if res.PreviousLeader != nil {
 			h.emitTopology(postgres.CodeDeposed, res.PreviousLeader, fromApp, toApp, "")
 		}
-		err := h.cutoverAttachedApps(res.PreviousLeader, res.Promoted)
+		err := h.cutoverAttachedApps(res.PreviousLeader, byStableName(res.Promoted))
 		if err != nil && h.log != nil {
 			h.log.Error("upgrade after-promote cutover", "app", res.Promoted.App, "err", err)
 		}

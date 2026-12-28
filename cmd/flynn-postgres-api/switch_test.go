@@ -306,6 +306,7 @@ func TestOtherProcessSettlesACrashedSwitch(t *testing.T) {
 				var do func() error
 				if kind == switchUpgrade {
 					rig, leader = upgradeRig(t)
+					rig.afterFailover(leader)
 				} else {
 					rig, leader, fol = newPromoteRig(t, kind == switchFailover)
 					rig.ctl.listApps = true
@@ -379,6 +380,9 @@ func TestOtherProcessSettlesACrashedSwitch(t *testing.T) {
 				}
 				if now, err := rig.ctl.GetApp(leader.App); err != nil || kind == switchUpgrade && rig.ctl.runningRelease(now.ID) == "" {
 					t.Errorf("%s: nobody runs as %s: %v", name, leader.App, err)
+				}
+				if kind == switchUpgrade {
+					rig.appStaysOnFirstName(name)
 				}
 				t.Logf("%s: %s -> primaries %v", name, state, got)
 			}

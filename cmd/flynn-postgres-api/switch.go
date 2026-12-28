@@ -1107,7 +1107,10 @@ func (h *handler) finishSwitch(s *pluginkit.Switch) error {
 			return err
 		}
 		h.store.Refresh(fol)
-		if err := h.cutoverAttachedApps(old, fol); err != nil || kind == switchUpgrade {
+		if kind == switchUpgrade {
+			return h.cutoverAttachedApps(old, byStableName(fol))
+		}
+		if err := h.cutoverAttachedApps(old, fol); err != nil {
 			return err
 		}
 		return h.afterDrop()(old)
