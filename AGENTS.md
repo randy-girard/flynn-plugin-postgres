@@ -28,6 +28,14 @@ promote or failover: a DELETE goes through `destroyResource`, which asks
 that names one of them: the controller would refuse that deletion later. The backups
 go last, after every instance. Every app that goes is marked
 by `deleteInstanceApps`, so that the other process does not use it.
+Synchronous replication (DATA-151, `pg:sync`, off by default) is an order of the API and a state of
+the instance, both in the `InstanceRecord` (`sync.go` in the root, in `cmd/flynn-postgres-api` and in
+`cmd/flynn-postgres`). Keep these rules: `synchronous_standby_names` names one follower, the one that a
+failover promotes, never `*` and never two; the state names it only after a commit that began after
+its connection was confirmed; no failover goes to another one (`syncLacks`). A primary that starts
+with the option on waits until the API names a follower. The plugin's own SQL runs with
+`synchronous_commit=local`, else a job that starts hangs while writes wait; a change that a user gets
+an OK for goes through `confirmed`.
 Tenant resource env never carries `FLYNN_POSTGRES_PRIMARY_URL`.
 No in-place resize: pg:upgrade follows, waits, then promotes.
 Every role change (upgrade, promote, failover, unfollow, restart on the image),

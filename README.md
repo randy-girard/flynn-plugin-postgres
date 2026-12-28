@@ -260,7 +260,8 @@ must have replayed one of these positions:
   more when it gets no answer. So a process that starts later has it too, for
   example after `plugin:update`, or when the host of the primary took both
   processes with it. A stored one does not count when another job of the primary
-  ran after it. Replication is asynchronous, so writes after that position can be
+  ran after it. Replication is asynchronous, unless you turn on
+  [synchronous replication](#synchronous-replication), so writes after that position can be
   lost: normally those of the last seconds, at most of the last 30. When the
   network of the host fails first and the host is lost later, apps on that host can
   still write, and the API processes do not see it. Those writes are lost too. They are
@@ -361,14 +362,14 @@ receives, and then the primary goes on. A failover gives up after about a minute
 watch tries again. A forced promote goes on after half a minute and says it. A primary that was
 stopped or that ended by itself is not waited for.
 
-**A cut can lose acknowledged writes.** Replication is asynchronous. What an app on the host that
+**A cut can lose acknowledged writes.** Replication is asynchronous by default. What an app on the host that
 is cut off writes in the up to 22 seconds before the stop was acknowledged to that app, and
 is only on the old primary. The failover needs only the position that the plugin read last,
 before the cut. It cannot know of the later writes, so it does not refuse: it promotes the
 follower without them, and nothing copies them later. The volume of the old primary keeps
 them. When nothing is promoted, for example because the network is back within a minute,
-nothing is lost. Only synchronous replication would rule the loss out, and the plugin does
-not have it.
+nothing is lost. Only [synchronous replication](#synchronous-replication) rules the loss out. It
+is off by default.
 
 After a failover that can have lost writes, the log of the instance (event P13) and `pg:info`, in
 the line `failover`, say what: `writes that <old primary> acknowledged after <time> (WAL position
@@ -470,6 +471,76 @@ brings the lists of both processes up to date every 5 seconds. Once a minute the
 lease holder also stops a retired primary that still has a job or a formation on
 any of its releases, so a host that comes back does not start it as a second
 primary.
+
+### Synchronous replication
+
+```text
+flynn pg:sync <resource> on
+flynn pg:sync <resource> off
+flynn pg:sync <resource>
+```
+
+It is an option of one database, and off by default. With `on` the primary says OK to a commit
+only when the follower that a failover promotes has it on its disk. So a failover, also after a cut
+of the network, loses no write that an app got an OK for. The third form shows the state, and so does
+the line `synchronous` of `pg:info`.
+
+What it costs:
+
+- Each commit takes at least one round trip to the other host, and a write to its disk. Many
+  connections that write at the same time share that, one connection does not.
+- **Writes pause while that follower is down or cut off.** They go on by themselves when it is
+  back. Reads go on all the time. `pg:info` says since when writes wait, and why. When the network
+  is cut without a word, it can take 15 seconds until it says so.
+- Writes also pause for the restart of the follower: `pg:maintenance`, a deploy of it, a drain of its
+  host.
+- **After a failover or a `pg:promote`, writes wait until the new primary has a follower with a whole
+  copy.** The option goes with the database, and the new primary has no follower at first. With
+  availability `system` the platform makes the next one by itself. With `manual`, add one:
+  `pg:follow <resource> --auto-failover`. The copy of a big database takes long: 100 GB at 100 MB per
+  second are about 17 minutes. When you would rather write without a second copy for that time,
+  turn the option off, and on again later.
+- A write that waits keeps its connection. The connections of an app can all be in use soon, and
+  then its reads fail too.
+
+`off` ends the wait at once, also when the follower is gone. The writes that waited get their OK.
+
+`on` needs a follower that a failover promotes: one made with `--auto-failover`, or the platform
+replica with availability `system`. It must run on another host and have caught up. Else the command
+says what is missing, and the option stays off. Both must have the current image, so run
+`pg:maintenance` first after an update of the plugin. Only that one follower confirms commits, by its
+name. Any other follower or client of the replication protocol never does. When the follower is
+replaced, the new one confirms as soon as it has its copy.
+
+The option stays through a restart, `pg:maintenance`, `pg:upgrade`, a promote and a failover. The
+plugin keeps it in the record of each instance in discoverd, and each primary keeps it in its data
+directory too, so a primary that cannot reach discoverd does not write without its follower.
+**Before you go back to an older version of the plugin, turn it off:** the older one does not know the
+option and cannot turn it off. A database whose own release goes back to an older image runs without
+it: commits do not wait there.
+
+What an app must know:
+
+- **A statement that is cancelled while it waits is not undone.** Postgres says OK then, with the
+  warning `canceling wait for synchronous replication due to user request`. The row is on the primary,
+  and maybe not on the follower. This comes from Ctrl-C in `psql` and from drivers that cancel a query
+  at their own timeout. An app that must be sure treats this warning as "not known".
+- `statement_timeout` does not end the wait.
+- When the connection breaks during the wait, or the primary stops, the client gets an error and no
+  OK. The row can be there later all the same, as with each commit whose answer was lost.
+- Other connections see a row only after its commit was confirmed.
+- A session can opt out with `SET synchronous_commit = local`. Its writes do not wait, and a failover
+  can lose them.
+
+The plugin's own changes must not hang while writes wait, so they use `synchronous_commit = local`:
+the rights and extensions that each start sets again, and roles and passwords. Creating
+a database, creating or dropping a user, and a restore are refused while writes wait. Else the
+plugin waits up to 10 seconds until the follower has the change, and gives an error when it has not. Backups
+read only and do not wait. The rows that `pg:restore` writes wait as those of an app do.
+
+A failover goes only to the follower that had every confirmed commit. While that is not sure, for
+example because the option was turned on but no follower had caught up yet, nothing is promoted by
+itself. `pg:promote --force` still works, and says what can be missing.
 
 ### Destroy after a promote or an upgrade
 
