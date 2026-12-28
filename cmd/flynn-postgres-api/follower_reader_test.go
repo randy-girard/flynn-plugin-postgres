@@ -41,6 +41,12 @@ func recordReaderSQL(t *testing.T, readers ...string) *readerSQL {
 			}
 		}
 		switch {
+		case query == sqlFollower: // It is connected, and has everything.
+			return "1|71|0|0", nil
+		case query == sqlReplayBytes:
+			return "1|0", nil
+		case query == sqlWalBytes:
+			return "0", nil
 		case query == followerReadersSQL:
 			return strings.Join(readers, "\n") + "\n", nil
 		case strings.Contains(query, "FROM pg_database"):

@@ -24,6 +24,8 @@ const loginLaterMeta = "flynn-postgres-login-later"
 var (
 	// loginLockWait is how long a grant waits for a lock.
 	loginLockWait = 5 * time.Second
+	// loginReplayWait is how long the watch waits until a follower has replayed its login.
+	loginReplayWait = 5 * time.Second
 	// errLoginLater is the answer when a client of the app holds up the login of a follower. Its data
 	// need nothing of that.
 	errLoginLater = errors.New("another client has the locks or the connections that the login needs")
@@ -67,7 +69,15 @@ func (h *handler) finishLogins(apps []*ct.App) {
 		if leader == nil {
 			continue
 		}
-		if err := createFollowerReaderOnce(leader, fol); err != nil {
+		if leader != fol && !h.followerStreaming(fol) {
+			continue // Nobody can use the login before.
+		}
+		err := createFollowerReaderOnce(leader, fol)
+		if err == nil && leader != fol && !hasReplayed(fol, leader) {
+			// When the primary is lost now, this is all that tells what the follower lacks.
+			err = errors.New("the follower has not got it yet")
+		}
+		if err != nil {
 			h.logFailover("the login of a follower is not complete yet; the plugin tries again", "instance", fol.App, "primary", leader.App, "err", err)
 			continue
 		}
@@ -77,6 +87,18 @@ func (h *handler) finishLogins(apps []*ct.App) {
 		}
 		h.logFailover("the login of a follower is complete", "instance", fol.App, "primary", leader.App)
 	}
+}
+
+// hasReplayed waits until fol has replayed what leader has written up to now.
+func hasReplayed(fol, leader *postgres.Instance) bool {
+	want, ok := readPrimaryWAL(leader.MaintenanceURL())
+	for deadline := time.Now().Add(loginReplayWait); ok; time.Sleep(manualPoll) {
+		if recovering, replayed, answers := readReplicaRecovery(fol.MaintenanceURL()); answers && recovering && replayed >= want {
+			return true
+		}
+		ok = time.Now().Before(deadline)
+	}
+	return false
 }
 
 // noteLogin writes loginLaterMeta.

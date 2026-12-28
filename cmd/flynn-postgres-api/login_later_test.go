@@ -9,11 +9,13 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
+	"github.com/randy-girard/flynn-plugin-postgres/internal/pgtest"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/pluginkit/pluginkittest"
 )
@@ -95,7 +97,14 @@ func TestAFollowerComesWhileAStatementOfATenantWaits(t *testing.T) {
 			timeout, lock, retry := sqlTimeout, loginLockWait, followerReaderRetryTimeout
 			sqlTimeout, loginLockWait, followerReaderRetryTimeout = 5*time.Second, 500*time.Millisecond, 3*time.Second
 			t.Cleanup(func() { sqlTimeout, loginLockWait, followerReaderRetryTimeout = timeout, lock, retry })
-			run := onServer(t, func(string) string { return app })
+			var onFollower atomic.Value
+			onFollower.Store("")
+			run := onServer(t, func(host string) string {
+				if to := onFollower.Load().(string); to != "" && !strings.Contains(host, "lead-11111") {
+					return to
+				}
+				return app
+			})
 			h, leader, fol := newLaterRig(t)
 			if err := createUserOnInstance(leader, "clerk", "secretsecret", "db_a"); err != nil {
 				t.Fatal(err)
@@ -150,6 +159,7 @@ func TestAFollowerComesWhileAStatementOfATenantWaits(t *testing.T) {
 			}
 			name := postgres.StandbyName(fol.App)
 			f := p.Follow(app, "-c cluster_name="+name) // What its job does.
+			onFollower.Store(strings.Replace(app, p.Host(), f.Host(), 1))
 			confirmedBy(name)
 			for range tc.times {
 				if err := <-ended; err != nil {
@@ -275,6 +285,72 @@ func TestAPrimaryAnswersWhileItTakesNoConnection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The primary can be lost right after it has made the login. The follower that is promoted then lacks
+// it, and only the mark tells that.
+func TestALoginIsCompleteWhenTheFollowerHasIt(t *testing.T) {
+	p := startServer(t)
+	app := p.Resource("a")
+	p.Admin("db_a", "GRANT ALL ON SCHEMA public TO app_a", "CREATE TABLE orders (id int)", "ALTER TABLE orders OWNER TO app_a", "INSERT INTO orders VALUES (1)")
+	wait := loginReplayWait
+	loginReplayWait = 300 * time.Millisecond
+	t.Cleanup(func() { loginReplayWait = wait })
+	h, _, fol := newLaterRig(t)
+	f := p.Follow(app)
+	onFollower := strings.Replace(app, p.Host(), f.Host(), 1)
+	run := onServer(t, func(host string) string {
+		if strings.Contains(host, fol.App) {
+			return onFollower
+		}
+		return app
+	})
+	if err := h.startInstance(fol); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.setAppMeta(fol.App, loginLaterMeta, "true"); err != nil {
+		t.Fatal(err)
+	}
+	may := func(s *pgtest.Server) string {
+		return s.Admin("db_a", "SELECT has_table_privilege(rolname, 'orders', 'SELECT') FROM pg_roles WHERE rolname = '"+fol.ReaderUser+"'")
+	}
+	eventually(t, "fixture: the follower has not the login", func() bool { return may(f) == "t" })
+	p.Admin("db_a", "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "+fol.ReaderUser)
+	eventually(t, "fixture: the follower has the grants", func() bool { return may(f) == "f" })
+
+	f.Stop("fast")
+	h.finishLogins(listedApps(h))
+	if !loginWaits(t, h, fol.App) {
+		t.Error("the login is complete, and the follower is away")
+	}
+	if may(p) == "t" {
+		t.Error("the primary is asked again and again for a follower that is away")
+	}
+	f.BeginAndWait("")
+	eventually(t, "fixture: it does not follow", func() bool { return h.followerStreaming(fol) })
+	f.Admin("postgres", "SELECT pg_wal_replay_pause()")
+	h.finishLogins(listedApps(h))
+	if may(p) != "t" || may(f) != "f" {
+		t.Fatalf("fixture: the primary has it: %s, the follower: %s", may(p), may(f))
+	}
+	if !loginWaits(t, h, fol.App) {
+		t.Error("the login is complete, and the follower has not replayed it")
+	}
+
+	p.Stop("immediate") // The host is lost, and the follower has not the grants.
+	f.Admin("postgres", "SELECT pg_wal_replay_resume()")
+	eventually(t, "the follower has not the login", func() bool { return may(f) == "t" })
+	f.Admin("postgres", "SELECT pg_promote()")
+	f.Admin("db_a", "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "+fol.ReaderUser)
+	h.store.Refresh(&postgres.Instance{ID: fol.ID, App: fol.App, Role: postgres.RolePrimary, AppUser: "app_a", AppPassword: "secret", Databases: fol.Databases, ServiceHost: fol.ServiceHost, ReaderUser: fol.ReaderUser, ReaderPassword: fol.ReaderPassword})
+	h.finishLogins(listedApps(h))
+	if loginWaits(t, h, fol.App) {
+		t.Error("nobody completes the login after the promote")
+	}
+	read := fmt.Sprintf("postgres://%s:%s@%s/db_a?sslmode=disable", fol.ReaderUser, fol.ReaderPassword, f.Host())
+	if out, err := run(read, "SELECT count(*) FROM orders"); err != nil || strings.TrimSpace(out) != "1" {
+		t.Errorf("its login reads %q: %v", out, err)
 	}
 }
 
