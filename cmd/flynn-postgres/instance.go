@@ -193,6 +193,9 @@ func (i *instance) open() error {
 		rec.Open = true
 		return nil
 	})
+	if err == nil {
+		promoted(dataDir)
+	}
 	return err
 }
 

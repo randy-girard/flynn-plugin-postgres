@@ -142,6 +142,7 @@ func (h *history) promote(s *pgtest.Server) {
 	h.t.Helper()
 	begin(h.t, s, "primary")
 	until(h.t, s, sqlWritable, "t")
+	promoted(s.Dir())
 	h.take(s)
 }
 
@@ -689,6 +690,7 @@ func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
 		}, false},
 		"when it is open": {func(t *testing.T, s *pgtest.Server) {
 			until(t, s, sqlWritable, "t")
+			promoted(s.Dir())
 		}, false},
 	} {
 		for image, next := range map[string]func(*testing.T, *pgtest.Server, string){"new": begin, "old": beginOld} {
@@ -710,8 +712,9 @@ func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
 				next(t, h.f, "primary")
 				until(t, h.f, sqlWritable, "t")
 				h.take(h.f)
-				if image == "new" && name != "in the last checkpoint" {
-					until(t, h.f, sqlTimeline, "2")
+				if image == "new" {
+					// A try that was killed in the last checkpoint can have made its timeline already.
+					until(t, h.f, "SELECT timeline_id > 1 FROM pg_control_checkpoint()", "t")
 				}
 				h.write(h.f, "after", 10)
 				const want = "after:10 first:100 more:600000"
@@ -719,8 +722,38 @@ func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
 					t.Fatalf("%q", got)
 				}
 				until(t, h.g, sqlRows, want)
+				if image == "old" { // It left the mark of the promote, so the next new one promotes again.
+					h.f.Stop("immediate")
+					h.promote(h.f)
+					h.write(h.f, "again", 10)
+					until(t, h.g, sqlRows, "after:10 again:10 first:100 more:600000")
+				}
 			})
 		}
+	}
+}
+
+// The mark of a promote goes when clients can find the server, and not before.
+func TestTheMarkOfAPromote(t *testing.T) {
+	old := dataDir
+	defer func() { dataDir = old }()
+	dataDir = t.TempDir()
+	mark := filepath.Join(dataDir, promotesFile)
+	if err := os.WriteFile(mark, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	i, _, records := testInstance(t, syscall.SIGINT, cleanControlData)
+	if err := i.open(); err == nil || !exists(mark) {
+		t.Errorf("a job that has not started opens: %v, and its mark is there: %v", err, exists(mark))
+	}
+	if err := i.starting(); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.open(); err != nil || exists(mark) || !mustRecord(t, records).Open {
+		t.Errorf("%v, the mark is there: %v", err, exists(mark))
+	}
+	if err := i.open(); err != nil {
+		t.Errorf("without a mark: %v", err)
 	}
 }
 
@@ -1074,25 +1107,27 @@ func TestLeftHistoryInTheWAL(t *testing.T) {
 
 // The files of the role, without a server. A start that was killed between them goes on.
 func TestTheSignalFilesOfARole(t *testing.T) {
+	file := map[string]string{"standby": "standby.signal", "recovery": "recovery.signal", "promotes": promotesFile}
 	for name, tc := range map[string]struct{ role, before, want string }{
-		"a promote":                       {"primary", "standby", "recovery"},
-		"a promote that was killed":       {"primary", "recovery", "recovery"},
-		"both":                            {"primary", "standby recovery", "recovery"},
+		"a promote":                       {"primary", "standby", "recovery promotes"},
+		"a promote that was killed":       {"primary", "recovery promotes", "recovery promotes"},
+		"both":                            {"primary", "standby recovery", "recovery promotes"},
+		"a promote that postgres ended":   {"primary", "promotes", "recovery promotes"},
 		"a primary":                       {"primary", "", ""},
 		"a follower":                      {"follower", "standby", "standby"},
-		"an undone promote":               {"follower", "recovery", "standby"},
+		"an undone promote":               {"follower", "recovery promotes", "standby"},
 		"a primary that becomes follower": {"follower", "", "standby"},
 	} {
 		dir := t.TempDir()
 		for _, f := range strings.Fields(tc.before) {
-			if err := os.WriteFile(filepath.Join(dir, f+".signal"), nil, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, file[f]), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
 		signals(t, tc.role, dir)
 		var got []string
-		for _, f := range []string{"standby", "recovery"} {
-			if _, err := os.Stat(filepath.Join(dir, f+".signal")); err == nil {
+		for _, f := range []string{"standby", "recovery", "promotes"} {
+			if exists(filepath.Join(dir, file[f])) {
 				got = append(got, f)
 			}
 		}
@@ -1103,7 +1138,7 @@ func TestTheSignalFilesOfARole(t *testing.T) {
 		dataDir = dir
 		args := strings.Join((&instance{service: "pg", role: tc.role, before: postgres.InstanceRecord{}, controlData: func() (string, error) { return "", nil }}).args(), " ")
 		dataDir = old
-		if promotes := strings.Contains(args, "-c restore_command=false -c hot_standby=off"); promotes != (tc.want == "recovery") {
+		if promotes := strings.Contains(args, "-c restore_command=false -c hot_standby=off"); promotes != strings.Contains(tc.want, "recovery") {
 			t.Errorf("%s: postgres gets %q", name, args)
 		}
 	}

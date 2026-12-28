@@ -116,7 +116,7 @@ func startToWrite(bin string) error {
 		return fmt.Errorf("start postgres: %w", err)
 	}
 	seen, away, appears := false, 0, time.Now().Add(15*time.Second)
-	return whileStarting(func() error {
+	if err := whileStarting(func() error {
 		_, port, socket, address := postmasterFile(dataDir)
 		if port == "" {
 			return errors.New("the database system is starting up")
@@ -140,7 +140,11 @@ func startToWrite(bin string) error {
 			return "", errors.New("postgres ended during its start")
 		}
 		return startWork(dataDir), nil
-	})
+	}); err != nil {
+		return err
+	}
+	promoted(dataDir)
+	return nil
 }
 
 func asPostgres(name string, args ...string) *exec.Cmd {

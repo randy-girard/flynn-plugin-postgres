@@ -285,16 +285,19 @@ if [[ "${role}" == "deposed" ]]; then
 fi
 
 # role_signals makes the files in the data directory $2 that say how postgres starts in the role
-# $1. A follower that is promoted begins a new timeline: postgres takes recovery.signal away when
-# it has done that, so a job that was killed before goes on with the promote, and a later start is
-# one of a primary (DATA-112). An older image removes both files, and stays on the timeline.
+# $1. A follower that is promoted begins a new timeline (DATA-112). A job that is killed before its
+# server takes writes goes on with that: postgres takes recovery.signal away a little too early, so
+# .flynn-promotes stays until flynn-postgres removes it. A later start is one of a primary. An older
+# image removes both signals, and stays on the timeline.
 role_signals() {
-  if [[ "$1" == "primary" && -f "$2/standby.signal" ]]; then
-    mv -f "$2/standby.signal" "$2/recovery.signal"
+  if [[ "$1" == "primary" && ( -f "$2/standby.signal" || -f "$2/.flynn-promotes" ) ]]; then
+    touch "$2/.flynn-promotes" "$2/recovery.signal"
+    chown postgres:postgres "$2/recovery.signal"
+    rm -f "$2/standby.signal"
   elif [[ "$1" == "follower" ]]; then
     touch "$2/standby.signal"
     chown postgres:postgres "$2/standby.signal"
-    rm -f "$2/recovery.signal"
+    rm -f "$2/recovery.signal" "$2/.flynn-promotes"
   fi
 }
 role_signals "${role}" /data

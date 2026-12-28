@@ -173,7 +173,8 @@ a primary; the release alone does not change the running process:
 3. Restart the follower's job with role `primary`. `start.sh` turns
    `standby.signal` into `recovery.signal`, so PostgreSQL replays all that the
    follower has received and begins a new timeline. It takes no client before
-   that. A job that is killed in between goes on with it at its next start. The
+   that. A job that is killed in between goes on with it at its next start: the
+   file `.flynn-promotes` stays until the server takes writes. The
    instance itself checks that it accepts a write (a temp table dropped at
    commit, never a tenant table), records that, and only then registers with
    discoverd. The plugin waits up to 5 minutes for the record. Tenants that use

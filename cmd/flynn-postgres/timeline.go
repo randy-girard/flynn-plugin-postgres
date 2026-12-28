@@ -147,3 +147,16 @@ func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+// promotesFile is there from the start of a promote until its server takes writes. postgres takes
+// recovery.signal away before its last checkpoint, so start.sh cannot go by that alone: after a kill
+// in between the server would stay on the old timeline.
+const promotesFile = ".flynn-promotes"
+
+// promoted says that the server in dir takes writes. When the file stays, the next start begins one
+// more timeline, which loses nothing.
+func promoted(dir string) {
+	if err := os.Remove(filepath.Join(dir, promotesFile)); err != nil && !os.IsNotExist(err) {
+		fmt.Println("the end of the promote is not noted:", err)
+	}
+}
