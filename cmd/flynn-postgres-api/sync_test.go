@@ -1261,6 +1261,29 @@ func TestARecordWithoutAStateDoesNotTurnTheOptionOff(t *testing.T) {
 	}
 }
 
+// Another API process can have the lease in between, and see the state come back.
+func TestAStateThatIsAwayTwiceForAMoment(t *testing.T) {
+	var u unsaidSync
+	start := time.Now()
+	for _, tc := range []struct {
+		after  time.Duration
+		unsaid bool
+		older  bool
+	}{
+		{after: 0, unsaid: true},
+		{after: time.Hour, unsaid: true}, // the second time
+		{after: time.Hour + olderImageAfter - 1, unsaid: true},
+		{after: time.Hour + olderImageAfter, unsaid: true, older: true},
+		{after: 2 * time.Hour, unsaid: true},
+		{after: 2*time.Hour + olderImageAfter/2, unsaid: false},
+		{after: 2*time.Hour + olderImageAfter, unsaid: true},
+	} {
+		if got := u.older("postgresql-pine-10000", tc.unsaid, start.Add(tc.after)); got != tc.older {
+			t.Errorf("after %s: older %v", tc.after, got)
+		}
+	}
+}
+
 // While a broken follower is replaced the primary has two that a failover can promote.
 func TestTheReplacementConfirmsWhenTheOldFollowerIsDead(t *testing.T) {
 	rig, leader, old := newSyncRig(t)

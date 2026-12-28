@@ -449,25 +449,31 @@ func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.I
 // unsaidSync is since when the record of a primary that runs says nothing about the option.
 type unsaidSync struct {
 	mu    sync.Mutex
-	since map[string]time.Time
+	looks map[string]unsaidLook
 }
 
+type unsaidLook struct{ since, seen time.Time }
+
 // older tells whether the image of app is from before the option. An API from before it takes the
-// state out of a record that it writes too, and then the job puts it back.
+// state out of a record that it writes too, and then the job puts it back. After lookGap it starts
+// anew: another process had the lease, and can have seen the state.
 func (u *unsaidSync) older(app string, unsaid bool, now time.Time) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if !unsaid {
-		delete(u.since, app)
+		delete(u.looks, app)
 		return false
 	}
-	if u.since == nil {
-		u.since = map[string]time.Time{}
+	if u.looks == nil {
+		u.looks = map[string]unsaidLook{}
 	}
-	if _, seen := u.since[app]; !seen {
-		u.since[app] = now
+	look := u.looks[app]
+	if now.Sub(look.seen) > lookGap { // Also the first time.
+		look.since = now
 	}
-	return now.Sub(u.since[app]) >= olderImageAfter
+	look.seen = now
+	u.looks[app] = look
+	return now.Sub(look.since) >= olderImageAfter
 }
 
 // syncState is the line of pg:info about app, a primary with this record. It is empty for an
