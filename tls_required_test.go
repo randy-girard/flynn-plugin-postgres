@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -190,5 +191,25 @@ func TestCertificateIsHandedOnWhileItIsGoodForAYear(t *testing.T) {
 	}
 	if BundleOf(env, "pg-y", time.Now()) != nil || BundleOf(nil, "pg-x", time.Now()) != nil {
 		t.Error("handed on for another name, or without one")
+	}
+}
+
+// A router that ends TLS itself talks to postgres without TLS, which postgres refuses. libpq
+// cannot use such a route anyway: it asks postgres for TLS first. "off" suggests a connection
+// without TLS, and there is none.
+func TestExposeOnlyPassesTLSThrough(t *testing.T) {
+	var m struct {
+		Addon struct {
+			Expose struct {
+				Modes   []string `json:"tls_modes"`
+				Default string   `json:"default_tls"`
+			}
+		}
+	}
+	if err := json.Unmarshal(mustRead(t, "flynn-plugin.json"), &m); err != nil {
+		t.Fatal(err)
+	}
+	if e := m.Addon.Expose; e.Default != "passthrough" || len(e.Modes) != 1 || e.Modes[0] != "passthrough" {
+		t.Fatalf("%+v", e)
 	}
 }

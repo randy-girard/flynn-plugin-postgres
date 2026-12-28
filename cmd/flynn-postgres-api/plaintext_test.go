@@ -67,7 +67,7 @@ func TestMaintenanceAndUpgradeWarnAboutClientsWithoutTLS(t *testing.T) {
 	const clients = "app_a from 10.1.2.3"
 	warns := func(what, said, app string, want bool) {
 		t.Helper()
-		if got := strings.Contains(said, app+" refuses clients without TLS (sslmode=disable) after this. Connected without TLS now: "+clients+". Give them sslmode=require"); got != want {
+		if got := strings.Contains(said, app+" refuses clients without TLS (sslmode=disable) after this. Connected without TLS now: "+clients+". They need TLS, for most drivers sslmode=require"); got != want {
 			t.Errorf("%s: warns %v, want %v: %s", what, got, want, said)
 		}
 	}
@@ -150,7 +150,7 @@ func TestPlaintextClientsOnARealServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return out
+		return strings.TrimSpace(out)
 	}
 	if got := ask("sslmode=require&application_name=me"); got != "" {
 		t.Errorf("a client with TLS: %q", got)

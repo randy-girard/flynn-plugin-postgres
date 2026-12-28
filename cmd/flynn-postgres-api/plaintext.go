@@ -64,7 +64,7 @@ func (h *handler) tlsNotice(inst *postgres.Instance) string {
 	case len(clients) == 0:
 		return said + "None is connected now"
 	default:
-		return said + "Connected without TLS now: " + strings.Join(clients, ", ") + ". Give them sslmode=require"
+		return said + "Connected without TLS now: " + strings.Join(clients, ", ") + ". They need TLS, for most drivers sslmode=require"
 	}
 }
 
@@ -73,7 +73,7 @@ func (h *handler) tlsHTML(inst *postgres.Instance) string {
 	if only, _ := h.tlsOnly(inst.App); only {
 		return `<p>TLS: required. The attachment URLs use <code>sslmode=require</code>, and the server refuses a client that asks for a connection without TLS.</p>`
 	}
-	return `<p>TLS: on, and required after the next <code>pg:maintenance</code>. Until then the server also accepts a client that asks for a connection without TLS. <code>pg:info ` + html.EscapeString(inst.App) + `</code> names those that are connected now. Give them <code>sslmode=require</code>, as the attachment URLs have it.</p>`
+	return `<p>TLS: on, and required after the next <code>pg:maintenance</code>. Until then the server also accepts a client that asks for a connection without TLS. <code>pg:info ` + html.EscapeString(inst.App) + `</code> names those that are connected now. They need TLS, as the attachment URLs have it with <code>sslmode=require</code>.</p>`
 }
 
 // tlsCard is "required" when every instance refuses clients without TLS.

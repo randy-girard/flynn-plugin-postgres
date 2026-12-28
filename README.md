@@ -751,17 +751,61 @@ certificate for `leader.<instance>.discoverd` (and `<instance>.discoverd`,
 `flynn-postgres install-tls /data` on every start, so a follower replaces the
 files its `pg_basebackup` copied from the primary. The CA key is not kept.
 
+An instance takes connections from other hosts only with TLS. `start.sh` writes the
+whole `pg_hba.conf` at every start, with `hostssl` rules for clients and for
+replication. Only the unix socket and the loopback address inside the job work without
+TLS. A client that asks for a connection without it gets
+`no pg_hba.conf entry for host "…", user "…", database "…", no encryption`. It does not
+matter whether it connects from an app or through an exposed route
+(`addons:expose` offers only `--tls-mode passthrough`).
+
 The plugin's own connections (dashboard queries, dump and restore, metrics,
 scheduled backups, and the replica checks behind failover) use
 `sslmode=verify-full` with that instance's CA as `sslrootcert`, so the server
 must present a certificate from that CA that names the dialed host. Tenant
-`DATABASE_URL` values keep `sslmode=require`. An instance whose release has no
-`POSTGRES_TLS_CA_CERT` (created before this change) keeps its self-signed
-certificate and is reached with `sslmode=require`; `pg:maintenance` replaces
-it with an instance that has a CA. Whether a CA exists is read from the
-controller release, never from the network. When a replacement adopts the
-original instance name, the plugin issues a new CA and certificate for that
-name.
+`DATABASE_URL` values keep `sslmode=require`: the app has no CA to check with. An
+instance whose release has no `POSTGRES_TLS_CA_CERT` (created before this change) keeps
+its self-signed certificate and is reached with `sslmode=require`; `pg:maintenance`
+replaces it with an instance that has a CA. Whether a CA exists is read from the
+controller release, never from the network.
+
+A follower gets the CA of its primary in its release (`FLYNN_POSTGRES_PRIMARY_CA_CERT`, and
+in `FLYNN_POSTGRES_PRIMARY_CA_OF` whose CA it is). Its base backup and its WAL stream use
+`sslmode=verify-ca` with it. They do not check the name: after a failover the new primary
+also answers to the name of the old one, and no other server has a certificate from this CA.
+`FLYNN_POSTGRES_PRIMARY_URL` has `sslmode=require`, which an older image also understands.
+Without a CA for its current primary a follower uses that, never less.
+
+An upgrade gives the certificate of the old primary to the new one, because the followers
+verify it until each has its new copy. A certificate that ends within a year is replaced.
+
+#### Clients without TLS
+
+An instance starts to refuse clients without TLS when it first starts on an image that has
+these rules. That is at its next `pg:maintenance` or `pg:upgrade`, or earlier when a
+follower that is on such an image already is promoted. An update of the plugin alone
+changes nothing for a running instance.
+
+`flynn pg:info` says `tls required` or `tls not required until pg:maintenance`. In the
+second case it also names the clients that are connected without TLS at that moment, with
+login, address and application name. `pg:maintenance` and `pg:upgrade` name them too when they
+start. They do not wait for you to change them. A client that is not connected just then is
+not in the list.
+
+URLs from the plugin have `sslmode=require` and need no change. What breaks:
+
+- a URL that you wrote yourself with `sslmode=disable`,
+- a driver that uses no TLS unless you ask for it, when its URL has no `sslmode`: `pg` and
+  `postgres` for Node.js. libpq (`psql`, psycopg, `pg` for Ruby) and asyncpg use TLS without being
+  asked,
+- a route from before with `--tls-mode terminate`. The router then talks to Postgres without TLS.
+  Remove it with `addons:unexpose` and make it again.
+
+Put `sslmode=require` in the URL, or turn TLS on in the options of the driver. Do this before
+the maintenance: it works with the old image too. `pg` for Node.js also checks the
+certificate when it sees `sslmode=require`, and the app does not have the CA. Add
+`uselibpqcompat=true` to that URL, or set `ssl: { rejectUnauthorized: false }`. Both encrypt
+without a check of the server.
 
 Those connections never put the instance password on a command line. Every
 `psql`, `pg_dump` and `pg_restore` the plugin API runs gets the URL without
@@ -967,6 +1011,9 @@ of starting the API server.
 Run maintenance after every plugin update, also when the engine version stays
 the same. `plugin:update` does not touch running instances, and fixes in the
 code around the engine come with the image.
+
+Where `flynn pg:info` says `tls not required until pg:maintenance`, the instance refuses clients
+without TLS after it. See [Clients without TLS](#clients-without-tls) first.
 
 Images of plugin releases up to v20261126.0.0 put the URL of the primary, with
 its password, in the arguments of `pg_basebackup` while a new follower copies.

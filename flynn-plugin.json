@@ -498,9 +498,7 @@
     "expose": {
       "protocol": "tcp",
       "tls_modes": [
-        "off",
-        "passthrough",
-        "terminate"
+        "passthrough"
       ],
       "default_tls": "passthrough",
       "hostname": "SERVICE.CLUSTERDOMAIN"
