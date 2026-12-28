@@ -125,8 +125,9 @@ if [[ -n "${primary_url}" ]]; then
   primary_url="$(primary_tls "${primary_url}")"
 fi
 # A follower that had started as a primary, before its promotion was undone, has
-# WAL that its primary does not have, on the same timeline. Replication would go
-# on over it with wrong data. The API then asks for a new copy, once per value.
+# WAL that its primary does not have. On a timeline of its own it cannot follow any
+# more. One of an image that keeps the timeline would go on over it with wrong data.
+# The API then asks for a new copy, once per value.
 # The old files stay until the primary answers with the same database.
 reseed="${FLYNN_POSTGRES_RESEED:-}"
 if [[ "${FLYNN_POSTGRES_ROLE:-}" != "follower" || -z "${primary_url}" ]]; then
@@ -271,10 +272,10 @@ fi
 grep -q "^pg_stat_statements.track" "${conf}" || echo "pg_stat_statements.track = none" >> "${conf}"
 grep -q "^timescaledb.max_background_workers" "${conf}" || echo "timescaledb.max_background_workers = 8" >> "${conf}"
 
-# Follower-swap image refresh stamps POSTGRES_ROLE=primary and bounces this
-# job. pg_basebackup -R left standby.signal, which would keep us read-only.
-# If that job is put back to follower, the signal is already gone and bootstrap
-# would treat the copied data directory as a new primary.
+# A follower that becomes the primary gets POSTGRES_ROLE=primary and a new job.
+# pg_basebackup -R left standby.signal, which would keep it read-only. If that job
+# is put back to follower, the signal is already gone and bootstrap would treat the
+# copied data directory as a new primary.
 role="${FLYNN_POSTGRES_ROLE:-${POSTGRES_ROLE:-}}"
 # A fenced primary is deposed. It must not accept writes if the host starts
 # the volume again. An empty role still bootstraps a new primary.
@@ -282,12 +283,21 @@ if [[ "${role}" == "deposed" ]]; then
   echo "refusing writable start: postgres role is deposed" >&2
   exit 1
 fi
-if [[ "${role}" == "primary" ]]; then
-  rm -f /data/standby.signal /data/recovery.signal
-elif [[ "${role}" == "follower" ]]; then
-  touch /data/standby.signal
-  chown postgres:postgres /data/standby.signal
-fi
+
+# role_signals makes the files in the data directory $2 that say how postgres starts in the role
+# $1. A follower that is promoted begins a new timeline: postgres takes recovery.signal away when
+# it has done that, so a job that was killed before goes on with the promote, and a later start is
+# one of a primary (DATA-112). An older image removes both files, and stays on the timeline.
+role_signals() {
+  if [[ "$1" == "primary" && -f "$2/standby.signal" ]]; then
+    mv -f "$2/standby.signal" "$2/recovery.signal"
+  elif [[ "$1" == "follower" ]]; then
+    touch "$2/standby.signal"
+    chown postgres:postgres "$2/standby.signal"
+    rm -f "$2/recovery.signal"
+  fi
+}
+role_signals "${role}" /data
 
 # apply_lock_limit sets max_locks_per_transaction in the file $1. $2 is not empty for a
 # follower. $3 is the value that the data was written with. postgres does not replay on a
@@ -327,7 +337,12 @@ if [[ "${role}" != "follower" && ! -f /data/standby.signal && ! -f /data/.flynn-
     echo "postgres credentials must be alphanumeric" >&2
     exit 1
   fi
-  as_postgres "${PG_BIN}/pg_ctl" -D /data -w start
+  # The copy of such a primary, when it is promoted (timeline.go).
+  promotes=""
+  if [[ -f /data/recovery.signal ]]; then
+    promotes="-c restore_command=false -c hot_standby=off"
+  fi
+  as_postgres "${PG_BIN}/pg_ctl" -D /data -o "${promotes}" -w start
   # Older images finished bootstrap without .flynn-bootstrapped. CREATE ROLE
   # and CREATE DATABASE then fail, the marker is never written, and the job
   # crash-loops. Skip the ones that already exist.

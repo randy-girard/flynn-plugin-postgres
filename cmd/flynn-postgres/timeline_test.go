@@ -1,0 +1,664 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/randy-girard/flynn-plugin-postgres"
+	"github.com/randy-girard/flynn-plugin-postgres/internal/pgtest"
+)
+
+// These tests start real servers as the job of an instance does: the files of start.sh, and the
+// arguments of this program (DATA-112).
+
+// signals runs role_signals of start.sh.
+func signals(t *testing.T, role, dir string) {
+	t.Helper()
+	src, err := os.ReadFile("../../start.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(string(src), "\nrole_signals() {")
+	body, _, closed := strings.Cut(body, "\n}\n")
+	if !ok || !closed {
+		t.Fatal("start.sh has no function role_signals")
+	}
+	script := "set -euo pipefail\nchown() { [ \"$(id -u)\" != 0 ] || command chown \"$@\"; }\nrole_signals() {" + body + "\n}\nrole_signals \"$1\" \"$2\""
+	if out, err := exec.Command("bash", "-c", script, "bash", role, dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+// begin starts s as a job with this role does.
+func begin(t *testing.T, s *pgtest.Server, role string) {
+	t.Helper()
+	signals(t, role, s.Dir())
+	old := dataDir
+	defer func() { dataDir = old }()
+	dataDir = s.Dir()
+	i := &instance{service: "pg", role: role, controlData: func() (string, error) {
+		out, err := exec.Command("pg_controldata", "-D", s.Dir()).Output()
+		return string(out), err
+	}}
+	s.Begin(i.args()[2:]...)
+}
+
+// beginOld starts s as an image from before DATA-112 does.
+func beginOld(t *testing.T, s *pgtest.Server, role string) {
+	t.Helper()
+	for _, name := range []string{"standby.signal", "recovery.signal"} {
+		if err := os.Remove(filepath.Join(s.Dir(), name)); role == "primary" && err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if role == "follower" {
+		signals(t, role, s.Dir())
+	}
+	s.Begin()
+}
+
+// tryAdmin is Admin for a server that may not answer.
+func tryAdmin(s *pgtest.Server, sql string) (string, error) {
+	out, err := exec.Command("psql", s.URL("postgres"), "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func until(t *testing.T, s *pgtest.Server, sql, want string) {
+	t.Helper()
+	var got string
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if got, _ = tryAdmin(s, sql); got == want {
+			return
+		}
+	}
+	t.Fatalf("%s: %q, want %q. The end of its log:\n%s", sql, got, want, s.Log()[max(0, len(s.Log())-1500):])
+}
+
+const (
+	sqlRows     = "SELECT string_agg(who || ':' || n, ' ' ORDER BY who) FROM (SELECT who, count(*) AS n FROM t GROUP BY who) AS x"
+	sqlWritable = "SELECT NOT pg_is_in_recovery()"
+	sqlTimeline = "SELECT timeline_id FROM pg_control_checkpoint()"
+	sqlReceiver = "SELECT COALESCE((SELECT status || ' ' || received_tli FROM pg_stat_wal_receiver), 'none')"
+)
+
+// history is a primary p with the followers f and g, which reach the primary by one name. f is the
+// one that is promoted.
+type history struct {
+	t       *testing.T
+	p, f, g *pgtest.Server
+	name    *wire
+	url     string
+}
+
+func newHistory(t *testing.T) *history {
+	h := &history{t: t, p: pgtest.Start(t)}
+	at, err := url.Parse(h.p.Resource("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.name = newWire(t, at.Host)
+	at.Host = "127.0.0.1:" + h.name.port
+	h.url = at.String()
+	h.p.Admin("postgres", "CREATE TABLE t (who text)")
+	h.f, h.g = h.p.Follow(h.url), h.p.Follow(h.url)
+	h.write(h.p, "first", 100)
+	h.same(h.f, h.g)
+	return h
+}
+
+func (h *history) write(s *pgtest.Server, who string, n int) {
+	h.t.Helper()
+	s.Admin("postgres", fmt.Sprintf("INSERT INTO t SELECT '%s' FROM generate_series(1, %d)", who, n))
+}
+
+// same waits until each of these followers of p has all of it.
+func (h *history) same(followers ...*pgtest.Server) {
+	h.t.Helper()
+	at := h.p.Admin("postgres", "SELECT pg_current_wal_lsn()")
+	for _, f := range followers {
+		until(h.t, f, "SELECT pg_last_wal_replay_lsn() >= '"+at+"'", "t")
+	}
+}
+
+// promote makes s, which is stopped, the primary that has the name.
+func (h *history) promote(s *pgtest.Server) {
+	h.t.Helper()
+	begin(h.t, s, "primary")
+	until(h.t, s, sqlWritable, "t")
+	h.take(s)
+}
+
+func (h *history) take(s *pgtest.Server) {
+	to := s.Host()
+	h.name.to.Store(&to)
+}
+
+// A follower that is well goes on with a promoted one by itself, also when it was down or still
+// had to get a part of the old timeline, and when it missed one promote (DATA-112).
+func TestFollowersGoOnWithANewTimeline(t *testing.T) {
+	h := newHistory(t)
+	second := h.p.Follow(h.url)
+	h.g.Stop("fast")
+	h.write(h.p, "more", 20000)
+	h.same(h.f, second)
+	h.p.Stop("fast")
+	h.f.Stop("fast")
+	h.promote(h.f)
+	until(t, h.f, sqlTimeline, "2")
+	h.write(h.f, "one", 10)
+	until(t, second, sqlRows, "first:100 more:20000 one:10")
+	until(t, second, sqlReceiver, "streaming 2")
+
+	h.f.Stop("fast")
+	second.Stop("fast")
+	h.promote(second)
+	until(t, second, sqlTimeline, "3")
+	h.write(second, "two", 10)
+	begin(t, h.g, "follower")
+	until(t, h.g, sqlRows, "first:100 more:20000 one:10 two:10")
+	until(t, h.g, sqlReceiver, "streaming 3")
+
+	// A primary that starts again promotes nothing.
+	second.Stop("immediate")
+	begin(t, second, "primary")
+	until(t, second, sqlWritable, "t")
+	h.write(second, "three", 10)
+	until(t, h.g, sqlRows, "first:100 more:20000 one:10 three:10 two:10")
+	until(t, second, sqlTimeline, "3")
+}
+
+// A follower that had more than the promoted one never gets a mix of the data of both. It keeps
+// its own over each restart and can be read, so it can be compared, dumped and replaced.
+func TestAFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
+	for name, more := range map[string]int{"in the same WAL segment": 100, "in a later one": 300000} {
+		t.Run(name, func(t *testing.T) {
+			h := newHistory(t)
+			h.f.Stop("fast")
+			h.write(h.p, "lost", more)
+			h.same(h.g)
+			h.p.Stop("immediate")
+			h.promote(h.f)
+			h.write(h.f, "after", 10)
+			own := fmt.Sprintf("first:100 lost:%d", more)
+			stays := func(what string) {
+				t.Helper()
+				until(t, h.g, "SELECT pg_is_in_recovery()", "t")
+				for range 20 {
+					if got := h.g.Admin("postgres", sqlRows); got != own {
+						t.Fatalf("%s: it has %q, want %q", what, got, own)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			stays("it runs on")
+			for _, mode := range []string{"fast", "immediate"} {
+				h.g.Stop(mode)
+				h.write(h.f, "after", 100000) // It passes the follower.
+				begin(t, h.g, "follower")
+				stays("after a stop " + mode)
+			}
+			for n := 0; ; n++ {
+				if got := h.g.Admin("postgres", sqlReceiver); got == "waiting 1" || got == "none" {
+					break
+				} else if n > 20 {
+					t.Errorf("the watch sees %q", got)
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// A follower that had more can have the only copy of these changes. Then the user promotes it with
+// --force, after the promote of the other one (README, "A primary that lost its data").
+func TestAFollowerThatHadMoreCanBePromoted(t *testing.T) {
+	for name, restarts := range map[string]bool{"it ran on": false, "it has started again": true} {
+		t.Run(name, func(t *testing.T) {
+			h := newHistory(t)
+			h.f.Stop("fast")
+			h.write(h.p, "lost", 100)
+			h.same(h.g)
+			h.p.Stop("immediate")
+			h.promote(h.f)
+			h.write(h.f, "after", 10)
+			for n := 0; ; n++ { // It has heard of the new timeline.
+				if _, err := os.Stat(filepath.Join(h.g.Dir(), "pg_wal", "00000002.history")); err == nil {
+					break
+				} else if n > 200 {
+					t.Fatal(err)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			h.g.Stop("fast")
+			if restarts {
+				begin(t, h.g, "follower")
+				until(t, h.g, "SELECT pg_is_in_recovery()", "t")
+				h.g.Stop("immediate")
+			}
+			h.f.Stop("fast")
+			h.promote(h.g)
+			h.write(h.g, "saved", 10)
+			until(t, h.g, sqlRows, "first:100 lost:100 saved:10")
+			until(t, h.g, sqlTimeline, "3")
+			h.g.Stop("immediate")
+			begin(t, h.g, "primary")
+			until(t, h.g, sqlRows, "first:100 lost:100 saved:10")
+		})
+	}
+}
+
+// A follower that is promoted uses all that it has got, also of the newest timeline.
+func TestASecondPromoteLosesNothingOfTheFirst(t *testing.T) {
+	h := newHistory(t)
+	h.p.Stop("fast")
+	h.f.Stop("fast")
+	h.promote(h.f)
+	until(t, h.g, sqlReceiver, "streaming 2")
+	h.g.Admin("postgres", "SELECT pg_wal_replay_pause()")
+	h.write(h.f, "after", 1000)
+	at := h.f.Admin("postgres", "SELECT pg_current_wal_lsn()")
+	until(t, h.g, "SELECT flushed_lsn >= '"+at+"' FROM pg_stat_wal_receiver", "t")
+	h.f.Stop("immediate")
+	h.g.Stop("immediate")
+	h.promote(h.g)
+	until(t, h.g, sqlRows, "after:1000 first:100")
+	until(t, h.g, sqlTimeline, "3")
+}
+
+// A volume of an old image has no .flynn-bootstrapped. start.sh starts its server once before this
+// program does, and then writes.
+func TestTheBootstrapOfAPromotedServerCanWrite(t *testing.T) {
+	src, err := os.ReadFile("../../start.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, opts, ok := strings.Cut(string(src), "if [[ -f /data/recovery.signal ]]; then\n    promotes=\"")
+	opts, _, closed := strings.Cut(opts, "\"\n")
+	if !ok || !closed || !strings.Contains(string(src), `pg_ctl" -D /data -o "${promotes}" -w start`) {
+		t.Fatal("start.sh does not say how the bootstrap starts a promoted server")
+	}
+	h := newHistory(t)
+	h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "SELECT pg_reload_conf()")
+	h.write(h.p, "more", 300000)
+	h.same(h.f)
+	h.p.Stop("fast")
+	h.f.Stop("immediate")
+	signals(t, "primary", h.f.Dir())
+	h.f.BeginAndWait(opts)
+	h.write(h.f, "bootstrap", 1)
+	h.f.Stop("fast")
+	h.promote(h.f)
+	until(t, h.f, sqlRows, "bootstrap:1 first:100 more:300000")
+	until(t, h.f, sqlTimeline, "2")
+	until(t, h.g, sqlRows, "bootstrap:1 first:100 more:300000")
+}
+
+// The job of the promoted follower can end at any point of the promote. The next one goes on, also
+// on an image from before DATA-112.
+func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
+	for round := range 2 {
+		h := newHistory(t)
+		h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "SELECT pg_reload_conf()")
+		h.write(h.p, "more", 150000)
+		h.same(h.f, h.g)
+		h.p.Stop("fast")
+		h.f.Stop("immediate")
+		for range 5 {
+			begin(t, h.f, "primary")
+			for !h.f.Runs() { // It has its PID in the file.
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(time.Duration(rand.IntN(400)) * time.Millisecond)
+			_ = h.f.Signal(syscall.SIGKILL)
+			// The others notice that the postmaster is gone.
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				if out, _ := exec.Command("pgrep", "-f", h.f.Dir()).Output(); len(out) == 0 {
+					break
+				}
+			}
+			_ = os.Remove(filepath.Join(h.f.Dir(), "postmaster.pid"))
+		}
+		if round == 0 {
+			beginOld(t, h.f, "primary")
+			until(t, h.f, sqlWritable, "t")
+			h.take(h.f)
+		} else {
+			h.promote(h.f)
+			until(t, h.f, sqlTimeline, "2")
+		}
+		h.write(h.f, "after", 10)
+		const want = "after:10 first:100 more:150000"
+		if got := h.f.Admin("postgres", sqlRows); got != want {
+			t.Fatalf("round %d: %q", round, got)
+		}
+		until(t, h.g, sqlRows, want)
+		h.g.Stop("immediate")
+		h.f.Stop("immediate")
+	}
+}
+
+// A primary that dies while it writes: the follower that is promoted and the other one have got
+// different parts, and the last record of each can be torn. The other one follows with the same
+// data, or keeps its own when it had more.
+func TestAfterAKillNoFollowerHasAMix(t *testing.T) {
+	kept, followed := 0, 0
+	for round := range 4 {
+		h := newHistory(t)
+		h.p.Admin("postgres", "CREATE TABLE n (id int PRIMARY KEY, pad text)")
+		h.same(h.f, h.g)
+		in, _, wait := h.p.Session("postgres")
+		fmt.Fprintln(in, "INSERT INTO n SELECT g, repeat('x', 200) FROM generate_series(1, 20) g;")
+		for n := range 400 {
+			fmt.Fprintf(in, "INSERT INTO n SELECT g, repeat('y', 300) FROM generate_series(%d, %d) g;\n", 21+n*10, 30+n*10)
+		}
+		time.Sleep(time.Duration(5+rand.IntN(60)) * time.Millisecond)
+		first, last := h.f, h.g
+		behind := round%2 == 1
+		if behind {
+			last.Stop("immediate")
+		} else {
+			first.Stop("immediate")
+		}
+		time.Sleep(time.Duration(rand.IntN(20)) * time.Millisecond)
+		h.p.Stop("immediate")
+		_ = in.(io.Closer).Close()
+		wait()
+		if behind {
+			first.Stop("immediate")
+			begin(t, last, "follower")
+		}
+		h.promote(first)
+		first.Admin("postgres", "INSERT INTO n SELECT -g, 'z' FROM generate_series(1, 50) g")
+		const ids = "SELECT count(*) || ' ' || COALESCE(max(id), 0) || ' ' || count(*) FILTER (WHERE id < 0) FROM n"
+		want := first.Admin("postgres", ids)
+		time.Sleep(1500 * time.Millisecond)
+		last.Stop("fast")
+		begin(t, last, "follower")
+		until(t, last, "SELECT pg_is_in_recovery()", "t")
+		time.Sleep(1500 * time.Millisecond)
+		got := last.Admin("postgres", ids)
+		switch {
+		case got == want:
+			followed++
+		case behind:
+			t.Errorf("round %d: the primary has %s, and the follower that was behind %s", round, want, got)
+		case strings.HasSuffix(got, " 0"):
+			kept++
+		default:
+			t.Errorf("round %d: the primary has %s, the other follower %s", round, want, got)
+		}
+		last.Stop("immediate")
+		first.Stop("immediate")
+	}
+	t.Logf("%d followed, %d kept their own data", followed, kept)
+}
+
+// When a promote is undone, its server has left the history of the primary that goes on. It cannot
+// follow that any more, also when it wrote nothing. So it needs the new copy that releaseBack of
+// the API asks for.
+func TestAnUndonePromoteNeedsANewCopy(t *testing.T) {
+	h := newHistory(t)
+	h.p.Stop("fast")
+	h.f.Stop("fast")
+	begin(t, h.f, "primary")
+	until(t, h.f, sqlWritable, "t")
+	h.f.Stop("fast")
+	h.p.Begin()
+	until(t, h.p, sqlWritable, "t")
+	h.write(h.p, "after", 10)
+	until(t, h.g, sqlRows, "after:10 first:100")
+	begin(t, h.f, "follower")
+	until(t, h.f, "SELECT pg_is_in_recovery()", "t")
+	time.Sleep(time.Second)
+	if got := h.f.Admin("postgres", sqlRows); got != "first:100" {
+		t.Errorf("%q", got)
+	}
+	again := h.p.Follow(h.url)
+	until(t, again, sqlRows, "after:10 first:100")
+	// The next promote takes the same number for its timeline, and nobody mixes them up.
+	h.p.Stop("fast")
+	again.Stop("fast")
+	h.promote(again)
+	h.write(again, "later", 10)
+	until(t, h.g, sqlRows, "after:10 first:100 later:10")
+}
+
+// The old primary can follow the new one when that has everything, and keeps its own data when not.
+func TestTheOldPrimaryAsAFollower(t *testing.T) {
+	for name, more := range map[string]int{"it stopped cleanly": 0, "it had more": 100} {
+		t.Run(name, func(t *testing.T) {
+			h := newHistory(t)
+			want := "after:10 first:100"
+			if more > 0 {
+				h.f.Stop("fast")
+				h.write(h.p, "lost", more)
+				h.p.Stop("immediate")
+				want = fmt.Sprintf("first:100 lost:%d", more)
+			} else {
+				h.p.Stop("fast")
+				h.f.Stop("fast")
+			}
+			h.promote(h.f)
+			h.write(h.f, "after", 10)
+			at, err := url.Parse(h.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pass, _ := at.User.Password()
+			conf := fmt.Sprintf("primary_conninfo = 'host=127.0.0.1 port=%s user=%s password=%s sslmode=disable'\n", at.Port(), at.User.Username(), pass)
+			file, err := os.OpenFile(filepath.Join(h.p.Dir(), "postgresql.auto.conf"), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := file.WriteString(conf); err != nil {
+				t.Fatal(err)
+			}
+			file.Close()
+			begin(t, h.p, "follower")
+			until(t, h.p, sqlRows, want)
+			time.Sleep(time.Second)
+			until(t, h.p, sqlRows, want)
+		})
+	}
+}
+
+// The promoted server and its follower can be on images from before and after DATA-112, also when
+// one of them goes back to an older image.
+func TestTimelinesBetweenOldAndNewImages(t *testing.T) {
+	for name, tc := range map[string]struct {
+		promote, follow func(*testing.T, *pgtest.Server, string)
+		timeline        string
+	}{
+		"old promotes, new follows": {beginOld, begin, "1"},
+		"new promotes, old follows": {begin, beginOld, "2"},
+		"old promotes, old follows": {beginOld, beginOld, "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHistory(t)
+			h.p.Stop("fast")
+			h.f.Stop("fast")
+			h.g.Stop("fast")
+			tc.promote(t, h.f, "primary")
+			until(t, h.f, sqlWritable, "t")
+			h.take(h.f)
+			until(t, h.f, sqlTimeline, tc.timeline)
+			h.write(h.f, "after", 10)
+			tc.follow(t, h.g, "follower")
+			until(t, h.g, sqlRows, "after:10 first:100")
+			// Both start again on the other image.
+			h.f.Stop("fast")
+			h.g.Stop("fast")
+			tc.follow(t, h.f, "primary")
+			until(t, h.f, sqlWritable, "t")
+			h.write(h.f, "again", 10)
+			tc.promote(t, h.g, "follower")
+			until(t, h.g, sqlRows, "after:10 again:10 first:100")
+			until(t, h.f, sqlTimeline, tc.timeline)
+		})
+	}
+}
+
+// Nobody can use the server before it is promoted: a login that reads could write a moment later,
+// and the checks of this program take an error about a read-only server for the last word.
+func TestAPromotedServerTakesNobodyBeforeItWrites(t *testing.T) {
+	h := newHistory(t)
+	h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "SELECT pg_reload_conf()")
+	h.write(h.p, "more", 600000)
+	h.same(h.f)
+	h.p.Stop("fast")
+	h.f.Stop("immediate")
+	begin(t, h.f, "primary")
+	refused := 0
+	for {
+		out, err := tryAdmin(h.f, "CREATE TEMP TABLE x ()")
+		if err == nil {
+			break
+		}
+		if strings.Contains(out, "Connection refused") {
+			continue
+		}
+		if !postgresStillStarting(fmt.Errorf("%w: %s", err, out)) {
+			t.Fatalf("this ends the job: %s", out)
+		}
+		refused++
+	}
+	if refused == 0 {
+		t.Error("no try came before the promote")
+	}
+}
+
+// at is what pg_controldata says about a checkpoint and the point to which a server has replayed.
+func at(checkpoint string, timeline int, recovered string, on int) string {
+	return fmt.Sprintf("Latest checkpoint location:           %s\nLatest checkpoint's TimeLineID:       %d\nMinimum recovery ending location:     %s\nMin recovery ending loc's timeline:   %d\n", checkpoint, timeline, recovered, on)
+}
+
+const sameSegment = `Latest checkpoint location:           0/3000060
+Latest checkpoint's TimeLineID:       1
+Minimum recovery ending location:     0/4003290
+Min recovery ending loc's timeline:   1
+`
+
+// The values are those of real servers. postgres refuses to start such a follower.
+func TestLeftHistory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		control string
+		files   map[string]string
+		want    bool
+	}{
+		"no other timeline":                       {sameSegment, nil, false},
+		"it had more":                             {sameSegment, map[string]string{"00000002.history": "1\t0/4001950\tno recovery target specified\n"}, true},
+		"it had the same":                         {sameSegment, map[string]string{"00000002.history": "1\t0/4003290\tno recovery target specified\n"}, false},
+		"it had less":                             {sameSegment, map[string]string{"00000002.history": "1\t0/5000000\tno recovery target specified\n"}, false},
+		"the last checkpoint is after that":       {"Latest checkpoint location: 0/4002000\nLatest checkpoint's TimeLineID: 1\nMinimum recovery ending location: 0/0\nMin recovery ending loc's timeline: 0\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, true},
+		"the last checkpoint is right there":      {"Latest checkpoint location: 0/4001950\nLatest checkpoint's TimeLineID: 1\nMinimum recovery ending location: 0/0\nMin recovery ending loc's timeline: 0\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, true},
+		"two promotes, it left at the first":      {sameSegment, map[string]string{"00000002.history": "1\t0/4001950\tx\n", "00000003.history": "1\t0/4001950\tx\n\n2\t0/6000000\tx\n"}, true},
+		"two promotes, it goes on":                {sameSegment, map[string]string{"00000002.history": "1\t0/5001950\tx\n", "00000003.history": "1\t0/5001950\tx\n\n2\t0/6000000\tx\n"}, false},
+		"its own timeline":                        {strings.ReplaceAll(sameSegment, ":       1", ":       2") + "Min recovery ending loc's timeline:   2\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
+		"its timeline is not in the new one":      {strings.ReplaceAll(strings.ReplaceAll(sameSegment, "TimeLineID:       1", "TimeLineID:       2"), "timeline:   1", "timeline:   2"), map[string]string{"00000002.history": "1\t0/3000000\tx\n", "00000003.history": "1\t0/3000000\tx\n"}, true},
+		"timelines are hex, and not in order":     {sameSegment, map[string]string{"0000000A.history": "1\t0/4001950\tx\n", "00000009.history": "1\t0/5000000\tx\n"}, true},
+		"a position is hex":                       {sameSegment, map[string]string{"00000002.history": "1\t0/400328F\tx\n"}, true},
+		"other files":                             {sameSegment, map[string]string{"00000002.history.tmp": "1\t0/1\tx\n", "000000020000000000000004": "", "00000002.history": "# no line\n1\t0/5000000\tx\n"}, false},
+		"it changed, and has no checkpoint since": {at("0/3000060", 1, "0/5000000", 2), map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
+		"it changed to one that was left":         {at("0/3000060", 1, "0/5000000", 2), map[string]string{"00000003.history": "1\t0/4001950\tx\n"}, true},
+		"a primary with a clean stop":             {at("0/4001000", 1, "0/0", 0), map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
+		"a primary that was left":                 {at("0/4001000", 2, "0/0", 0), map[string]string{"00000003.history": "1\t0/3000000\tx\n"}, true},
+		"no timeline":                             {"Latest checkpoint location: 0/3000060\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
+		"no checkpoint":                           {"Latest checkpoint's TimeLineID: 3\n", map[string]string{"00000004.history": "1\t0/4001950\tx\n"}, false},
+		"no control data":                         {"", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
+	} {
+		dir := t.TempDir()
+		for file, text := range tc.files {
+			if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := leftHistory(dir, tc.control); got != tc.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
+// The files of the role, without a server. A start that was killed between them goes on.
+func TestTheSignalFilesOfARole(t *testing.T) {
+	for name, tc := range map[string]struct{ role, before, want string }{
+		"a promote":                       {"primary", "standby", "recovery"},
+		"a promote that was killed":       {"primary", "recovery", "recovery"},
+		"both":                            {"primary", "standby recovery", "recovery"},
+		"a primary":                       {"primary", "", ""},
+		"a follower":                      {"follower", "standby", "standby"},
+		"an undone promote":               {"follower", "recovery", "standby"},
+		"a primary that becomes follower": {"follower", "", "standby"},
+	} {
+		dir := t.TempDir()
+		for _, f := range strings.Fields(tc.before) {
+			if err := os.WriteFile(filepath.Join(dir, f+".signal"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		signals(t, tc.role, dir)
+		var got []string
+		for _, f := range []string{"standby", "recovery"} {
+			if _, err := os.Stat(filepath.Join(dir, f+".signal")); err == nil {
+				got = append(got, f)
+			}
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+		old := dataDir
+		dataDir = dir
+		args := strings.Join((&instance{service: "pg", role: tc.role, before: postgres.InstanceRecord{}, controlData: func() (string, error) { return "", nil }}).args(), " ")
+		dataDir = old
+		if promotes := strings.Contains(args, "-c restore_command=false -c hot_standby=off"); promotes != (tc.want == "recovery") {
+			t.Errorf("%s: postgres gets %q", name, args)
+		}
+	}
+}
+
+// What postgres gets after the files of the role are there.
+func TestTheArgumentsOfARole(t *testing.T) {
+	const promote, own = "-c restore_command=false -c hot_standby=off", "-c recovery_target_timeline=current"
+	left := at("0/4002000", 1, "0/4003290", 1)
+	for name, tc := range map[string]struct {
+		role, signal, control string
+		err                   error
+		want                  string
+	}{
+		"a primary":                     {role: "primary", control: left},
+		"a promote":                     {role: "primary", signal: "recovery", control: at("0/3000060", 1, "0/4001000", 1), want: promote},
+		"a promote of one that left":    {role: "primary", signal: "recovery", control: left, want: promote + " " + own},
+		"a follower":                    {role: "follower", signal: "standby", control: at("0/3000060", 1, "0/4001000", 1)},
+		"a follower that left":          {role: "follower", signal: "standby", control: left, want: own},
+		"no answer from pg_controldata": {role: "follower", signal: "standby", control: left, err: io.EOF},
+	} {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "pg_wal"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pg_wal", "00000002.history"), []byte("1\t0/4001950\tx\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if tc.signal != "" {
+			if err := os.WriteFile(filepath.Join(dir, tc.signal+".signal"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		old := dataDir
+		dataDir = dir
+		got := (&instance{service: "pg", role: tc.role, controlData: func() (string, error) { return tc.control, tc.err }}).args()
+		dataDir = old
+		if s := strings.Join(got[2:], " "); s != tc.want {
+			t.Errorf("%s: %q, want %q", name, s, tc.want)
+		}
+	}
+}

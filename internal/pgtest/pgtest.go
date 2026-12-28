@@ -98,7 +98,11 @@ func start(t *testing.T, cert, key string) *Server {
 		t.Fatal(err)
 	}
 	s.run("pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-w", "start")
-	t.Cleanup(func() { s.run("pg_ctl", "-D", data, "-m", "immediate", "-w", "stop") })
+	t.Cleanup(func() {
+		if s.Runs() {
+			s.run("pg_ctl", "-D", data, "-m", "immediate", "-w", "stop")
+		}
+	})
 	s.Admin("postgres", "REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC")
 	s.Admin("template1", "CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
 	return s
@@ -189,6 +193,36 @@ func (s *Server) Session(db string) (in io.Writer, out io.Reader, wait func()) {
 	return in, out, func() { _ = cmd.Wait() }
 }
 
+// Dir is the data directory.
+func (s *Server) Dir() string { return s.data }
+
+// Stop stops the server: fast, or immediate as in a crash.
+func (s *Server) Stop(mode string) {
+	s.t.Helper()
+	s.run("pg_ctl", "-D", s.data, "-m", mode, "-w", "stop")
+}
+
+// Begin starts the server with further args of postgres and does not wait for it.
+func (s *Server) Begin(args ...string) {
+	s.t.Helper()
+	s.run("pg_ctl", "-D", s.data, "-l", filepath.Join(filepath.Dir(s.data), "log"), "-o", strings.Join(args, " "), "-W", "start")
+}
+
+// BeginAndWait is Begin as start.sh does it before the bootstrap SQL.
+func (s *Server) BeginAndWait(args string) {
+	s.t.Helper()
+	s.run("pg_ctl", "-D", s.data, "-l", filepath.Join(filepath.Dir(s.data), "log"), "-o", args, "-w", "start")
+}
+
+// Log is what the server has said.
+func (s *Server) Log() string {
+	b, _ := os.ReadFile(filepath.Join(filepath.Dir(s.data), "log"))
+	return string(b)
+}
+
+// Host is the address of the server.
+func (s *Server) Host() string { return "127.0.0.1:" + s.port }
+
 func (s *Server) restart() {
 	s.t.Helper()
 	s.run("pg_ctl", "-D", s.data, "-l", filepath.Join(filepath.Dir(s.data), "log"), "-m", "fast", "-w", "restart")
@@ -220,7 +254,11 @@ func (s *Server) Follow(url string, args ...string) *Server {
 	f.run("pg_basebackup", "-d", url, "-D", f.data, "-R", "-X", "stream", "--checkpoint=fast", "--no-password")
 	f.write("postgresql.conf", "port = "+f.port+"\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = off\nwal_retrieve_retry_interval = '200ms'\n")
 	f.run("pg_ctl", "-D", f.data, "-l", filepath.Join(dir, "log"), "-o", strings.Join(args, " "), "-w", "start")
-	s.t.Cleanup(func() { f.run("pg_ctl", "-D", f.data, "-m", "immediate", "-w", "stop") })
+	s.t.Cleanup(func() {
+		if f.Runs() {
+			f.run("pg_ctl", "-D", f.data, "-m", "immediate", "-w", "stop")
+		}
+	})
 	return f
 }
 

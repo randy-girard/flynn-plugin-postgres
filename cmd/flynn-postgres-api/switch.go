@@ -872,10 +872,11 @@ func (h *handler) everStarted(app, release string) (bool, error) {
 // envReseed makes a follower copy its primary again, once per value (start.sh).
 const envReseed = "FLYNN_POSTGRES_RESEED"
 
-// releaseBack is Adoption.Back. A replica that has started as a primary wrote
-// WAL of its own on the same timeline. Replication from the old primary would
-// go on over it, with wrong data. So it gets a new copy, but not when it can have the only copy
-// of changes: then it stays stopped.
+// releaseBack is Adoption.Back. A replica that has started as a primary has left the history of
+// the old one. It wrote WAL of its own on a new timeline, and cannot follow any more. On an image
+// from before DATA-112 the timeline is the same, and replication would go on over that WAL with
+// wrong data. So it gets a new copy, but not when it can have the only copy of changes: then it
+// stays stopped.
 func (h *handler) releaseBack(s *pluginkit.Switch) (string, error) {
 	if s.Note[noteOnlyCopy] == "true" {
 		return "", nil

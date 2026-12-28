@@ -45,7 +45,9 @@ A server that cannot be read is an error (`errDataUnknown`) and no permission. A
 alone does not show that a primary has the data of its follower: one on an older volume passes it, so
 `noteAhead` marks the follower before that. A restart can destroy the data that only such a follower
 has, so a step that restarts a follower asks `ownData` first. Compare followers with each other only
-while no primary runs (`noteHadMore`): later they can have WAL of the new one. So the switch stays
+while no primary runs (`noteHadMore`): later they can have WAL of the new one. A promoted server
+begins a new timeline (`role_signals` in `start.sh`, `cmd/flynn-postgres/timeline.go`, DATA-112), but
+one on an older image does not, so the comparison stays. So the switch stays
 stored until the release of each such follower says it (`errNotMarked`). When the new primary stays
 and only the rest fails, the switch stays stored for another try (`errUnfinished`). Neither may keep
 a failover away.

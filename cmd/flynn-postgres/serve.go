@@ -434,6 +434,7 @@ func postgresStillStarting(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "no such file or directory") ||
 		strings.Contains(msg, "not yet accepting connections") ||
+		strings.Contains(msg, "the database system is not accepting connections") || // a promote
 		strings.Contains(msg, "the database system is starting up") ||
 		strings.Contains(msg, "the database system is in recovery mode")
 }

@@ -81,7 +81,8 @@ type promoteOptions struct {
 //  2. stop the old primary, prove that the follower has everything it wrote
 //     (proveComplete), and stamp it deposed (it never starts writable again);
 //  3. restart the follower's job as a primary (its release role decides
-//     standby.signal) and wait until it accepted a write;
+//     about standby.signal, and it begins a new timeline) and wait until it
+//     accepted a write;
 //  4. only then record the new roles. An auto-failover follower claims the
 //     old primary's discoverd name; a plain follower's promote rewrites the
 //     old primary's attachments to the promoted host (the leader's login,

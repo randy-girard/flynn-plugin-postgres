@@ -170,7 +170,10 @@ a primary; the release alone does not change the running process:
    every write the primary acknowledged. Then the old primary is stamped
    `deposed`, so it cannot start again as a primary. The leader's apps cannot
    write from here until step 5 deploys them.
-3. Restart the follower's job with role `primary` (no `standby.signal`). The
+3. Restart the follower's job with role `primary`. `start.sh` turns
+   `standby.signal` into `recovery.signal`, so PostgreSQL replays all that the
+   follower has received and begins a new timeline. It takes no client before
+   that. A job that is killed in between goes on with it at its next start. The
    instance itself checks that it accepts a write (a temp table dropped at
    commit, never a tenant table), records that, and only then registers with
    discoverd. The plugin waits up to 5 minutes for the record. Tenants that use
@@ -423,7 +426,8 @@ no running job, or one whose job is younger than two minutes, is never
 replaced as broken. A follower that was away while the primary wrote more than it
 keeps for followers (1 GB of WAL) can never go on: it answers reads, and its data
 stay old. It is replaced when it has had no connection for 10 minutes to a primary
-that answers. The 10 minutes start anew while it still replays WAL from its own volume, as
+that answers. One that is connected and waits, because it cannot change to the timeline of a
+promoted primary, counts as not connected. The 10 minutes start anew while it still replays WAL from its own volume, as
 it does after a restart, and when another process gets the lease. The new follower can be cut
 off too, and each copy reads the whole primary. So the next copy comes 20 minutes after the
 last new follower got its place at the earliest, then 40 minutes, and so on up to 6 hours. A
@@ -520,8 +524,8 @@ When it is still there after 10 minutes, the watch asks the controller again,
 also for the retired primaries of a database that an older version of the plugin
 destroyed.
 
-`pg:unfollow` restarts the follower as a standalone writable copy (no
-`standby.signal`, no `primary_conninfo`), checks it accepts a write, and only
+`pg:unfollow` restarts the follower as a standalone writable copy (on a
+new timeline, no `primary_conninfo`), checks it accepts a write, and only
 then records it; if the check fails it stays a follower. The upstream keeps
 running, and the copy no longer receives its writes. Then the copy's app role
 gets its own password, and the resource hands out that login. If that part
@@ -604,9 +608,12 @@ admin does this: `pg_dump` from `leader.<replica>.discoverd`, then
 give it up: `flynn -a <replica> apps:destroy`. The plugin makes a new one.
 
 A failover or a promote is another case. A second follower can have more than the promoted
-one, and what only it had is lost with the failover. Our promote does not begin a new
-timeline, so postgres would let such a follower connect. After a restart it would follow with
-a mix of the data of both. So the plugin compares the followers while no primary runs, after
+one, and what only it had is lost with the failover. The promoted server begins a new timeline,
+so postgres does not let such a follower go on: it keeps its own data, can be read, and gets
+nothing new (state `waiting` in `pg_stat_wal_receiver`, or no connection). All other followers
+change to the new timeline by themselves. A server on an image from before this stays on its
+timeline when it is promoted. There postgres would let such a follower connect, and after a restart
+it would follow with a mix of the data of both. So the plugin compares the followers while no primary runs, after
 the old one stopped and before the new one starts. It takes what a follower has received, also
 when it has not replayed that yet. A part of a record at the end is not more, when the promoted
 one has a part of that record too. The plugin asks all followers at the same time, for 4 seconds

@@ -134,7 +134,7 @@ func TestTheNoteOfAFollowerThatHadMoreGoesWhenItFollows(t *testing.T) {
 }
 
 // promotedOver is a rig after the promote of two in the place of the primary. r.fol had more
-// than two, and follows it now. Our promote begins no new timeline.
+// than two, and follows it now: two is on an image from before DATA-112, which begins no new timeline.
 func promotedOver(t *testing.T, breaks func(r *cutOffRig)) *cutOffRig {
 	r := newCutOffRig(t)
 	r.onRestart = nil

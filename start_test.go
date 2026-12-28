@@ -283,13 +283,10 @@ func TestStartScriptDoesNotExecAShellFunction(t *testing.T) {
 	if strings.Contains(src, "CREATE ROLE ${user} LOGIN") || strings.Contains(src, "CREATE DATABASE ${db} OWNER") {
 		t.Fatal("bootstrap must skip CREATE ROLE and CREATE DATABASE when an older image already created them")
 	}
-	follow := strings.Index(src, `elif [[ "${role}" == "follower" ]]`)
+	follow := strings.Index(src, "\nrole_signals \"${role}\" /data\n")
 	boot := strings.Index(src, ".flynn-bootstrapped")
 	if follow < 0 || boot < follow {
 		t.Fatal("a follower must restore standby.signal before primary bootstrap")
-	}
-	if !strings.Contains(src[follow:boot], "touch /data/standby.signal") {
-		t.Fatal("followers must restore standby.signal after a primary-stamped bounce")
 	}
 	deposed := strings.Index(src, `role}" == "deposed"`)
 	execPostgres := strings.Index(src, "exec /bin/flynn-postgres serve")
@@ -614,8 +611,8 @@ func TestStartScriptAppliesMemorySettings(t *testing.T) {
 func TestStartScriptSetsTheLockLimit(t *testing.T) {
 	src := string(mustRead(t, "start.sh"))
 	fn := startFunction(t, "apply_lock_limit")
-	call, start := strings.Index(src, "\napply_lock_limit \"${conf}\""), strings.Index(src, `pg_ctl" -D /data -w start`)
-	if signal := strings.Index(src, "touch /data/standby.signal"); call < signal || call > start {
+	call, start := strings.Index(src, "\napply_lock_limit \"${conf}\""), strings.Index(src, `pg_ctl" -D /data -o "${promotes}" -w start`)
+	if signal := strings.Index(src, "\nrole_signals \"${role}\" /data\n"); signal < 0 || start < 0 || call < signal || call > start {
 		t.Fatal("start.sh must call apply_lock_limit when it knows the role, and before the first start")
 	}
 	const old, raised = "max_locks_per_transaction = 1024\n", "max_locks_per_transaction = 1024 # follower\n"

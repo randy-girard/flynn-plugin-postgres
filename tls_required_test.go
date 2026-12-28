@@ -62,7 +62,7 @@ func TestStartScriptUsesHostsslOnly(t *testing.T) {
 		}
 	}
 	src := string(mustRead(t, "start.sh"))
-	call, copied, start := strings.Index(src, "\naccess_rules /data/pg_hba.conf\n"), strings.Index(src, "\n  copy_primary "), strings.Index(src, `pg_ctl" -D /data -w start`)
+	call, copied, start := strings.Index(src, "\naccess_rules /data/pg_hba.conf\n"), strings.Index(src, "\n  copy_primary "), strings.Index(src, `pg_ctl" -D /data -o "${promotes}" -w start`)
 	if call < copied || call > start {
 		t.Fatalf("access_rules at %d has to come after the copy of a primary (%d) and before the first start (%d)", call, copied, start)
 	}

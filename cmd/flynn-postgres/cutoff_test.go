@@ -796,6 +796,8 @@ func TestRepliesOfRealFollowers(t *testing.T) {
 type wire struct {
 	port string
 	cut  atomic.Bool
+	// to is where a new connection goes: another server can take over the name of the primary.
+	to atomic.Pointer[string]
 }
 
 func newWire(t *testing.T, to string) *wire {
@@ -806,6 +808,7 @@ func newWire(t *testing.T, to string) *wire {
 	t.Cleanup(func() { ln.Close() })
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	w := &wire{port: port}
+	w.to.Store(&to)
 	pass := func(from, to net.Conn) {
 		defer to.Close()
 		buf := make([]byte, 64<<10)
@@ -825,7 +828,7 @@ func newWire(t *testing.T, to string) *wire {
 			if err != nil {
 				return
 			}
-			b, err := net.Dial("tcp", to)
+			b, err := net.Dial("tcp", *w.to.Load())
 			if err != nil {
 				a.Close()
 				continue

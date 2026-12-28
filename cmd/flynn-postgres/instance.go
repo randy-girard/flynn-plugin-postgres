@@ -107,16 +107,6 @@ func (i *instance) primaryCountsNames() bool {
 	return err == nil && rec.CountsNames
 }
 
-// args are those of postgres. A standby connects with its cluster_name as the application_name. In
-// the URL of the primary the name would also be that of a copy that pg_basebackup makes.
-func (i *instance) args() []string {
-	args := []string{"-D", dataDir}
-	if i.before.Named {
-		args = append(args, "-c", "cluster_name="+postgres.StandbyName(i.service))
-	}
-	return args
-}
-
 // confirm records that the guard of this job counts followers. When that fails, the next
 // question to discoverd tries again. While another instance takes its place it changes nothing:
 // the API has decided with what is there.
@@ -321,13 +311,19 @@ func parseControlData(out string) (state string, wal int64, err error) {
 			lsn = strings.TrimSpace(val)
 		}
 	}
+	wal, ok := parseLSN(lsn)
+	if state == "" || !ok {
+		return "", 0, fmt.Errorf("no state or checkpoint in %q", out)
+	}
+	return state, wal, nil
+}
+
+// parseLSN reads a WAL position like 1/3000028.
+func parseLSN(lsn string) (int64, bool) {
 	hi, lo, ok := strings.Cut(lsn, "/")
 	h, herr := strconv.ParseUint(hi, 16, 31)
 	l, lerr := strconv.ParseUint(lo, 16, 32)
-	if state == "" || !ok || herr != nil || lerr != nil {
-		return "", 0, fmt.Errorf("no state or checkpoint in %q", out)
-	}
-	return state, int64(h<<32 | l), nil
+	return int64(h<<32 | l), ok && herr == nil && lerr == nil
 }
 
 func pgControlData(postgresBin string) (string, error) {
