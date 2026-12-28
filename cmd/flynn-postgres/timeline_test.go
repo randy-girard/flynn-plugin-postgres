@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -48,17 +49,23 @@ func signals(t *testing.T, role, dir string) {
 func begin(t *testing.T, s *pgtest.Server, role string) {
 	t.Helper()
 	signals(t, role, s.Dir())
-	old := dataDir
-	defer func() { dataDir = old }()
-	dataDir = s.Dir()
 	i := &instance{service: "pg", role: role, controlData: func() (string, error) {
 		out, err := exec.Command("pg_controldata", "-D", s.Dir()).Output()
 		return string(out), err
 	}, walRecords: func(timeline uint64, from string, n int) []walRecord {
 		return pgWALRecords(filepath.Join(s.Bin(), "postgres"), timeline, from, n)
 	}}
-	s.Begin(i.args()[2:]...)
+	beginLock.Lock()
+	old := dataDir
+	dataDir = s.Dir()
+	args := i.args()[2:]
+	dataDir = old
+	beginLock.Unlock()
+	s.Begin(args...)
 }
+
+// beginLock is for dataDir: the cases of a test run side by side.
+var beginLock sync.Mutex
 
 // beginOld starts s as an image from before DATA-112 does.
 func beginOld(t *testing.T, s *pgtest.Server, role string) {
@@ -83,7 +90,7 @@ func tryAdmin(s *pgtest.Server, sql string) (string, error) {
 func until(t *testing.T, s *pgtest.Server, sql, want string) {
 	t.Helper()
 	var got string
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		if got, _ = tryAdmin(s, sql); got == want {
 			return
 		}
@@ -154,6 +161,7 @@ func (h *history) take(s *pgtest.Server) {
 // A follower that is well goes on with a promoted one by itself, also when it was down or still
 // had to get a part of the old timeline, and when it missed one promote (DATA-112).
 func TestFollowersGoOnWithANewTimeline(t *testing.T) {
+	t.Parallel()
 	h := newHistory(t)
 	second := h.p.Follow(h.url)
 	h.g.Stop("fast")
@@ -188,8 +196,10 @@ func TestFollowersGoOnWithANewTimeline(t *testing.T) {
 // A follower that had more than the promoted one never gets a mix of the data of both. It keeps
 // its own over each restart and can be read, so it can be compared, dumped and replaced.
 func TestAFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
+	t.Parallel()
 	for name, more := range map[string]int{"in the same WAL segment": 100, "in a later one": 300000} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHistory(t)
 			h.f.Stop("fast")
 			h.write(h.p, "lost", more)
@@ -311,6 +321,7 @@ func forkOf(t *testing.T, s *pgtest.Server) int64 {
 // pg_control then says nothing, but its WAL does: also when the record after the fork is at the
 // start of a page or of a file, or goes over some of them.
 func TestAKilledFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
+	t.Parallel()
 	message := func(size int) func(h *history) {
 		return func(h *history) {
 			h.p.Admin("postgres", fmt.Sprintf("BEGIN; SELECT pg_logical_emit_message(true, 'a', repeat('x', %d)); INSERT INTO t VALUES ('lost'); COMMIT", size))
@@ -369,6 +380,7 @@ func TestAKilledFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHistory(t)
 			if tc.before != nil {
 				tc.before(h)
@@ -407,8 +419,10 @@ func TestAKilledFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
 // A follower that had more can have the only copy of these changes. Then the user promotes it with
 // --force, after the promote of the other one (README, "A primary that lost its data").
 func TestAFollowerThatHadMoreCanBePromoted(t *testing.T) {
+	t.Parallel()
 	for name, restarts := range map[string]bool{"it ran on": false, "it has started again": true} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHistory(t)
 			h.f.Stop("fast")
 			h.write(h.p, "lost", 100)
@@ -444,6 +458,7 @@ func TestAFollowerThatHadMoreCanBePromoted(t *testing.T) {
 
 // A follower that is promoted uses all that it has got, also of the newest timeline.
 func TestASecondPromoteLosesNothingOfTheFirst(t *testing.T) {
+	t.Parallel()
 	h := newHistory(t)
 	h.p.Stop("fast")
 	h.f.Stop("fast")
@@ -645,7 +660,7 @@ func within(t *testing.T, s *pgtest.Server, d time.Duration, what string, done f
 // hold stops the process of s with title in its title, where it is.
 func hold(t *testing.T, s *pgtest.Server, title string) {
 	t.Helper()
-	within(t, s, 20*time.Second, "a process "+title, func() bool {
+	within(t, s, time.Minute, "a process "+title, func() bool {
 		pids := children(s, title)
 		return len(pids) > 0 && syscall.Kill(pids[0], syscall.SIGSTOP) == nil
 	})
@@ -662,7 +677,7 @@ func kill(t *testing.T, s *pgtest.Server) {
 	for _, pid := range pids {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
-	within(t, s, 20*time.Second, "the end of its processes", func() bool {
+	within(t, s, time.Minute, "the end of its processes", func() bool {
 		return !slices.ContainsFunc(pids, func(pid int) bool { return processRuns(strconv.Itoa(pid)) }) && !processRuns(postmaster)
 	})
 	if err := os.Remove(filepath.Join(s.Dir(), "postmaster.pid")); err != nil {
@@ -673,20 +688,21 @@ func kill(t *testing.T, s *pgtest.Server) {
 // The job of the promoted follower can end at any point of the promote. The next one goes on, also
 // on an image from before DATA-112.
 func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
+	t.Parallel()
 	recovery := func(s *pgtest.Server) bool { return exists(filepath.Join(s.Dir(), "recovery.signal")) }
 	for name, tc := range map[string]struct {
 		reach   func(*testing.T, *pgtest.Server)
 		promote bool // whether recovery.signal is still there then
 	}{
 		"at once": {func(t *testing.T, s *pgtest.Server) {
-			within(t, s, 20*time.Second, "its file", s.Runs)
+			within(t, s, time.Minute, "its file", s.Runs)
 		}, true},
 		"in the replay": {func(t *testing.T, s *pgtest.Server) {
 			hold(t, s, "startup recovering 000000010000000000000005")
 		}, true},
 		"in the last checkpoint": {func(t *testing.T, s *pgtest.Server) {
 			hold(t, s, "checkpointer")
-			within(t, s, 20*time.Second, "the end of the replay", func() bool { return !recovery(s) })
+			within(t, s, time.Minute, "the end of the replay", func() bool { return !recovery(s) })
 		}, false},
 		"when it is open": {func(t *testing.T, s *pgtest.Server) {
 			until(t, s, sqlWritable, "t")
@@ -695,6 +711,7 @@ func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
 	} {
 		for image, next := range map[string]func(*testing.T, *pgtest.Server, string){"new": begin, "old": beginOld} {
 			t.Run(name+", then an image that is "+image, func(t *testing.T) {
+				t.Parallel()
 				h := newHistory(t)
 				h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "ALTER SYSTEM SET max_wal_size = '4GB'", "SELECT pg_reload_conf()")
 				h.write(h.p, "more", 600000)
@@ -790,62 +807,66 @@ func TestTheMarkOfAPromote(t *testing.T) {
 // different parts, and the last record of each can be torn. The other one follows with the same
 // data, or keeps its own when it had more.
 func TestAfterAKillNoFollowerHasAMix(t *testing.T) {
-	kept, followed := 0, 0
+	t.Parallel()
 	for round := range 4 {
-		h := newHistory(t)
-		h.p.Admin("postgres", "CREATE TABLE n (id int PRIMARY KEY, pad text)")
-		h.same(h.f, h.g)
-		in, _, wait := h.p.Session("postgres")
-		fmt.Fprintln(in, "INSERT INTO n SELECT g, repeat('x', 200) FROM generate_series(1, 20) g;")
-		for n := range 400 {
-			fmt.Fprintf(in, "INSERT INTO n SELECT g, repeat('y', 300) FROM generate_series(%d, %d) g;\n", 21+n*10, 30+n*10)
-		}
-		time.Sleep(time.Duration(5+rand.IntN(60)) * time.Millisecond)
-		first, last := h.f, h.g
-		behind := round%2 == 1
-		if behind {
-			last.Stop("immediate")
-		} else {
-			first.Stop("immediate")
-		}
-		time.Sleep(time.Duration(rand.IntN(20)) * time.Millisecond)
-		h.p.Stop("immediate")
-		_ = in.(io.Closer).Close()
-		wait()
-		if behind {
-			first.Stop("immediate")
+		t.Run(fmt.Sprint(round), func(t *testing.T) {
+			t.Parallel()
+			h := newHistory(t)
+			h.p.Admin("postgres", "CREATE TABLE n (id int PRIMARY KEY, pad text)")
+			h.same(h.f, h.g)
+			in, _, wait := h.p.Session("postgres")
+			fmt.Fprintln(in, "INSERT INTO n SELECT g, repeat('x', 200) FROM generate_series(1, 20) g;")
+			for n := range 400 {
+				fmt.Fprintf(in, "INSERT INTO n SELECT g, repeat('y', 300) FROM generate_series(%d, %d) g;\n", 21+n*10, 30+n*10)
+			}
+			time.Sleep(time.Duration(5+rand.IntN(60)) * time.Millisecond)
+			first, last := h.f, h.g
+			behind := round%2 == 1
+			if behind {
+				last.Stop("immediate")
+			} else {
+				first.Stop("immediate")
+			}
+			time.Sleep(time.Duration(rand.IntN(20)) * time.Millisecond)
+			h.p.Stop("immediate")
+			_ = in.(io.Closer).Close()
+			wait()
+			if behind {
+				first.Stop("immediate")
+				begin(t, last, "follower")
+			}
+			h.promote(first)
+			first.Admin("postgres", "INSERT INTO n SELECT -g, 'z' FROM generate_series(1, 50) g")
+			const ids = "SELECT count(*) || ' ' || COALESCE(max(id), 0) || ' ' || count(*) FILTER (WHERE id < 0) FROM n"
+			want := first.Admin("postgres", ids)
+			time.Sleep(1500 * time.Millisecond)
+			last.Stop("fast")
 			begin(t, last, "follower")
-		}
-		h.promote(first)
-		first.Admin("postgres", "INSERT INTO n SELECT -g, 'z' FROM generate_series(1, 50) g")
-		const ids = "SELECT count(*) || ' ' || COALESCE(max(id), 0) || ' ' || count(*) FILTER (WHERE id < 0) FROM n"
-		want := first.Admin("postgres", ids)
-		time.Sleep(1500 * time.Millisecond)
-		last.Stop("fast")
-		begin(t, last, "follower")
-		until(t, last, "SELECT pg_is_in_recovery()", "t")
-		time.Sleep(1500 * time.Millisecond)
-		got := last.Admin("postgres", ids)
-		switch {
-		case got == want:
-			followed++
-		case behind:
-			t.Errorf("round %d: the primary has %s, and the follower that was behind %s", round, want, got)
-		case strings.HasSuffix(got, " 0"):
-			kept++
-		default:
-			t.Errorf("round %d: the primary has %s, the other follower %s", round, want, got)
-		}
-		last.Stop("immediate")
-		first.Stop("immediate")
+			until(t, last, "SELECT pg_is_in_recovery()", "t")
+			time.Sleep(1500 * time.Millisecond)
+			got := last.Admin("postgres", ids)
+			switch {
+			case got == want:
+				t.Log("it followed")
+			case behind:
+				t.Errorf("round %d: the primary has %s, and the follower that was behind %s", round, want, got)
+			case strings.HasSuffix(got, " 0"):
+				t.Log("it kept its own data")
+			default:
+				t.Errorf("round %d: the primary has %s, the other follower %s", round, want, got)
+			}
+			last.Stop("immediate")
+			first.Stop("immediate")
+		})
 	}
-	t.Logf("%d followed, %d kept their own data", followed, kept)
 }
 
 // The old primary can follow the new one when that has everything, and keeps its own data when not.
 func TestTheOldPrimaryAsAFollower(t *testing.T) {
+	t.Parallel()
 	for name, more := range map[string]int{"it stopped cleanly": 0, "it had more": 100} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHistory(t)
 			want := "after:10 first:100"
 			if more > 0 {
@@ -891,6 +912,7 @@ func TestTheOldPrimaryAsAFollower(t *testing.T) {
 // The promoted server and its follower can be on images from before and after DATA-112, also when
 // one of them goes back to an older image.
 func TestTimelinesBetweenOldAndNewImages(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		promote, follow func(*testing.T, *pgtest.Server, string)
 		timeline        string
@@ -900,6 +922,7 @@ func TestTimelinesBetweenOldAndNewImages(t *testing.T) {
 		"old promotes, old follows": {beginOld, beginOld, "1"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHistory(t)
 			h.p.Stop("fast")
 			h.f.Stop("fast")
@@ -927,6 +950,7 @@ func TestTimelinesBetweenOldAndNewImages(t *testing.T) {
 // An older image starts a promoted follower without recovery.signal. Then postgres takes the
 // timeline that is in its data directory. The API asks for that (postgres.TimelinesSQL).
 func TestAnOldImagePromotesWhenTheTimelineIsSaved(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		save, stop string
 		loses      bool
@@ -937,6 +961,7 @@ func TestAnOldImagePromotesWhenTheTimelineIsSaved(t *testing.T) {
 		"killed after a clean stop":   {save: "restart", stop: "immediate"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHistory(t)
 			login, err := url.Parse(h.url)
 			if err != nil {
@@ -993,6 +1018,7 @@ func TestAnOldImagePromotesWhenTheTimelineIsSaved(t *testing.T) {
 // Nobody can use the server before it is promoted: a login that reads could write a moment later,
 // and the checks of this program take an error about a read-only server for the last word.
 func TestAPromotedServerTakesNobodyBeforeItWrites(t *testing.T) {
+	t.Parallel()
 	h := newHistory(t)
 	h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "SELECT pg_reload_conf()")
 	h.write(h.p, "more", 600000)

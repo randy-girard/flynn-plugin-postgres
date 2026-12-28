@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -52,13 +53,21 @@ func Start(t *testing.T) *Server { return start(t, "", "") }
 // address that other hosts use (HostURL).
 func StartTLS(t *testing.T, cert, key string) *Server { return start(t, cert, key) }
 
+// pathLock is for the PATH, which keeps the clients after the test: tests that start servers side
+// by side (t.Parallel) cannot change the environment for themselves.
+var pathLock sync.Mutex
+
 func start(t *testing.T, cert, key string) *Server {
 	t.Helper()
 	bin := binDir()
 	if bin == "" {
 		t.Skipf("no postgres %s here; the Docker image of the tests has it", major)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	pathLock.Lock()
+	if first := bin + string(os.PathListSeparator); !strings.HasPrefix(os.Getenv("PATH"), first) {
+		os.Setenv("PATH", first+os.Getenv("PATH"))
+	}
+	pathLock.Unlock()
 	s := &Server{t: t, bin: bin}
 	// Not t.TempDir: another user cannot open it.
 	dir, err := os.MkdirTemp("", "flynn-pgtest-")
