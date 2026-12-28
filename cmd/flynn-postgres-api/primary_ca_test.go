@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/randy-girard/flynn-plugin-postgres"
+	ct "github.com/randy-girard/flynn/controller/types"
 )
 
 func newBundle(t *testing.T, app string) *postgres.TLSBundle {
@@ -41,26 +42,33 @@ func (r *promoteRig) wantPrimaryCA(what, app, of, ca string) {
 }
 
 // DATA-36: a new follower knows the CA of its primary, so its base backup and its WAL stream
-// verify it. The URL itself stays as an older image needs it.
+// verify it. The URL itself stays as an older image needs it. What the release of the primary
+// has counts, not what this process remembers: with an earlier CA it could not connect.
 func TestNewFollowerKnowsTheCAOfItsPrimary(t *testing.T) {
-	ctrl := &fakeInstanceControl{}
-	leader, fol := readerFollowerPair()
-	leader.TLSCA = "CA of the primary\n"
 	sql := runSQL
 	t.Cleanup(func() { readerDrops.Wait(); runSQL = sql })
 	runSQL = func(string, string) (string, error) { return "", nil }
-	if err := startIsolatedInstance(ctrl, "img-1", fol, leader, nil, func(string, time.Duration) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	env := ctrl.releases[len(ctrl.releases)-1].Env
-	if env[postgres.EnvPrimaryCA] != "CA of the primary" || env[postgres.EnvPrimaryCAOf] != leader.App {
-		t.Errorf("CA %q of %q", env[postgres.EnvPrimaryCA], env[postgres.EnvPrimaryCAOf])
-	}
-	if u := env["FLYNN_POSTGRES_PRIMARY_URL"]; !strings.HasSuffix(u, "?sslmode=require") {
-		t.Errorf("an older image cannot use %q", u)
-	}
-	if env[postgres.EnvTLSCACert] == env[postgres.EnvPrimaryCA] {
-		t.Error("the follower has the certificate of its primary")
+	for _, remembered := range []string{"CA of the primary\n", "an earlier CA"} {
+		leader, fol := readerFollowerPair()
+		leader.TLSCA = remembered
+		ctrl := &fakeInstanceControl{
+			apps:     []*ct.App{{ID: leader.App, Name: leader.App, Meta: metaOf(leader.App)}},
+			releases: []*ct.Release{{ID: "of-the-primary", Env: map[string]string{postgres.EnvTLSCACert: "CA of the primary\n"}, Processes: map[string]ct.ProcessType{postgres.ProcessName: {}}}},
+			current:  map[string]string{leader.App: "of-the-primary"},
+		}
+		if err := startIsolatedInstance(ctrl, "img-1", fol, leader, nil, func(string, time.Duration) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		env := ctrl.releases[len(ctrl.releases)-1].Env
+		if env[postgres.EnvPrimaryCA] != "CA of the primary" || env[postgres.EnvPrimaryCAOf] != leader.App {
+			t.Errorf("remembered %q: CA %q of %q", remembered, env[postgres.EnvPrimaryCA], env[postgres.EnvPrimaryCAOf])
+		}
+		if u := env["FLYNN_POSTGRES_PRIMARY_URL"]; !strings.HasSuffix(u, "?sslmode=require") {
+			t.Errorf("an older image cannot use %q", u)
+		}
+		if env[postgres.EnvTLSCACert] == env[postgres.EnvPrimaryCA] {
+			t.Error("the follower has the certificate of its primary")
+		}
 	}
 }
 
@@ -76,9 +84,6 @@ func TestPromoteGivesTheOtherFollowersTheCAOfTheNewPrimary(t *testing.T) {
 		env := rig.ctl.releases[rig.ctl.current[app]].Env
 		env[postgres.EnvPrimaryCA], env[postgres.EnvPrimaryCAOf] = old, leader.App
 	}
-	stale := *rig.store.Known(fol.App)
-	stale.TLSCA = "an earlier CA"
-	rig.store.Adopt(&stale)
 	if _, err := rig.h.promoteFollower(fol.ID, promoteOptions{}); err != nil {
 		t.Fatal(err)
 	}
