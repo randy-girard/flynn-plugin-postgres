@@ -72,6 +72,7 @@ type instance struct {
 func (i *instance) starting() error {
 	since := boottime()
 	named := i.primaryCountsNames()
+	removeSyncTemps(dataDir)
 	has := syncNames(dataDir)
 	var names string
 	rec, err := postgres.UpdateInstanceRecord(i.records, i.service, startRecordTimeout, func(rec *postgres.InstanceRecord) error {

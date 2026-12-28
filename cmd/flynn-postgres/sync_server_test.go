@@ -483,6 +483,32 @@ func TestAStopDuringTheWaitIsNoSuccess(t *testing.T) {
 	}
 }
 
+// A job that is killed while it writes the setting leaves a file that only root can read.
+func TestAFileThatAKilledJobLeftIsNoHarm(t *testing.T) {
+	h := newSyncPair(t)
+	h.on(h.f)
+	left, err := os.CreateTemp(h.p.Dir(), syncTemp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left.Close()
+	next := h.follower("postgresql-second-2") // A base backup reads every file.
+	if exists(filepath.Join(next.Dir(), filepath.Base(left.Name()))) {
+		t.Error("the follower has it too")
+	}
+	if name := syncNames(next.Dir()); name == "" {
+		t.Error("the follower has not the setting")
+	}
+	h.p.Stop("fast")
+	h.p = runSync(t, h.records, h.p.Server, h.p.app, "primary", "")
+	if exists(left.Name()) {
+		t.Error("it stays")
+	}
+	if name := syncNames(h.p.Dir()); name != postgres.StandbyName(h.f.app) {
+		t.Errorf("the setting is %q", name)
+	}
+}
+
 func TestAPromotedFollowerWaitsForItsOwnFollower(t *testing.T) {
 	h := newSyncPair(t)
 	h.on(h.f)

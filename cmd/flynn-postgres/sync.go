@@ -28,6 +28,10 @@ const (
 	syncFile = "flynn_sync.conf"
 	// configFile includes postgresql.conf and syncFile.
 	configFile = "flynn.conf"
+	// syncTemp is how the name of a new syncFile begins until it takes the place of the old one. A
+	// base backup leaves out what begins with pgsql_tmp. It would fail with one that a killed job
+	// left: postgres cannot read it.
+	syncTemp = "pgsql_tmp." + syncFile + "."
 )
 
 const (
@@ -61,7 +65,7 @@ func setSyncNames(dir, name string) error {
 		}
 		return nil
 	}
-	f, err := os.CreateTemp(dir, syncFile+".")
+	f, err := os.CreateTemp(dir, syncTemp)
 	if err != nil {
 		return err
 	}
@@ -72,6 +76,16 @@ func setSyncNames(dir, name string) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
+}
+
+// removeSyncTemps removes what a killed job left in the data directory dir.
+func removeSyncTemps(dir string) {
+	left, _ := filepath.Glob(filepath.Join(dir, syncTemp+"*"))
+	for _, path := range left {
+		if err := os.Remove(path); err != nil {
+			fmt.Fprintln(os.Stderr, "remove a file of a job that was killed:", err)
+		}
+	}
 }
 
 // syncer carries out the order of the API while postgres runs.
