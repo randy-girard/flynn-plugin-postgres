@@ -422,7 +422,7 @@ func (h *handler) sampled() (out []pluginkit.Primary) {
 // readPosition is the WAL position of the primary at connURL. A primary that has
 // no connection for the plugin, or that starts again after a crash, runs too.
 func readPosition(connURL string) (string, error) {
-	out, err := runSQL(connURL, sqlWalBytes)
+	wal, err := primaryWAL(connURL)
 	if err != nil {
 		if runsWithoutAnswer.MatchString(err.Error()) {
 			runs := pluginkit.ErrNoPosition
@@ -437,7 +437,6 @@ func readPosition(connURL string) (string, error) {
 		}
 		return "", err
 	}
-	wal := firstSQLLine(out)
 	_, err = strconv.ParseInt(wal, 10, 64)
 	return wal, err
 }

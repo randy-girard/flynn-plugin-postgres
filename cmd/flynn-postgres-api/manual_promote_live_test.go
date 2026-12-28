@@ -211,6 +211,30 @@ func (r *promoteRig) at(connURL string) (app string, byName bool) {
 	return r.ctl.serving(strings.TrimSuffix(strings.TrimPrefix(host, "leader."), ".discoverd")), !byAddr
 }
 
+// answersFollowers lets the nodes answer connections for replication (askIdentity) too.
+func (r *promoteRig) answersFollowers() {
+	ask := askIdentity
+	r.t.Cleanup(func() { askIdentity = ask })
+	askIdentity = func(connURL string) (string, error) {
+		app, byName := r.at(connURL)
+		if app == "" || byName && r.look(app).unnamed {
+			return "", errors.New("no such host")
+		}
+		switch n := r.look(app); {
+		case !n.up || n.unreadable:
+			return "", errors.New("connection refused")
+		case n.hung:
+			return "", os.ErrDeadlineExceeded
+		case n.recovers:
+			return "", errors.New("FATAL:  the database system is starting up")
+		case n.recovery:
+			return fmt.Sprintf("id%s|1|%X/%X|\non\n", n.system, n.replay>>32, uint32(n.replay)), nil
+		default:
+			return fmt.Sprintf("id%s|1|%X/%X|\noff\n", n.system, n.wal>>32, uint32(n.wal)), nil
+		}
+	}
+}
+
 // receives is whether the standby app has a connection to its primary.
 func (r *promoteRig) receives(app string) bool {
 	rel, err := r.ctl.GetAppRelease(app)

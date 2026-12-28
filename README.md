@@ -254,7 +254,8 @@ must have replayed one of these positions:
 - the shutdown checkpoint, when the primary recorded a clean stop (for example
   a drained host). Nothing acknowledged is lost;
 - else the WAL position that an API process read last, at most 30 seconds before
-  the primary stopped. Both processes read it every 5 seconds. They store it in
+  the primary stopped. Both processes read it every 5 seconds, by a connection for
+  replication (`IDENTIFY_SYSTEM`), which the app cannot use up. They store it in
   discoverd (the metadata of the service `postgres-failover`, one write for all
   primaries) about every 20 seconds while the primary runs, and each process once
   more when it gets no answer. So a process that starts later has it too, for
@@ -416,8 +417,8 @@ on the follower). After it a crash loop only leads to a line in the log, and to
 `crash_loop` in `pg:info`: the cause is likely in the data or in a setting.
 
 These are left out: a primary that gives a position in each short run, one that answered
-in a later run and did not say its position because every connection was in use or it was
-overloaded, and one whose job stays up without an answer. Promote by hand with `pg:promote --force`.
+in a later run and did not say its position because it was overloaded, and one whose
+job stays up without an answer. Promote by hand with `pg:promote --force`.
 
 A follower that is behind, or neither position, leaves everything
 as it is and is logged once; promote by hand with `pg:promote --force` (for the replica of
@@ -507,10 +508,10 @@ What it costs:
   `pg:follow <resource> --auto-failover`. The copy of a big database takes long: 100 GB at 100 MB per
   second are about 17 minutes. When you would rather write without a second copy for that time,
   turn the option off, and on again later.
-- A new follower can start before its own login is complete, because a statement that waits has the
-  locks for that. Apps can log in to it some seconds after the wait has ended.
-- A write that waits keeps its connection. The connections of an app can all be in use soon, and
-  then its reads fail too.
+- A new follower can start before its own login is complete, because the statements that wait have the
+  locks or the connections for that. Apps can log in to it some seconds after the wait has ended.
+- A write that waits keeps its connection, also when its client has gone. The 20 connections of an
+  app can all be in use soon, and then its reads fail too. A new follower does not need one of them.
 
 `off` ends the wait at once, also when the follower is gone. The writes that waited get their OK.
 

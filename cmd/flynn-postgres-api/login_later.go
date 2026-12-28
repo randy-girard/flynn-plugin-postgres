@@ -14,8 +14,9 @@ import (
 
 // While commits wait for a follower (DATA-151) the statements of the tenants keep their locks: an
 // ALTER TABLE keeps its table, and a VACUUM FULL of the system tables stops every new connection
-// to its database. The login of a new follower needs those locks, and that follower is what ends
-// the wait. So it starts without the grants, and the watch makes them later.
+// to its database. Each write that waits keeps its connection too. The login of a new follower needs
+// those locks and a connection of the app's login, and that follower is what ends the wait. So it
+// starts without the login, and the watch makes that later.
 
 // loginLaterMeta is on the app of a follower whose login is not complete.
 const loginLaterMeta = "flynn-postgres-login-later"
@@ -23,9 +24,9 @@ const loginLaterMeta = "flynn-postgres-login-later"
 var (
 	// loginLockWait is how long a grant waits for a lock.
 	loginLockWait = 5 * time.Second
-	// errLoginLater is the answer when a lock holds up the login of a follower. Its data need
-	// nothing of that.
-	errLoginLater = errors.New("a statement of another client has the locks that the login needs")
+	// errLoginLater is the answer when a client of the app holds up the login of a follower. Its data
+	// need nothing of that.
+	errLoginLater = errors.New("another client has the locks or the connections that the login needs")
 )
 
 // lockedOut tells whether a statement ended because of a lock. One that stops the connections to a

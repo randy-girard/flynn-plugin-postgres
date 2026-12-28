@@ -49,7 +49,9 @@ must survive a crash (`TestOtherProcessSettlesACrashedSwitch` stops at each
 controller write). Before a step deletes an instance that no user asked to delete, or
 begins an upgrade, it compares the data (`lost_data.go`, NEW-223): `lostData` for a
 follower or a copy, `dropIf(h.refuseLastCopy)` when only its release names the primary.
-A server that cannot be read is an error (`errDataUnknown`) and no permission. A WAL position
+A server that cannot be read is an error (`errDataUnknown`) and no permission. Ask a primary with
+`readIdentity` (`primary_wal.go`), not with SQL: its app can have every connection of the login in
+use, and a `VACUUM FULL` that waits for a follower stops new ones. A WAL position
 alone does not show that a primary has the data of its follower: one on an older volume passes it, so
 `noteAhead` marks the follower before that. A restart can destroy the data that only such a follower
 has, so a step that restarts a follower asks `ownData` first. Compare followers with each other only

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,20 +27,7 @@ var runSQL = func(connURL, query string) (string, error) {
 	if connURL == "" || query == "" {
 		return "", fmt.Errorf("missing postgres URL or query")
 	}
-	cmd, err := postgres.PsqlURLStatement(connURL, "-t", "-A", "-c", query)
-	if err != nil {
-		return "", err
-	}
-	var out bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), sqlTimeout)
-	defer cancel()
-	if err := runPG(ctx, cmd, nil, &out); err != nil {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("no answer within %s: %w (%w)", sqlTimeout, err, ctx.Err())
-		}
-		return "", err
-	}
-	return out.String(), nil
+	return psqlAnswer(connURL, "-c", query)
 }
 
 // runDump is the dashboard dump of the instance URL's database
@@ -424,7 +410,8 @@ func (h *handler) followerReaders() (map[string]bool, error) {
 // Every statement is idempotent, so a leader that cannot be reached (psql
 // connection failure) is retried for followerReaderRetryTimeout; after that
 // the error wraps errLeaderUnavailable and the API answers a retryable 503.
-// With errLoginLater the follower can start, and tendLogins does the rest.
+// With errLoginLater the follower can start, and tendLogins does the rest. That is no reason to try
+// again here: while writes wait, the follower is what ends that.
 func createFollowerReader(leader, fol *postgres.Instance) error {
 	if leader == nil || fol == nil {
 		return postgres.ErrNotFound
@@ -432,7 +419,7 @@ func createFollowerReader(leader, fol *postgres.Instance) error {
 	deadline := time.Now().Add(followerReaderRetryTimeout)
 	for {
 		err := createFollowerReaderOnce(leader, fol)
-		if err == nil || !pgConnectionFailed(err) {
+		if err == nil || errors.Is(err, errLoginLater) || !pgConnectionFailed(err) {
 			return err
 		}
 		if time.Now().After(deadline) {
@@ -447,16 +434,22 @@ func createFollowerReaderOnce(leader, fol *postgres.Instance) error {
 	if err != nil {
 		return err
 	}
+	// Each write that waits keeps its connection, so an app can soon have all that its login may.
+	full := func(err error) bool { return fol.LoginCanWait && noFreeConnection(err) }
 	if _, err := runSQL(leader.MaintenanceURL(), role); err != nil {
 		err = fmt.Errorf("create follower login on %s: %w", leader.App, err)
-		if fol.LoginCanWait && lockedOut(err) {
+		if fol.LoginCanWait && lockedOut(err) || full(err) {
 			err = fmt.Errorf("%w: %w", errLoginLater, err)
 		}
 		return err
 	}
 	dbs, err := leaderDatabases(leader)
 	if err != nil {
-		return fmt.Errorf("list databases on %s: %w", leader.App, err)
+		err = fmt.Errorf("list databases on %s: %w", leader.App, err)
+		if full(err) {
+			err = fmt.Errorf("%w: %w", errLoginLater, err)
+		}
+		return err
 	}
 	var later error
 	for _, db := range dbs {
@@ -465,7 +458,7 @@ func createFollowerReaderOnce(leader, fol *postgres.Instance) error {
 			continue
 		}
 		err = fmt.Errorf("grant follower login on %s/%s: %w", leader.App, db, err)
-		if !lockedOut(err) {
+		if !lockedOut(err) && !full(err) {
 			return err
 		}
 		later = fmt.Errorf("%w: %w", errLoginLater, err)

@@ -51,6 +51,30 @@ func TestAFollowerThatIsCutOffIsReplaced(t *testing.T) {
 	}
 }
 
+// Writes wait for the follower (DATA-151), and each keeps its connection. The new copy is what ends
+// that, so none of its steps may need one.
+func TestAFollowerIsReplacedWhileTheAppHasEveryConnection(t *testing.T) {
+	r := newCutOffRig(t)
+	r.answersFollowers()
+	r.set(r.leader.App, func(n *pgNode) { n.full = true })
+	r.change(r.leader.App, func(rec *postgres.InstanceRecord) {
+		rec.SyncState = &postgres.SyncState{On: true, Waits: &r.now}
+	})
+	if r.fol.ReaderUser == "" {
+		t.Fatal("fixture: the follower has no login of its own")
+	}
+	r.watch(followerCutOff + 2*autoFailoverTick)
+	if len(r.ctl.created) != 1 {
+		t.Fatalf("created %v, want one replacement", r.ctl.created)
+	}
+	if row := r.ctl.resource("res-fol"); urlApp(row.Env) != r.ctl.created[0] {
+		t.Errorf("the resource names %s, want %s", urlApp(row.Env), r.ctl.created[0])
+	}
+	if !loginWaits(t, r.h, r.ctl.created[0]) {
+		t.Error("nobody knows that its login is not complete")
+	}
+}
+
 // A follower that had more than the promoted one cannot go on to the new timeline. It keeps its
 // connection, and asks for the end of the old one every 5 seconds: a look can see it stream then
 // (DATA-112, measured with postgres 16).

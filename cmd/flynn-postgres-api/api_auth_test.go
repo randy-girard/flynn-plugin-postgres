@@ -14,6 +14,8 @@ func init() {
 	allowUnauthenticatedAPI = func() bool { return true }
 	// A request to a controller that does not exist is tried again for 30 s.
 	os.Setenv("CONTROLLER_URL", httptest.NewServer(http.NotFoundHandler()).URL)
+	// Most tests answer to SQL only.
+	askIdentity = func(string) (string, error) { return "", errNoReplication }
 }
 
 func TestPluginAPIRequiresControllerKey(t *testing.T) {

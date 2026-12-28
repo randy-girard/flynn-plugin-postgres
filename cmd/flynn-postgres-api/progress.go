@@ -313,11 +313,11 @@ func queryFollowerReplay(connURL string) (recovering bool, replay int64, ok bool
 }
 
 func queryWalBytes(connURL string) (int64, bool) {
-	out, err := runSQL(connURL, sqlWalBytes)
+	wal, err := primaryWAL(connURL)
 	if err != nil {
 		return 0, false
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(firstSQLLine(out)), 10, 64)
+	n, err := strconv.ParseInt(wal, 10, 64)
 	if err != nil {
 		return 0, false
 	}

@@ -53,15 +53,6 @@ func readData(inst *postgres.Instance) (d serverData, err error) {
 	return d, nil
 }
 
-// readPrimaryData is readData, and an error for a server that takes no writes.
-func readPrimaryData(primary *postgres.Instance) (serverData, error) {
-	d, err := readData(primary)
-	if err == nil && d.recovery {
-		err = errors.New("it is in recovery")
-	}
-	return d, err
-}
-
 // has tells whether a primary with the data d has all that was replayed from its data had.
 func (d serverData) has(had serverData) bool {
 	return d.system == had.system && d.written >= had.replayed

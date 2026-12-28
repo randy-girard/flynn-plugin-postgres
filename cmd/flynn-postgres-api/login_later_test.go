@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
 	"sync"
@@ -68,26 +69,33 @@ func loginWaits(t *testing.T, h *handler, app string) bool {
 }
 
 // While commits wait for a follower (DATA-151) a statement of a tenant keeps its locks, and only a
-// new follower ends that. So nothing on the way to one may need those locks.
+// new follower ends that. So nothing on the way to one may need those locks, or a connection that
+// counts for the login of the app: a write that waits keeps its own, also when its client has gone.
 func TestAFollowerComesWhileAStatementOfATenantWaits(t *testing.T) {
-	for name, waiting := range map[string]string{
-		"a table":           "ALTER TABLE orders ADD COLUMN note text",
-		"what a user gives": "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO app_a",
-		"the database":      "ALTER DATABASE db_a CONNECTION LIMIT 50",
-		"every connection":  "VACUUM FULL pg_class",
+	const limit = 20 // connections of the login (start.sh)
+	for name, tc := range map[string]struct {
+		waiting string
+		times   int
+		// blocked is how many more clients of the app try to connect meanwhile.
+		blocked int
+	}{
+		"a table":           {"ALTER TABLE orders ADD COLUMN note text", 1, 0},
+		"what a user gives": {"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO app_a", 1, 0},
+		"the database":      {"ALTER DATABASE db_a CONNECTION LIMIT 50", 1, 0},
+		"new connections":   {"VACUUM FULL pg_class", 1, 0},
+		"every connection":  {"INSERT INTO writes VALUES (1)", limit, 0},
+		"new connections, and the app has tried 20 times": {"VACUUM FULL pg_class", 1, limit - 1},
 	} {
 		t.Run(name, func(t *testing.T) {
+			waiting := tc.waiting
 			p := startServer(t)
 			app := p.Resource("a")
-			p.Admin("db_a", "GRANT ALL ON SCHEMA public TO app_a", "CREATE TABLE orders (id int)", "ALTER TABLE orders OWNER TO app_a", "INSERT INTO orders VALUES (1)")
-			run, timeout, lock := runSQL, sqlTimeout, loginLockWait
-			sqlTimeout, loginLockWait = 5*time.Second, 500*time.Millisecond
-			t.Cleanup(func() { runSQL, sqlTimeout, loginLockWait = run, timeout, lock })
-			// The URL of an instance has port 5432 and needs TLS.
-			runSQL = func(url, sql string) (string, error) {
-				_, db := urlUserDB(url)
-				return run(inDatabase(app, db), sql)
-			}
+			p.Admin("db_a", "GRANT ALL ON SCHEMA public TO app_a", "CREATE TABLE orders (id int)", "ALTER TABLE orders OWNER TO app_a", "INSERT INTO orders VALUES (1)",
+				"CREATE TABLE writes (id int)", "ALTER TABLE writes OWNER TO app_a")
+			timeout, lock, retry := sqlTimeout, loginLockWait, followerReaderRetryTimeout
+			sqlTimeout, loginLockWait, followerReaderRetryTimeout = 5*time.Second, 500*time.Millisecond, 3*time.Second
+			t.Cleanup(func() { sqlTimeout, loginLockWait, followerReaderRetryTimeout = timeout, lock, retry })
+			run := onServer(t, func(string) string { return app })
 			h, leader, fol := newLaterRig(t)
 			if err := createUserOnInstance(leader, "clerk", "secretsecret", "db_a"); err != nil {
 				t.Fatal(err)
@@ -106,18 +114,28 @@ func TestAFollowerComesWhileAStatementOfATenantWaits(t *testing.T) {
 			writesWait(t, h, leader.App)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			t.Cleanup(cancel)
-			ended := make(chan error, 1)
-			go func() {
-				out, err := exec.CommandContext(ctx, "psql", from, "-X", "-v", "ON_ERROR_STOP=1", "-c", waiting).CombinedOutput()
-				if err != nil || strings.Contains(string(out), "WARNING") {
-					err = fmt.Errorf("%v: %s", err, out)
-					t.Log(err)
-				}
-				ended <- err
-			}()
+			ended := make(chan error, tc.times)
+			for range tc.times {
+				go func() {
+					out, err := exec.CommandContext(ctx, "psql", from, "-X", "-v", "ON_ERROR_STOP=1", "-c", waiting).CombinedOutput()
+					if err != nil || strings.Contains(string(out), "WARNING") {
+						err = fmt.Errorf("%v: %s", err, out)
+						t.Log(err)
+					}
+					ended <- err
+				}()
+			}
 			eventually(t, "it does not wait", func() bool {
-				return p.Admin("postgres", "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'") == "1"
+				return p.Admin("postgres", "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'") == fmt.Sprint(tc.times)
 			})
+			for range tc.blocked {
+				if err := connectFor(app, time.Second); err == nil {
+					t.Fatal("fixture: a new connection is not blocked")
+				}
+			}
+			if err := connectFor(app, time.Second); tc.times+tc.blocked == limit && (err == nil || !strings.Contains(err.Error(), "too many connections")) {
+				t.Fatalf("fixture: the app has not every connection: %v", err)
+			}
 
 			if err := h.startInstance(fol); err != nil {
 				t.Fatalf("the follower does not start: %v", err)
@@ -133,8 +151,10 @@ func TestAFollowerComesWhileAStatementOfATenantWaits(t *testing.T) {
 			name := postgres.StandbyName(fol.App)
 			f := p.Follow(app, "-c cluster_name="+name) // What its job does.
 			confirmedBy(name)
-			if err := <-ended; err != nil {
-				t.Fatalf("the statement: %v", err)
+			for range tc.times {
+				if err := <-ended; err != nil {
+					t.Fatalf("the statement: %v", err)
+				}
 			}
 
 			h.finishLogins(listedApps(h))
@@ -150,9 +170,121 @@ func TestAFollowerComesWhileAStatementOfATenantWaits(t *testing.T) {
 	}
 }
 
+// identityOf is askIdentity as it is without the init of the tests.
+var identityOf = askIdentity
+
+// onServer sends the statements of the plugin to the servers of a test: the URL of an instance has
+// port 5432 and needs TLS. at is the URL for the host of an instance. It returns runSQL as it was.
+func onServer(t *testing.T, at func(host string) string) func(url, sql string) (string, error) {
+	t.Helper()
+	run, ask := runSQL, askIdentity
+	t.Cleanup(func() { runSQL, askIdentity = run, ask })
+	to := func(raw string) string {
+		_, db := urlUserDB(raw)
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Error(err)
+			return raw
+		}
+		return inDatabase(at(u.Hostname()), db)
+	}
+	runSQL = func(url, sql string) (string, error) { return run(to(url), sql) }
+	askIdentity = func(url string) (string, error) { return identityOf(to(url)) }
+	return run
+}
+
+// connectFor is an error when url takes no connection within d. The client gives up then.
+func connectFor(url string, d time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "psql", url, "-X", "-c", "SELECT 1").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, out)
+	}
+	return nil
+}
+
+// A follower that is broken goes only after the plugin has compared its data with those of the
+// primary, and its replacement counts once it has all that the primary has. So a primary has to
+// answer that while its app uses every connection, and while it takes no new one.
+func TestAPrimaryAnswersWhileItTakesNoConnection(t *testing.T) {
+	for name, tc := range map[string]struct {
+		waiting string
+		times   int
+	}{
+		"every connection is in use": {"INSERT INTO orders VALUES (1)", 20},
+		"new connections wait":       {"VACUUM FULL pg_class", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := startServer(t)
+			app := p.Resource("a")
+			p.Admin("db_a", "GRANT ALL ON SCHEMA public TO app_a", "CREATE TABLE orders (id int)", "ALTER TABLE orders OWNER TO app_a")
+			f := p.Follow(app)
+			timeout := sqlTimeout
+			sqlTimeout = 3 * time.Second
+			t.Cleanup(func() { sqlTimeout = timeout })
+			h, leader, fol := newLaterRig(t)
+			onServer(t, func(host string) string {
+				if strings.Contains(host, fol.App) {
+					return strings.Replace(app, p.Host(), f.Host(), 1)
+				}
+				return app
+			})
+			p.Admin("postgres", "ALTER SYSTEM SET synchronous_standby_names = '\""+postgres.NoStandby+"\"'")
+			p.Admin("postgres", "SELECT pg_reload_conf()")
+			eventually(t, "the setting is not read", func() bool {
+				return strings.Contains(p.Admin("postgres", "SHOW synchronous_standby_names"), postgres.NoStandby)
+			})
+			var writers []*exec.Cmd
+			for range tc.times {
+				c := exec.Command("psql", app, "-X", "-c", tc.waiting)
+				if err := c.Start(); err != nil {
+					t.Fatal(err)
+				}
+				writers = append(writers, c)
+			}
+			eventually(t, "it does not wait", func() bool {
+				return p.Admin("postgres", "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'") == fmt.Sprint(tc.times)
+			})
+
+			for range 3 { // as the watch does
+				at, err := readPosition(postgres.ProbeURL(leader.MaintenanceURL(), ""))
+				if want := p.Admin("postgres", "SELECT pg_wal_lsn_diff(pg_current_wal_flush_lsn(), '0/0')"); err != nil || at != want {
+					t.Errorf("its position is %q, want %s: %v", at, want, err)
+				}
+			}
+			if err := h.answers(leader); err != nil {
+				t.Errorf("it does not answer: %v", err)
+			}
+			if err := h.lostData(leader, fol); err != nil {
+				t.Errorf("the follower cannot be replaced: %v", err)
+			}
+			eventually(t, "nobody sees that the copy is complete", func() bool { return replicaCopyProgress(fol, leader).Ready })
+			if _, err := readPrimaryData(fol); err == nil {
+				t.Error("a follower counts as a primary")
+			}
+			if n := p.Admin("postgres", "SELECT count(*) FROM pg_locks WHERE NOT granted"); n != "0" {
+				t.Errorf("%s connections of the plugin stay on the primary", n)
+			}
+
+			p.Admin("postgres", "ALTER SYSTEM RESET synchronous_standby_names")
+			p.Admin("postgres", "SELECT pg_reload_conf()")
+			for _, c := range writers {
+				if err := c.Wait(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
 func TestALoginThatWaits(t *testing.T) {
 	locked := errors.New("psql: exit status 1: ERROR:  canceling statement due to lock timeout")
 	silent := fmt.Errorf("no answer within 1m0s: signal: killed (%w)", context.DeadlineExceeded)
+	full := errors.New(`psql: exit status 2: psql: error: connection to server at "10.0.0.1", port 5432 failed: FATAL:  too many connections for role "app_a"`)
+	retry, pause := followerReaderRetryTimeout, followerReaderRetryDelay
+	followerReaderRetryTimeout, followerReaderRetryDelay = 20*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { followerReaderRetryTimeout, followerReaderRetryDelay = retry, pause })
 	for name, tc := range map[string]struct {
 		statement string
 		err       error
@@ -166,6 +298,11 @@ func TestALoginThatWaits(t *testing.T) {
 		"a grant fails":                             {statement: "GRANT SELECT ON ALL TABLES", err: errors.New("ERROR: deadlock detected")},
 		"the primary has no answer":                 {statement: "CREATE ROLE", err: silent},
 		"no answer while writes wait":               {statement: "CREATE ROLE", err: silent, waits: true, starts: true},
+		"every connection is in use":                {statement: "CREATE ROLE", err: full},
+		"all in use while writes wait":              {statement: "CREATE ROLE", err: full, waits: true, starts: true},
+		"all in use for the list of databases":      {statement: "FROM pg_database", err: full, waits: true, starts: true},
+		"all in use for a grant":                    {statement: "GRANT SELECT ON ALL TABLES", err: full, waits: true, starts: true},
+		"it is down while writes wait":              {statement: "CREATE ROLE", err: errors.New("psql: exit status 2: connection refused"), waits: true},
 		"the role is refused while the writes wait": {statement: "CREATE ROLE", err: errors.New("ERROR: permission denied"), waits: true},
 	} {
 		t.Run(name, func(t *testing.T) {
