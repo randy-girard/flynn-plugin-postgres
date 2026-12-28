@@ -53,6 +53,8 @@ type promoteOptions struct {
 	// replayed it. Only an auto-failover follower or platform replica.
 	PrimaryDown bool
 	Target      int64
+	// ReadAt is when that was. It is zero when Target is where the primary shut down.
+	ReadAt time.Time
 	// Down are the jobs of the lost primary at that moment. When it ran since, its host
 	// was back, and the failover is undone.
 	Down []*ct.Job
@@ -203,7 +205,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 		if behind, why := h.failoverTargetBehind(fol, opts.Target); behind {
 			return nil, fmt.Errorf("promote refused: follower %s: %s (primary %s was last seen at WAL %d); nothing was changed", fol.App, why, leader.App, opts.Target)
 		}
-		sw.target, sw.haveTarget, sw.down = opts.Target, true, opts.Down
+		sw.target, sw.haveTarget, sw.readAt, sw.down = opts.Target, true, opts.ReadAt, opts.Down
 	} else {
 		if err := h.refuseRunsOn(leader, fol); err != nil {
 			return nil, fmt.Errorf("promote refused: %w", err)
@@ -278,6 +280,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	res, err := record(fol.ID)
 	if err == nil {
 		res.Warning = h.missing(sw)
+		res.PreviousLeader.LostAfter = sw.lostAfter
 		h.emitPromoted(res, opts)
 		opts.Note = sw.note
 		err = h.recordPromotion(res, opts)
@@ -370,11 +373,14 @@ func (h *handler) emitPromoted(res *postgres.PromoteResult, opts promoteOptions)
 	if opts.PrimaryDown {
 		code, reason = postgres.CodeFailover, "reason=auto"
 	}
-	fromApp, toApp := "", res.Promoted.App
+	fromApp, toApp, lost := "", res.Promoted.App, ""
 	if res.PreviousLeader != nil {
 		fromApp = res.PreviousLeader.App
+		if lost = postgres.LostWrites(fromApp, res.PreviousLeader.LostAfter); lost != "" {
+			lost = "; " + lost
+		}
 	}
-	h.emitTopology(code, res.Promoted, fromApp, toApp, reason)
+	h.emitTopology(code, res.Promoted, fromApp, toApp, reason+lost)
 	if res.PreviousLeader != nil && res.PreviousLeader.Role == postgres.RoleDeposed {
 		h.emitTopology(postgres.CodeDeposed, res.PreviousLeader, fromApp, toApp, reason)
 	}

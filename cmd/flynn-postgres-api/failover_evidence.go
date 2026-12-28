@@ -148,14 +148,35 @@ func (h *handler) now() time.Time {
 	return time.Now()
 }
 
+// primaryEnd is the last known WAL position of a primary that is gone, and when it was read. A
+// zero time says that the primary shut down there, so nothing comes after it.
+type primaryEnd struct {
+	wal    int64
+	readAt time.Time
+}
+
+func endAt(seen pluginkit.Sighting) (primaryEnd, error) {
+	wal, err := strconv.ParseInt(seen.Position, 10, 64)
+	return primaryEnd{wal, seen.At}, err
+}
+
 // lastPosition is the position of the last sighting of the primary app, whose last
 // job ended at stopped (pluginkit.Sightings).
-func (h *handler) lastPosition(app string, jobs []*ct.Job, stopped time.Time) (int64, error) {
+func (h *handler) lastPosition(app string, jobs []*ct.Job, stopped time.Time) (primaryEnd, error) {
 	seen, err := h.sightings.Last(app, jobs, stopped, h.now(), failoverSampleMaxAge)
 	if err != nil {
-		return 0, err
+		return primaryEnd{}, err
 	}
-	return strconv.ParseInt(seen.Position, 10, 64)
+	return endAt(seen)
+}
+
+// volumeOfLast is the volume of the job of jobs that had one last, "" when it is not known.
+func volumeOfLast(jobs []*ct.Job) string {
+	last := pluginkit.LastJob(slices.DeleteFunc(slices.Clone(jobs), func(j *ct.Job) bool { return j == nil || len(j.VolumeIDs) == 0 }))
+	if last == nil {
+		return ""
+	}
+	return strings.Join(last.VolumeIDs, ",")
 }
 
 // refuseRunning asks the primary leader, whose job the controller lists as down, once
@@ -227,7 +248,7 @@ func (h *handler) considerCrashLoop(t *workTask, down *failoverDowntime, fol, le
 		h.targetWaits(down, fol, leader.App, primaryChanges, err)
 		return // Somebody restarts or replaces it.
 	}
-	target, err := h.crashPosition(leader, fol, jobs)
+	end, err := h.crashPosition(leader, fol, jobs)
 	why := ""
 	switch {
 	case errors.Is(err, pluginkit.ErrNoCrashLoop):
@@ -241,7 +262,7 @@ func (h *handler) considerCrashLoop(t *workTask, down *failoverDowntime, fol, le
 	case err != nil:
 		why = err.Error()
 	default:
-		_, why = h.failoverTargetBehind(fol, target)
+		_, why = h.failoverTargetBehind(fol, end.wal)
 	}
 	if why != "" {
 		if down.firstNote(note, why) {
@@ -250,7 +271,7 @@ func (h *handler) considerCrashLoop(t *workTask, down *failoverDowntime, fol, le
 		return
 	}
 	if t.moveTo(h.promotes) == nil {
-		h.failOver(down, note, fol, leader, promoteOptions{PrimaryDown: true, Crashing: true, Target: target, Task: t}, "reason", "crash loop")
+		h.failOver(down, note, fol, leader, promoteOptions{PrimaryDown: true, Crashing: true, Target: end.wal, Task: t}, "reason", "crash loop")
 	}
 }
 
@@ -269,16 +290,16 @@ func (h *handler) crashNote(name string) string {
 
 // crashPosition is the last known position of the primary leader when it is in a crash
 // loop, and nobody restarts, changes or replaces it.
-func (h *handler) crashPosition(leader, fol *postgres.Instance, jobs []*ct.Job) (int64, error) {
+func (h *handler) crashPosition(leader, fol *postgres.Instance, jobs []*ct.Job) (primaryEnd, error) {
 	seen, err := h.sightings.CrashFailover(h.client, leader.App, fol.App, jobs, h.releasesInUse, h.now(), failoverSampleMaxAge)
 	return h.positionAtStop(leader.App, jobs, seen, err)
 }
 
 // positionAtStop is the position of seen. When the primary app, which had jobs, shut down
 // cleanly and postgres has not started since, that stop says exactly how far it was.
-func (h *handler) positionAtStop(app string, jobs []*ct.Job, seen pluginkit.Sighting, err error) (int64, error) {
+func (h *handler) positionAtStop(app string, jobs []*ct.Job, seen pluginkit.Sighting, err error) (primaryEnd, error) {
 	if err != nil && !errors.Is(err, pluginkit.ErrNoSighting) {
-		return 0, err
+		return primaryEnd{}, err
 	}
 	if i := slices.IndexFunc(jobs, pluginkit.JobWaits); i >= 0 {
 		if end, ok := h.stoppedTarget(app, jobs[i].ReleaseID); ok {
@@ -286,9 +307,9 @@ func (h *handler) positionAtStop(app string, jobs []*ct.Job, seen pluginkit.Sigh
 		}
 	}
 	if err != nil {
-		return 0, err
+		return primaryEnd{}, err
 	}
-	return strconv.ParseInt(seen.Position, 10, 64)
+	return endAt(seen)
 }
 
 // beginCrashFailover asks the primary leader once more right before the failover stops it,
@@ -301,19 +322,19 @@ func (h *handler) beginCrashFailover(leader, fol *postgres.Instance) (int64, []*
 		return 0, nil, err
 	}
 	h.look(leader, jobs, at)
-	target, err := h.crashPosition(leader, fol, jobs)
+	end, err := h.crashPosition(leader, fol, jobs)
 	if err != nil {
 		return 0, nil, err
 	}
-	return target, jobs, pluginkit.BeginCrashFailover(h.client, leader.App, fol.App, h.now())
+	return end.wal, jobs, pluginkit.BeginCrashFailover(h.client, leader.App, fol.App, h.now())
 }
 
 // crashTarget is the position that the follower must have when the failover has stopped
 // the primary of sw. That one can have run once more since beginCrashFailover.
-func (h *handler) crashTarget(sw *dbSwitch) (int64, error) {
+func (h *handler) crashTarget(sw *dbSwitch) (primaryEnd, error) {
 	jobs, err := h.listAppJobs(sw.leader.App)
 	if err != nil {
-		return 0, err
+		return primaryEnd{}, err
 	}
 	seen, err := h.sightings.CrashStopped(sw.leader.App, sw.crashing, jobs, h.now(), failoverSampleMaxAge)
 	return h.positionAtStop(sw.leader.App, sw.crashing, seen, err)
@@ -568,9 +589,9 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 			stopped = *last.UpdatedAt
 		}
 	}
-	target, ok := h.stoppedTarget(leader.App, release)
+	end, ok := h.stoppedTarget(leader.App, release)
 	if !ok {
-		target, err = h.lastPosition(leader.App, jobs, stopped)
+		end, err = h.lastPosition(leader.App, jobs, stopped)
 		switch {
 		case errors.Is(err, pluginkit.ErrRunsOn):
 			if down.firstNote(fol.ID, "runs on") {
@@ -589,7 +610,7 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 			return
 		}
 	}
-	if behind, why := h.failoverTargetBehind(fol, target); behind {
+	if behind, why := h.failoverTargetBehind(fol, end.wal); behind {
 		if down.firstNote(fol.ID, why) {
 			msg := "failover target not promotable"
 			if why != stillConnected { // A forced promote would make a second primary.
@@ -612,7 +633,7 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 		h.targetWaits(down, fol, leader.App, "the primary has a job again, or the controller does not list its jobs", nil)
 		return
 	}
-	h.failOver(down, fol.ID, fol, leader, promoteOptions{PrimaryDown: true, Target: target, Down: jobs, Task: t}, "primary_down_for", downFor.Truncate(time.Second))
+	h.failOver(down, fol.ID, fol, leader, promoteOptions{PrimaryDown: true, Target: end.wal, ReadAt: end.readAt, Down: jobs, Task: t}, "primary_down_for", downFor.Truncate(time.Second))
 }
 
 // primaryChanges is why a target waits while the switch of its primary is stored.
@@ -651,15 +672,15 @@ const primaryRunsOn = "the primary still runs, and the controller lists its job 
 // stoppedTarget is the position that a follower must have replayed to have
 // every write of a primary that shut down cleanly on release, for example
 // because its host was drained. It is known also when no API process saw it.
-func (h *handler) stoppedTarget(app, release string) (int64, bool) {
+func (h *handler) stoppedTarget(app, release string) (primaryEnd, bool) {
 	if h.records == nil || release == "" {
-		return 0, false
+		return primaryEnd{}, false
 	}
 	rec, _, err := h.records.Get(app)
 	if err != nil || !rec.Stopped || rec.Release != release {
-		return 0, false
+		return primaryEnd{}, false
 	}
-	return rec.WAL + 1, true
+	return primaryEnd{wal: rec.WAL + 1}, true
 }
 
 const stillConnected = "still connected to the primary, so that can run"

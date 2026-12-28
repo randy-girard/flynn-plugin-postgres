@@ -160,6 +160,9 @@ func runInfoTask(resource string) error {
 	if info.CutOff != "" {
 		fmt.Printf("cut_off\t%s\n", info.CutOff)
 	}
+	for _, lost := range info.Failovers {
+		fmt.Printf("failover\t%s\n", lost)
+	}
 	if len(info.Attachments) == 0 {
 		fmt.Printf("attached\t-\n")
 		return nil

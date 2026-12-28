@@ -142,6 +142,8 @@ type Instance struct {
 	NextPassword string `json:"-"`
 	// HadMore is EnvHadMore in the instance's release.
 	HadMore string `json:"-"`
+	// LostAfter is EnvLostAfter in the release of a deposed primary.
+	LostAfter string `json:"-"`
 	// Starting is set while this process creates the instance's app. Until
 	// then a missing app does not mean that the instance was deleted.
 	Starting bool `json:"-"`
@@ -216,6 +218,9 @@ type Info struct {
 	TLS string `json:"tls,omitempty"`
 	// CutOff says what a primary with followers does when its host is cut off.
 	CutOff string `json:"cut_off,omitempty"`
+	// Failovers says what the failovers that led to this primary can have lost, each one that
+	// can (LostWrites). It is there as long as the volume with these writes is.
+	Failovers []string `json:"failovers,omitempty"`
 	*pluginkit.ImageStatus
 }
 
@@ -820,7 +825,7 @@ func (s *Store) Refresh(live *Instance) *Instance {
 	inst.ReadOnly = live.ReadOnly
 	inst.AutoFailover = live.AutoFailover
 	inst.PlatformReplica = live.PlatformReplica
-	inst.HadMore = live.HadMore
+	inst.HadMore, inst.LostAfter = live.HadMore, live.LostAfter
 	inst.ServiceAlias = ""
 	if live.Role == RolePrimary {
 		// A retired primary keeps the name in its release, for the promote that
@@ -1610,6 +1615,7 @@ func InstanceFromEnv(id, app string, env map[string]string) *Instance {
 		inst.Role = RoleDeposed
 		inst.ReadOnly = true
 		inst.LeaderID = firstNonEmpty(env["FLYNN_POSTGRES_LEADER"], inst.LeaderID)
+		inst.LostAfter = strings.TrimSpace(env[EnvLostAfter])
 	} else if strings.TrimSpace(env["FLYNN_POSTGRES_PRIMARY_URL"]) != "" || strings.EqualFold(role, "follower") || strings.TrimSpace(env["FLYNN_POSTGRES_LEADER"]) != "" {
 		inst.Role = RoleFollower
 		inst.ReadOnly = true

@@ -72,7 +72,7 @@ func (h *handler) waitCutOff(sw *dbSwitch) error {
 		if rec, _, err := h.records.Get(name); err == nil && rec.Stopped {
 			if sw.kind == switchFailover {
 				// It reached discoverd until now, so it can have more than the watch saw.
-				sw.target, sw.haveTarget = max(sw.target, rec.WAL+1), true
+				sw.target, sw.haveTarget, sw.readAt = max(sw.target, rec.WAL+1), true, time.Time{}
 			}
 			return nil
 		}

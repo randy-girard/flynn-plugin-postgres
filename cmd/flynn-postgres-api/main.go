@@ -465,6 +465,10 @@ func (h *handler) info(w http.ResponseWriter, _ *http.Request, p httprouter.Para
 	info.CrashLoop = h.crashNote(info.App)
 	info.TLS = h.tlsState(inst)
 	info.CutOff = h.cutOffState(inst, info.Followers)
+	if info.Failovers, err = h.lostWrites(inst); err != nil {
+		writeAPIError(w, err)
+		return
+	}
 	httphelper.JSON(w, 200, info)
 }
 

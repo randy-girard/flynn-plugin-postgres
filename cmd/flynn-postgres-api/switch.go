@@ -109,9 +109,13 @@ type dbSwitch struct {
 	promoted *postgres.Instance
 	// leaderRelease is the release that the primary runs on.
 	leaderRelease string
-	// target is a WAL position that fol must have replayed.
+	// target is a WAL position that fol must have replayed. readAt is when a failover read it
+	// from leader, zero when leader shut down there.
 	target     int64
 	haveTarget bool
+	readAt     time.Time
+	// lostAfter is EnvLostAfter for leader.
+	lostAfter string
 	// applied is how far fol is when the primary is stopped and fol has replayed all.
 	applied followerWAL
 	// note is that of the stored switch.
@@ -665,6 +669,10 @@ func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 			if sw.kind != switchUpgrade {
 				deposed.LeaderID = sw.fol.ID
 			}
+			if !sw.readAt.IsZero() {
+				sw.lostAfter = postgres.LostAfter(sw.target, sw.readAt, volumeOfLast(slices.Concat(sw.down, sw.crashing)))
+			}
+			deposed.LostAfter = sw.lostAfter
 			if err := h.stampIsolatedRole(&deposed); err != nil {
 				return fmt.Errorf("stamp %s deposed: %w", sw.leader.App, err)
 			}
@@ -715,7 +723,7 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 		if err != nil {
 			return fmt.Errorf("read how far primary %s was when it stopped: %w", sw.leader.App, err)
 		}
-		sw.target = end
+		sw.target, sw.readAt = end.wal, end.readAt
 	} else if sw.down != nil {
 		if err := h.refuseRanAgain(sw.leader, sw.down); err != nil {
 			return err

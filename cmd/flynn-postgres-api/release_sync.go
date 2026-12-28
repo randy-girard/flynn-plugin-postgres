@@ -53,8 +53,10 @@ func (h *handler) liveInstances() ([]liveInstance, error) {
 }
 
 // everyInstance is liveInstances and the ones that are being deleted.
-func (h *handler) everyInstance() ([]liveInstance, error) {
-	apps, err := h.client.AppList()
+func (h *handler) everyInstance() ([]liveInstance, error) { return instancesOf(h.client) }
+
+func instancesOf(c pluginkit.AppReleaser) ([]liveInstance, error) {
+	apps, err := c.AppList()
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +65,7 @@ func (h *handler) everyInstance() ([]liveInstance, error) {
 		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) {
 			continue
 		}
-		rel, err := h.client.GetAppRelease(app.ID)
+		rel, err := c.GetAppRelease(app.ID)
 		if isNotFound(err) || (err == nil && rel == nil) {
 			continue
 		}
@@ -179,6 +181,32 @@ func (h *handler) retiredFor(fol *postgres.Instance) (all []liveInstance, old *l
 		}
 	}
 	return all, nil, nil
+}
+
+// lostWrites is what the failovers that led to the primary inst can have lost, the last one
+// first. A retired primary names the one that took its place.
+func (h *handler) lostWrites(inst *postgres.Instance) ([]string, error) {
+	if h.client == nil || inst.Role != postgres.RolePrimary {
+		return nil, nil
+	}
+	all, err := instancesOf(h.releases.Reader(h.client))
+	if err != nil {
+		return nil, fmt.Errorf("%w: look for the primaries before %s: %w", errControllerUnavailable, inst.App, err)
+	}
+	var lost []string
+	for led := []*postgres.Instance{inst}; len(led) > 0; led = led[1:] {
+		all = slices.DeleteFunc(all, func(l liveInstance) bool {
+			if !l.follows(led[0]) {
+				return false
+			}
+			if text := postgres.LostWrites(l.App, l.LostAfter); text != "" {
+				lost = append(lost, text)
+			}
+			led = append(led, l.Instance)
+			return true
+		})
+	}
+	return lost, nil
 }
 
 // restartAsPrimary starts fol on its release, which says primary. Its follower

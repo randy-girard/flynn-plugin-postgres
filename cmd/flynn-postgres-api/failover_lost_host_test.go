@@ -443,8 +443,8 @@ func TestACleanStopCountsForItsReleaseOnly(t *testing.T) {
 	if err := o.h.records.Put(o.leader.App, postgres.InstanceRecord{Release: "rel-1", Role: "primary", Stopped: true, WAL: 7}, index); err != nil {
 		t.Fatal(err)
 	}
-	if wal, ok := o.h.stoppedTarget(o.leader.App, "rel-1"); !ok || wal != 8 {
-		t.Errorf("rel-1: %d %v", wal, ok)
+	if wal, ok := o.h.stoppedTarget(o.leader.App, "rel-1"); !ok || wal != (primaryEnd{wal: 8}) {
+		t.Errorf("rel-1: %+v %v", wal, ok)
 	}
 	if _, ok := o.h.stoppedTarget(o.leader.App, "rel-2"); ok {
 		t.Error("rel-2 never stopped cleanly")

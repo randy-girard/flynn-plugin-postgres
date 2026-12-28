@@ -359,6 +359,15 @@ them. When nothing is promoted, for example because the network is back within a
 nothing is lost. Only synchronous replication would rule the loss out, and the plugin does
 not have it.
 
+After a failover that can have lost writes, the log of the instance (event P13) and `pg:info`, in
+the line `failover`, say what: `writes that <old primary> acknowledged after <time> (WAL position
+<position>) can be missing. Its volume <id> keeps them`. The time is when the plugin read that
+position, and the new primary has everything up to it. Each failover that led to the primary has
+its line, until its old primary is destroyed. There is none when the old primary had shut down
+cleanly, or when an older version of the plugin did the failover. The API process writes it into
+the release of the old primary (`FLYNN_POSTGRES_LOST_AFTER`) before the follower starts as the
+primary.
+
 An instance on an image from before this does not stop itself, until `pg:maintenance`.
 `pg:info` says it in the line `cut_off`, and also when the primary did it last.
 

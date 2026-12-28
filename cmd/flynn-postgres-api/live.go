@@ -588,6 +588,11 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	} else if inst.HadMore != "" {
 		env[postgres.EnvHadMore] = inst.HadMore
 	}
+	if inst.Role != postgres.RoleDeposed {
+		delete(env, postgres.EnvLostAfter)
+	} else if inst.LostAfter != "" {
+		env[postgres.EnvLostAfter] = inst.LostAfter
+	}
 	return env
 }
 
