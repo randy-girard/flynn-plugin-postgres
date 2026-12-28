@@ -186,7 +186,24 @@ func (i *instance) again(why string) {
 	i.stop()
 }
 
-// standDown is a stop of postgres by its own job. The zero value is none.
+// shortRun is less than postgres has to run before the job starts it again after its end. A server
+// that ends again and again is one for the scheduler, which waits longer each time.
+const shortRun = time.Minute
+
+// ended is for a postgres that clients could find, and that has ended. That of a follower ends
+// with each crash of one of its processes (startArgs). The job starts it again then.
+func (i *instance) ended() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.role != "follower" || i.stopping || !i.down.at.IsZero() || boottime()-i.since < shortRun {
+		return
+	}
+	i.down = standDown{at: time.Now().UTC().Truncate(time.Second)}
+	fmt.Printf("postgres starts again: it has ended: %v\n", i.err)
+}
+
+// standDown is a stop of postgres by its own job, or an end after which that starts it again. The
+// zero value is none.
 type standDown struct {
 	at     time.Time
 	cutOff bool

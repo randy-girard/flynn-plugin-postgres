@@ -34,6 +34,12 @@ func (i *instance) startArgs() []string {
 		// primary the name would also be that of a copy that pg_basebackup makes.
 		args = append(args, "-c", "cluster_name="+postgres.StandbyName(i.service))
 	}
+	if i.role == "follower" {
+		// After the crash of one of its processes the postmaster would begin recovery again with these
+		// arguments, and they have to be those for the WAL that is there then. So it ends, and the job
+		// starts it again (ended). A primary goes on by itself.
+		args = append(args, "-c", "restart_after_crash=off")
+	}
 	if exists(filepath.Join(dataDir, "recovery.signal")) {
 		args = append(args, "-c", "restore_command=false", "-c", "hot_standby=off")
 	} else if i.role != "follower" {

@@ -380,6 +380,9 @@ func TestAFollowerGivesItsNameOnlyToAPrimaryThatCountsNames(t *testing.T) {
 			if tc.named {
 				want = append(want, "-c", "cluster_name=pg")
 			}
+			if tc.role == "follower" {
+				want = append(want, "-c", "restart_after_crash=off")
+			}
 			if rec := mustRecord(t, records); rec.Named != tc.named || !rec.CountsNames || !rec.NewTimeline || !slices.Equal(i.args(), want) {
 				t.Errorf("named %v, counts names %v, postgres gets %q", rec.Named, rec.CountsNames, i.args())
 			}

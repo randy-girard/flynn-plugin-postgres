@@ -239,6 +239,111 @@ func TestAFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
 	}
 }
 
+// crash kills a process of a client, as the kernel does when there is no memory left. The job starts
+// a server that ends then (instance.ended).
+func crash(t *testing.T, s *pgtest.Server, role string) {
+	t.Helper()
+	client := exec.Command("psql", s.URL("postgres"), "-X", "-c", "SELECT pg_sleep(60)")
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var pids []int
+	within(t, s, 20*time.Second, "no session", func() bool { pids = children(s, "SELECT"); return len(pids) > 0 })
+	if err := syscall.Kill(pids[0], syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Wait()
+	for end := time.Now().Add(5 * time.Second); s.Runs() && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !s.Runs() {
+		begin(t, s, role)
+	}
+	until(t, s, "SELECT 1", "1")
+}
+
+// The postmaster starts recovery again by itself after the crash of a client's process, with the
+// arguments of the start before. For a follower they have to be new each time.
+func TestAFollowerThatHadMoreKeepsItsDataOverCrashes(t *testing.T) {
+	t.Parallel()
+	for _, more := range []int{1, 100, 300000} {
+		t.Run(strconv.Itoa(more), func(t *testing.T) {
+			t.Parallel()
+			h := newHistory(t)
+			begin(t, restarted(h.g), "follower")
+			h.f.Stop("fast")
+			h.write(h.p, "lost", more)
+			h.same(h.g)
+			h.p.Stop("immediate")
+			h.promote(h.f)
+			h.write(h.f, "after", 10)
+			heard(t, h.g)
+			own := fmt.Sprintf("first:100 lost:%d", more)
+			for n := range 3 {
+				h.write(h.f, "after", 100000)
+				crash(t, h.g, "follower")
+				time.Sleep(3 * time.Second)
+				if got := h.g.Admin("postgres", sqlRows); got != own {
+					t.Fatalf("after crash %d it has %q, want %q", n+1, got, own)
+				}
+			}
+		})
+	}
+}
+
+func restarted(s *pgtest.Server) *pgtest.Server { s.Stop("fast"); return s }
+
+// A primary takes writes again by itself, also one that was a follower before.
+func TestAPrimaryGoesOnAfterACrash(t *testing.T) {
+	t.Parallel()
+	h := newHistory(t)
+	begin(t, restarted(h.f), "follower")
+	h.same(h.f)
+	h.p.Stop("fast")
+	h.f.Stop("fast")
+	h.promote(h.f)
+	h.write(h.f, "after", 10)
+	at := h.f.Admin("postgres", sqlTimeline)
+	const sqlStarted = "SELECT pg_postmaster_start_time()"
+	started := h.f.Admin("postgres", sqlStarted)
+	for range 2 {
+		crash(t, h.f, "primary")
+		until(t, h.f, sqlWritable, "t")
+		h.write(h.f, "after", 10)
+	}
+	if got := h.f.Admin("postgres", sqlStarted); got != started {
+		t.Error("its job had to start it")
+	}
+	if got := h.f.Admin("postgres", sqlRows); got != "after:30 first:100" || h.f.Admin("postgres", sqlTimeline) != at {
+		t.Errorf("it has %q on timeline %s, want that of before, %s", got, h.f.Admin("postgres", sqlTimeline), at)
+	}
+}
+
+func TestTheJobStartsAFollowerAgainThatEnded(t *testing.T) {
+	for name, tc := range map[string]struct {
+		role     string
+		ran      time.Duration
+		stopping bool
+		down     standDown
+		again    bool
+	}{
+		"a follower":                  {role: "follower", ran: time.Hour, again: true},
+		"a primary":                   {role: "primary", ran: time.Hour},
+		"it ran only for a moment":    {role: "follower", ran: shortRun - 10*time.Second},
+		"the job stops":               {role: "follower", ran: time.Hour, stopping: true},
+		"the job starts it again now": {role: "follower", ran: time.Hour, down: standDown{at: time.Unix(1, 0), cutOff: true}},
+	} {
+		i := &instance{role: tc.role, since: boottime() - tc.ran, stopping: tc.stopping, down: tc.down, err: errors.New("exit status 1")}
+		i.ended()
+		if got := i.stoodDown(); tc.again != (got != tc.down) || tc.again && (got.at.IsZero() || got.cutOff) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	if src := string(mustReadFile(t, "serve.go")); !strings.Contains(src, "\t<-inst.exited\n\tinst.ended()\n\treturn inst.err\n") {
+		t.Error("runPostgres does not call it")
+	}
+}
+
 const sqlInsertAt = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::bigint"
 
 // fillPage writes a record in the primary that ends where a page of the WAL ends.
@@ -1193,7 +1298,7 @@ func TestTheSignalFilesOfARole(t *testing.T) {
 
 // What postgres gets after the files of the role are there.
 func TestTheArgumentsOfARole(t *testing.T) {
-	const promote, own = "-c restore_command=false -c hot_standby=off", "-c recovery_target_timeline=current"
+	const promote, own, ends = "-c restore_command=false -c hot_standby=off", "-c recovery_target_timeline=current", "-c restart_after_crash=off"
 	left := at("0/4002000", 1, "0/4003290", 1)
 	for name, tc := range map[string]struct {
 		role, signal, control string
@@ -1203,9 +1308,9 @@ func TestTheArgumentsOfARole(t *testing.T) {
 		"a primary":                     {role: "primary", control: left},
 		"a promote":                     {role: "primary", signal: "recovery", control: at("0/3000060", 1, "0/4001000", 1), want: promote},
 		"a promote of one that left":    {role: "primary", signal: "recovery", control: left, want: promote + " " + own},
-		"a follower":                    {role: "follower", signal: "standby", control: at("0/3000060", 1, "0/4001000", 1)},
-		"a follower that left":          {role: "follower", signal: "standby", control: left, want: own},
-		"no answer from pg_controldata": {role: "follower", signal: "standby", control: left, err: io.EOF},
+		"a follower":                    {role: "follower", signal: "standby", control: at("0/3000060", 1, "0/4001000", 1), want: ends},
+		"a follower that left":          {role: "follower", signal: "standby", control: left, want: ends + " " + own},
+		"no answer from pg_controldata": {role: "follower", signal: "standby", control: left, err: io.EOF, want: ends},
 	} {
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, "pg_wal"), 0o700); err != nil {

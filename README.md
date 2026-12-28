@@ -683,7 +683,9 @@ A failover or a promote is another case. A second follower can have more than th
 one, and what only it had is lost with the failover. The promoted server begins a new timeline,
 so postgres does not let such a follower go on: it keeps its own data, can be read, and gets
 nothing new (state `waiting` in `pg_stat_wal_receiver`, or no connection). That holds also when its
-processes are killed: each start reads in its WAL whether it had more. All other followers
+processes are killed: each start of postgres by its job reads in its WAL whether it had more. So a
+follower has `restart_after_crash=off`. When one of its processes crashes, postgres ends, and the
+job starts it again after a few seconds. A primary recovers by itself. All other followers
 change to the new timeline by themselves. A server on an image from before this stays on its
 timeline when it is promoted. There postgres would let such a follower connect, and after a restart
 it would follow with a mix of the data of both. So the plugin compares the followers while no primary runs, after

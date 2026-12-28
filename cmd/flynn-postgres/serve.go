@@ -174,6 +174,7 @@ func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *at
 
 	logInstanceTopology()
 	<-inst.exited
+	inst.ended()
 	return inst.err
 }
 
