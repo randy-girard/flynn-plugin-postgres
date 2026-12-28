@@ -371,7 +371,7 @@ func writeDash(w http.ResponseWriter, sess *dashui.Session, title, body string) 
 
 func (h *handler) dashOverview(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
 	insts := h.instancesFor(sess)
-	writeDash(w, sess, "Postgres", h.images().HTML("pg", instanceApps(insts)...)+overviewHTML(insts))
+	writeDash(w, sess, "Postgres", h.images().HTML("pg", instanceApps(insts)...)+h.overviewHTML(insts))
 }
 
 func (h *handler) dashMetrics(w http.ResponseWriter, _ *http.Request, sess *dashui.Session) {
@@ -423,7 +423,7 @@ func (h *handler) dashCard(w http.ResponseWriter, _ *http.Request, sess *dashui.
 			}
 		}
 	}
-	details := mergeDetails(map[string]string{"tls": "on", "nodes": "1"}, postgres.EngineCardDetails(insts))
+	details := mergeDetails(map[string]string{"tls": h.tlsCard(insts), "nodes": "1"}, postgres.EngineCardDetails(insts))
 	maps.Copy(details, h.images().Card("pg", instanceApps(insts)...))
 	dashui.WriteJSON(w, 200, dashui.Card{
 		Status:   status,
@@ -1836,7 +1836,7 @@ func (h *handler) dashRestore(w http.ResponseWriter, r *http.Request, sess *dash
 	dashui.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func overviewHTML(insts []*postgres.Instance) string {
+func (h *handler) overviewHTML(insts []*postgres.Instance) string {
 	var b strings.Builder
 	if len(insts) == 0 {
 		b.WriteString(`<div class="card"><p class="muted">No Postgres resource is attached to this app.</p></div>`)
@@ -1848,7 +1848,7 @@ func overviewHTML(insts []*postgres.Instance) string {
 			health = "unexpected node count"
 		}
 		fmt.Fprintf(&b, `<div class="card"><p class="ok">Health: %s</p>`, html.EscapeString(health))
-		b.WriteString(`<p>TLS: on. The attachment URLs use <code>sslmode=require</code>. The server also accepts a client that asks for a connection without TLS, so use TLS in every client, above all through <code>addons:expose</code>.</p>`)
+		b.WriteString(h.tlsHTML(inst))
 		fmt.Fprintf(&b, `<p>Nodes: <code>%d</code> · volume <code>%s</code> · app <code>%s</code></p>`, inst.Nodes, html.EscapeString(inst.Volume), html.EscapeString(inst.App))
 		b.WriteString(`<table><tr><th>Env</th><th>Value</th></tr>`)
 		for _, att := range inst.Attachments {

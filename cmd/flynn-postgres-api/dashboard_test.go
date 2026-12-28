@@ -307,34 +307,6 @@ func TestDashReplicationUpgradeButton(t *testing.T) {
 	}
 }
 
-// pg_hba.conf has host rules, not hostssl, so the pages must not say that TLS
-// is required (DATA-36).
-func TestOverviewDoesNotSayTLSIsRequired(t *testing.T) {
-	script, err := os.ReadFile("../../start.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(script), "hostssl") {
-		t.Fatal("start.sh refuses plaintext now: change the texts")
-	}
-	page := overviewHTML([]*postgres.Instance{{App: "postgres-a", Nodes: 1}})
-	if !strings.Contains(page, "accepts a client that asks for a connection without TLS") || strings.Contains(page, "<code>required</code>") {
-		t.Fatal(page)
-	}
-}
-
-func TestCardDoesNotSayTLSIsRequired(t *testing.T) {
-	t.Setenv("DASHBOARD_SSO_OPTIONAL", "1")
-	req := httptest.NewRequest(http.MethodGet, "/dashboard/card", nil)
-	req.Header.Set("X-Flynn-Dashboard-App", "shop-a")
-	rec := httptest.NewRecorder()
-	newHandler(postgres.NewStore()).ServeHTTP(rec, req)
-	var card struct{ Details map[string]string }
-	if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil || card.Details["tls"] != "on" {
-		t.Fatalf("%d %s (%v)", rec.Code, rec.Body, err)
-	}
-}
-
 // DATA-35: a name in a handler attribute is script once the browser has decoded
 // the attribute.
 func TestDashFormsAskWithoutInlineScript(t *testing.T) {

@@ -76,7 +76,7 @@ func TestStopWaitsForAFastShutdownAndRecordsItsEnd(t *testing.T) {
 	if err := i.open(); err != nil {
 		t.Fatal(err)
 	}
-	if rec := mustRecord(t, records); rec.Release != "rel-1" || rec.Role != "primary" || !rec.Open || rec.Stopped {
+	if rec := mustRecord(t, records); rec.Release != "rel-1" || rec.Role != "primary" || !rec.Open || rec.Stopped || !rec.TLSOnly {
 		t.Fatalf("%+v", rec)
 	}
 	i.stop()

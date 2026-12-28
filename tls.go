@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/randy-girard/flynn/pkg/certgen"
 )
@@ -19,6 +22,11 @@ const (
 	EnvTLSCACert     = "POSTGRES_TLS_CA_CERT"
 	EnvTLSServerCert = "POSTGRES_TLS_SERVER_CERT"
 	EnvTLSServerKey  = "POSTGRES_TLS_SERVER_KEY"
+	// A follower's release has the CA of its primary, and the app of the primary that it is
+	// the CA of. start.sh uses it only while FLYNN_POSTGRES_LEADER names the same app: a
+	// plugin from before these two can give the follower another primary.
+	EnvPrimaryCA   = "FLYNN_POSTGRES_PRIMARY_CA_CERT"
+	EnvPrimaryCAOf = "FLYNN_POSTGRES_PRIMARY_CA_OF"
 )
 
 // TLSBundle is PEM material for one instance's TLS listener on 5432.
@@ -42,6 +50,41 @@ func GenerateTLSBundle(hosts []string) (*TLSBundle, error) {
 		return nil, fmt.Errorf("generate server cert: %s", err)
 	}
 	return &TLSBundle{CACert: ca.PEM, ServerCert: server.PEM, ServerKey: server.KeyPEM}, nil
+}
+
+// certRenew is how long before its end a certificate is not handed on any more.
+const certRenew = 365 * 24 * time.Hour
+
+// BundleOf is the TLS bundle in the release env of app when it still serves that name for a
+// year, else nil. A new primary that takes over the name takes this bundle too, so that the
+// followers, which know its CA, stay connected.
+func BundleOf(env map[string]string, app string, now time.Time) *TLSBundle {
+	b := &TLSBundle{CACert: env[EnvTLSCACert], ServerCert: env[EnvTLSServerCert], ServerKey: env[EnvTLSServerKey]}
+	pair, err := tls.X509KeyPair([]byte(b.ServerCert), []byte(b.ServerKey))
+	if err != nil {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM([]byte(b.CACert))
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: "leader." + app + ".discoverd", CurrentTime: now.Add(certRenew)}); err != nil {
+		return nil
+	}
+	return b
+}
+
+// SetPrimaryCA puts the CA of leader into env, the release env of its follower. Without a
+// CA, or without leader, there is none.
+func SetPrimaryCA(env map[string]string, leader *Instance) {
+	delete(env, EnvPrimaryCA)
+	delete(env, EnvPrimaryCAOf)
+	if leader == nil || strings.TrimSpace(leader.TLSCA) == "" || leader.App == "" {
+		return
+	}
+	env[EnvPrimaryCA], env[EnvPrimaryCAOf] = strings.TrimSpace(leader.TLSCA), leader.App
 }
 
 // TLSHosts are the certificate names for an instance app.

@@ -212,6 +212,8 @@ type Info struct {
 	Attachments     []AttachmentInfo `json:"attachments,omitempty"`
 	// CrashLoop says that the instance ends again and again.
 	CrashLoop string `json:"crash_loop,omitempty"`
+	// TLS says whether it refuses clients without TLS, and else which are connected.
+	TLS string `json:"tls,omitempty"`
 	*pluginkit.ImageStatus
 }
 

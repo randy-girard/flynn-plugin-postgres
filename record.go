@@ -26,6 +26,9 @@ type InstanceRecord struct {
 	// writes: a replica that replayed past it has every write.
 	Stopped bool  `json:"stopped,omitempty"`
 	WAL     int64 `json:"wal,omitempty"`
+	// TLSOnly says that the job that started postgres last takes no connection of another
+	// host without TLS (DATA-36). The job of an older image removes it.
+	TLSOnly bool `json:"tls_only,omitempty"`
 	// Closed are the releases that the API gave up before they opened. They
 	// must not open any more.
 	Closed []string `json:"closed,omitempty"`

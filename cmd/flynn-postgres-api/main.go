@@ -463,6 +463,7 @@ func (h *handler) info(w http.ResponseWriter, _ *http.Request, p httprouter.Para
 	}
 	info.ImageStatus = h.images().Of(info.App)
 	info.CrashLoop = h.crashNote(info.App)
+	info.TLS = h.tlsState(inst)
 	httphelper.JSON(w, 200, info)
 }
 
@@ -808,6 +809,7 @@ func applyPostgresIsolatedEnv(inst *postgres.Instance, env map[string]string, le
 	legacy, hadLegacy := env["POSTGRES_PRIMARY_URL"]
 	applyPostgresResourceEnv(inst, env, leader)
 	if inst.Role != postgres.RoleFollower {
+		postgres.SetPrimaryCA(env, nil)
 		return
 	}
 	if hadLegacy {
@@ -816,6 +818,7 @@ func applyPostgresIsolatedEnv(inst *postgres.Instance, env map[string]string, le
 	if leader != nil {
 		if u := strings.TrimSpace(leader.ReplicationURL()); u != "" {
 			env["FLYNN_POSTGRES_PRIMARY_URL"] = u
+			postgres.SetPrimaryCA(env, leader)
 			return
 		}
 	}

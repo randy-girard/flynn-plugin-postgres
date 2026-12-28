@@ -65,6 +65,11 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance, before ...func()
 		if err != nil {
 			return err
 		}
+		rel, err := h.instanceRelease(leader)
+		if err != nil {
+			return err
+		}
+		keepCertificate(&ad, rel.Env)
 		_, err = adoptAppName(h.client, ad, leader, fol)
 		return err
 	}()
@@ -84,6 +89,20 @@ func (h *handler) upgradeSwitch(fol, leader *postgres.Instance, before ...func()
 		return fmt.Errorf("switch %s to its upgraded copy: %w; the old primary is not back: %w; %w", original, err, back, postgres.ErrKeepCopy)
 	}
 	return fmt.Errorf("switch %s to its upgraded copy: %w; the old primary serves again", original, err)
+}
+
+// keepCertificate lets the instance that takes over a name take the certificate in env too, the
+// release env of the one that had both. The followers know its CA, and they go on with the new
+// primary until each has its new copy, which can take hours. A certificate that ends within a
+// year is replaced; then they wait for their copies.
+func keepCertificate(ad *pluginkit.Adoption, env map[string]string) {
+	issue := ad.TLS.Issue
+	ad.TLS.Issue = func(app string) (string, string, string, error) {
+		if b := postgres.BundleOf(env, app, time.Now()); b != nil {
+			return b.CACert, b.ServerCert, b.ServerKey, nil
+		}
+		return issue(app)
+	}
 }
 
 // replaceable tells whether old, a follower as it was before an upgrade, still

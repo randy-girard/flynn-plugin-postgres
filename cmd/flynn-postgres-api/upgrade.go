@@ -155,6 +155,13 @@ func (h *handler) afterPromote() func(*postgres.PromoteResult) error {
 	}
 }
 
+// startedUpgrade is the answer to pg:upgrade.
+type startedUpgrade struct {
+	postgres.Task
+	// Notice is what the user has to know before the switch.
+	Notice string `json:"notice,omitempty"`
+}
+
 func (h *handler) upgrade(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	var body struct {
 		Replication string `json:"replication"`
@@ -166,7 +173,11 @@ func (h *handler) upgrade(w http.ResponseWriter, r *http.Request, p httprouter.P
 		writeAPIError(w, err)
 		return
 	}
-	httphelper.JSON(w, http.StatusAccepted, task)
+	started := startedUpgrade{Task: *task}
+	if inst, err := h.store.Get(p.ByName("id")); err == nil {
+		started.Notice = h.tlsNotice(inst)
+	}
+	httphelper.JSON(w, http.StatusAccepted, started)
 }
 
 func (h *handler) getUpgrade(w http.ResponseWriter, _ *http.Request, p httprouter.Params) {

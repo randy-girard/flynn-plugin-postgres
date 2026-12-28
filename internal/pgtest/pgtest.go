@@ -36,14 +36,21 @@ func binDir() string {
 
 // Server is a postgres with the databases that initdb makes.
 type Server struct {
-	t         *testing.T
-	bin, port string
-	cred      *syscall.SysProcAttr
+	t               *testing.T
+	bin, port, host string
+	data            string
+	cred            *syscall.SysProcAttr
 }
 
 // Start starts a server that ends with the test, and puts its clients first in the
 // PATH. It skips the test on a machine without postgres.
-func Start(t *testing.T) *Server {
+func Start(t *testing.T) *Server { return start(t, "", "") }
+
+// StartTLS is Start for a server that has this certificate, and that also listens on the
+// address that other hosts use (HostURL).
+func StartTLS(t *testing.T, cert, key string) *Server { return start(t, cert, key) }
+
+func start(t *testing.T, cert, key string) *Server {
 	t.Helper()
 	bin := binDir()
 	if bin == "" {
@@ -68,8 +75,17 @@ func Start(t *testing.T) *Server {
 	ln.Close()
 
 	data := filepath.Join(dir, "data")
+	s.data = data
 	s.run("initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C.UTF-8", "--no-sync")
 	conf := "port = " + s.port + "\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = off\n"
+	if cert != "" {
+		if s.host = otherAddress(); s.host == "" {
+			t.Skip("this machine has only a loopback address")
+		}
+		conf += "listen_addresses = '*'\nssl = on\n"
+		s.write("server.crt", cert)
+		s.write("server.key", key)
+	}
 	if s.has("timescaledb") {
 		conf += "shared_preload_libraries = 'timescaledb'\n"
 	}
@@ -89,6 +105,44 @@ func Start(t *testing.T) *Server {
 	s.Admin("postgres", "REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC")
 	s.Admin("template1", "CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
 	return s
+}
+
+// otherAddress is an address of this machine that is not the loopback one.
+func otherAddress() string {
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if ip, ok := a.(*net.IPNet); ok && ip.IP.To4() != nil && !ip.IP.IsLoopback() {
+			return ip.IP.String()
+		}
+	}
+	return ""
+}
+
+// write writes a file of the data directory.
+func (s *Server) write(name, body string) {
+	s.t.Helper()
+	path := filepath.Join(s.data, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+	if s.cred != nil {
+		if err := os.Chown(path, int(s.cred.Credential.Uid), int(s.cred.Credential.Gid)); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+}
+
+// SetRules restarts the server with this pg_hba.conf. Admin and Resource need the one from before.
+func (s *Server) SetRules(rules string) {
+	s.t.Helper()
+	s.write("pg_hba.conf", rules)
+	s.run("pg_ctl", "-D", s.data, "-l", filepath.Join(filepath.Dir(s.data), "log"), "-m", "fast", "-w", "restart")
+}
+
+// HostURL is the URL that Resource returned, for the address that another host uses.
+func (s *Server) HostURL(url, query string) string {
+	base, _, _ := strings.Cut(url, "?")
+	return strings.Replace(base, "127.0.0.1:", s.host+":", 1) + "?" + query
 }
 
 // dropRoot runs the server as the user postgres: it refuses root.

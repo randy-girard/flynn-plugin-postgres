@@ -45,7 +45,7 @@ func TestRefreshIsolatedPluginImageStampsEngineVersion(t *testing.T) {
 		current: map[string]string{"a1": "old"},
 	}
 	inst := &postgres.Instance{App: "postgresql-basin-73690", Role: postgres.RoleFollower, EngineVersion: "16"}
-	if err := refreshIsolatedPluginImage(ctrl, instanceAdoption(), "img-new", inst, pluginkit.Backfill{Engine: "postgres"}); err != nil {
+	if err := refreshIsolatedPluginImage(ctrl, instanceAdoption(), "img-new", inst, nil, pluginkit.Backfill{Engine: "postgres"}); err != nil {
 		t.Fatal(err)
 	}
 	rel, _ := ctrl.GetAppRelease("a1")

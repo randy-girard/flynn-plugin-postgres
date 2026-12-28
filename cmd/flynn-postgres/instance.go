@@ -59,7 +59,7 @@ func (i *instance) starting() error {
 		}
 		rec.Open = rec.Open && rec.Release == i.release
 		rec.Release, rec.Role = i.release, i.role
-		rec.Stopped, rec.WAL = false, 0
+		rec.Stopped, rec.WAL, rec.TLSOnly = false, 0, true // start.sh writes such a pg_hba.conf.
 		return nil
 	})
 	return err

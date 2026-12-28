@@ -28,6 +28,28 @@ primary_auth() {
   fi
 }
 
+# primary_tls prints the URL $1 of the primary with TLS required, whatever it said before
+# (DATA-36). With the CA of the primary in the release, the server also has to prove that it is
+# that primary. The certificate is checked without its name: after a failover the new primary
+# also serves the name of the old one, and the CA belongs to one instance only.
+primary_tls() {
+  local url="${1%%\?*}" rest="" part query="" mode=sslmode=require
+  if [[ "$1" == *\?* ]]; then rest="${1#*\?}&"; fi
+  while [[ -n "${rest}" ]]; do
+    part="${rest%%&*}" rest="${rest#*&}"
+    case "${part}" in
+      "" | sslmode=* | sslrootcert=*) ;;
+      *) query+="${part}&" ;;
+    esac
+  done
+  if [[ -n "${FLYNN_POSTGRES_PRIMARY_CA_CERT:-}" && -n "${FLYNN_POSTGRES_LEADER:-}" && "${FLYNN_POSTGRES_PRIMARY_CA_OF:-}" == "${FLYNN_POSTGRES_LEADER}" ]]; then
+    printf '%s\n' "${FLYNN_POSTGRES_PRIMARY_CA_CERT}" > "${primary_ca}"
+    chmod 0644 "${primary_ca}"
+    mode="sslmode=verify-ca&sslrootcert=${primary_ca}"
+  fi
+  printf '%s' "${url}?${query}${mode}"
+}
+
 # follower_basebackup seeds a follower's data directory from the primary. -R
 # writes the password into primary_conninfo in postgresql.auto.conf (0600).
 follower_basebackup() {
@@ -97,6 +119,11 @@ install -d -o postgres -g postgres -m 0700 /data
 # name. Gating on only the old name initdb's a follower, then standby.signal
 # has no primary_conninfo and the replica polls pg_wal forever.
 primary_url="${FLYNN_POSTGRES_PRIMARY_URL:-${POSTGRES_PRIMARY_URL:-}}"
+# Not in the data directory: a new copy of the primary empties that.
+primary_ca=/tmp/flynn-primary-ca.pem
+if [[ -n "${primary_url}" ]]; then
+  primary_url="$(primary_tls "${primary_url}")"
+fi
 # A follower that had started as a primary, before its promotion was undone, has
 # WAL that its primary does not have, on the same timeline. Replication would go
 # on over it with wrong data. The API then asks for a new copy, once per value.
@@ -197,12 +224,25 @@ apply_memory_settings() {
   done
 }
 apply_memory_settings "${conf}"
-if ! grep -q "0.0.0.0/0" /data/pg_hba.conf; then
-  printf '%s\n' "host all all 0.0.0.0/0 md5" "host all all ::/0 md5" >> /data/pg_hba.conf
-fi
-if ! grep -q "host replication" /data/pg_hba.conf; then
-  printf '%s\n' "host replication all 0.0.0.0/0 md5" "host replication all ::/0 md5" >> /data/pg_hba.conf
-fi
+# access_rules writes the whole pg_hba.conf $1, also over the one of an older image or of the
+# primary. From another host only TLS gets in, for replication too (DATA-36). Inside the job
+# the socket and the loopback address stay as initdb makes them.
+access_rules() {
+  # cat keeps the file's owner and mode (postgres, 0600).
+  cat > "$1" <<'HBA'
+local all all trust
+local replication all trust
+host all all 127.0.0.1/32 md5
+host all all ::1/128 md5
+host replication all 127.0.0.1/32 md5
+host replication all ::1/128 md5
+hostssl all all 0.0.0.0/0 md5
+hostssl all all ::/0 md5
+hostssl replication all 0.0.0.0/0 md5
+hostssl replication all ::/0 md5
+HBA
+}
+access_rules /data/pg_hba.conf
 # The release carries this instance's own CA-signed certificate; the plugin
 # verifies it (sslmode=verify-full). Install it on every start: a follower's
 # pg_basebackup copied the primary's files. An instance whose release has no

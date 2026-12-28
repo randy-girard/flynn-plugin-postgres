@@ -154,6 +154,9 @@ func runInfoTask(resource string) error {
 	if info.CrashLoop != "" {
 		fmt.Printf("crash_loop\t%s\n", info.CrashLoop)
 	}
+	if info.TLS != "" {
+		fmt.Printf("tls\t%s\n", info.TLS)
+	}
 	if len(info.Attachments) == 0 {
 		fmt.Printf("attached\t-\n")
 		return nil
@@ -295,11 +298,14 @@ func runUpgradeTask(target string) error {
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != 200 {
 		return fmt.Errorf("upgrade start %s: %s", resp.Status, strings.TrimSpace(string(raw)))
 	}
-	var task postgres.Task
+	var task startedUpgrade
 	if err := json.Unmarshal(raw, &task); err != nil {
 		return fmt.Errorf("upgrade start: %w", err)
 	}
 	fmt.Printf("upgrade task %s for %s (%s)\n", task.ID, target, task.Status)
+	if task.Notice != "" {
+		fmt.Println(task.Notice)
+	}
 	return waitForTask(task.ID)
 }
 

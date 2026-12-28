@@ -401,6 +401,11 @@ func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Ins
 		if leader.App != "" {
 			env["FLYNN_POSTGRES_LEADER"] = leader.App
 		}
+		now, err := withCurrentCA(c, leader)
+		if err != nil {
+			return err
+		}
+		postgres.SetPrimaryCA(env, now)
 	} else {
 		env["FLYNN_POSTGRES_ROLE"] = "primary"
 	}
@@ -495,7 +500,29 @@ func (h *handler) stampIsolatedRole(inst *postgres.Instance) error {
 	if (inst.Role == postgres.RoleFollower || inst.Role == postgres.RoleDeposed) && inst.LeaderID != "" && h.store != nil {
 		leader, _ = h.store.Get(inst.LeaderID)
 	}
+	leader, err := withCurrentCA(h.client, leader)
+	if err != nil {
+		return err
+	}
 	return stampIsolatedRole(h.client, inst, leader)
+}
+
+// withCurrentCA is leader with the CA that its release has now. The store of this process can
+// have the one of an earlier certificate, and a follower that gets that one cannot connect.
+func withCurrentCA(c appReleaseClient, leader *postgres.Instance) (*postgres.Instance, error) {
+	if leader == nil || leader.App == "" {
+		return leader, nil
+	}
+	rel, err := c.GetAppRelease(leader.App)
+	if isNotFound(err) || err == nil && rel == nil {
+		return leader, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the release of primary %s: %w", leader.App, err)
+	}
+	now := *leader
+	now.TLSCA = rel.Env[postgres.EnvTLSCACert]
+	return &now, nil
 }
 
 // stampIsolatedRole rewrites the isolated postgres app release so the
@@ -957,7 +984,12 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) (done plug
 			continue
 		}
 		markImageSwap(swapping, inst)
-		failed(inst.App, h.startImageSwap(inst, h.imageRefreshOptions(inst)))
+		notice := h.tlsNotice(inst)
+		err := h.startImageSwap(inst, h.imageRefreshOptions(inst))
+		if err == nil {
+			done.Note(notice)
+		}
+		failed(inst.App, err)
 	}
 	for _, inst := range h.imageRefreshCandidates() {
 		if inst == nil || inst.Role != postgres.RoleFollower || !pluginkit.MaintenanceSelected(only, inst.App, inst.ID) {
@@ -978,8 +1010,10 @@ func (h *handler) refreshIsolatedImagesOnly(only map[string]struct{}) (done plug
 		// it times out and the stale image never gets replaced. Bounce
 		// onto the current image first; start.sh restores standby.signal.
 		if do == "inplace" {
+			notice := h.tlsNotice(inst)
 			err := h.refreshInstanceImage(inst)
 			if err == nil {
+				done.Note(notice)
 				done.Moved(inst.App)
 			}
 			failed(inst.App, err)
@@ -1316,21 +1350,46 @@ func (h *handler) refreshInstanceImage(inst *postgres.Instance) error {
 	} else if why != "" {
 		return fmt.Errorf("it is not restarted on the current image: %s", why)
 	}
-	if err := refreshIsolatedPluginImage(h.client, h.settleAdoption(check), h.rolloutImageID(), inst, fill); err != nil {
+	leader, err := h.primaryNow(inst)
+	if err != nil {
+		return err
+	}
+	if err := refreshIsolatedPluginImage(h.client, h.settleAdoption(check), h.rolloutImageID(), inst, leader, fill); err != nil {
 		return err
 	}
 	h.store.SetEngineVersion(inst.App, inst.EngineVersion)
 	return nil
 }
 
-// refreshIsolatedPluginImage moves an existing isolated postgres app onto the
-// current plugin squashfs without a logical engine upgrade, with what it lacks
-// (fill). plugin:update
+// primaryNow is the primary that the release of fol names, as its own release has it, or nil
+// when it is gone.
+func (h *handler) primaryNow(fol *postgres.Instance) (*postgres.Instance, error) {
+	rel, err := h.instanceRelease(fol)
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(rel.Env["FLYNN_POSTGRES_LEADER"])
+	if name == "" {
+		return nil, nil
+	}
+	leader, err := h.liveInstance(name)
+	if isNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the primary %s of %s: %w", name, fol.App, err)
+	}
+	return leader, nil
+}
+
+// refreshIsolatedPluginImage moves an existing isolated postgres app, a follower of leader
+// (or nil), onto the current plugin squashfs without a logical engine upgrade, with what it
+// lacks (fill). plugin:update
 // --rebuild only restarts postgres-plugin; this is what picks up
 // the GET /metrics/log endpoint in already-provisioned databases. When it does not
 // start there it runs on its old release again, and the watch ends a restart whose
 // process died (switchRefresh).
-func refreshIsolatedPluginImage(c pluginkit.AppController, ad pluginkit.Adoption, imageID string, inst *postgres.Instance, fill pluginkit.Backfill) error {
+func refreshIsolatedPluginImage(c pluginkit.AppController, ad pluginkit.Adoption, imageID string, inst, leader *postgres.Instance, fill pluginkit.Backfill) error {
 	if c == nil || inst == nil || strings.TrimSpace(imageID) == "" {
 		return nil
 	}
@@ -1358,6 +1417,7 @@ func refreshIsolatedPluginImage(c pluginkit.AppController, ad pluginkit.Adoption
 		rel.Env["ENGINE_VERSION"] = postgres.EngineVersion()
 		rel.Env["POSTGRES_VERSION"] = postgres.EngineVersion()
 		stampInstanceMetricsPort(rel.Env)
+		postgres.SetPrimaryCA(rel.Env, leader)
 		fill.Apply(rel)
 		return nil
 	}
