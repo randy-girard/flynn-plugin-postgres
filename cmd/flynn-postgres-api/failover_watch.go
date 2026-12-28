@@ -370,13 +370,14 @@ func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 	h.startFollowerChecks(term, target, notes)
 	// A new copy is in no resource until it has caught up, and the reaper would
 	// take it for one that nothing uses.
-	if len(h.copies) == 0 && h.reapDue(&h.lastReap) {
+	if len(h.copies) == 0 && h.due(&h.lastReap, reapEvery) {
 		h.work.start(term.ctx, h.checks, []string{"reap"}, h.reapOrphanInstances)
 	}
-	if h.reapDue(&h.lastFence) {
+	if h.due(&h.lastFence, reapEvery) {
 		h.work.start(term.ctx, h.checks, []string{"fence"}, h.fenceRetired)
 	}
 	h.work.start(term.ctx, h.checks, []string{"left apps"}, h.moveLeftApps)
+	h.work.start(term.ctx, h.checks, []string{"logins"}, func(*workTask) { h.tendLogins(apps) })
 }
 
 // startFollowerChecks replaces the followers that left recovery. The failover
@@ -391,9 +392,10 @@ func (h *handler) startFollowerChecks(term *failoverTerm, target map[string]bool
 	}
 }
 
-func (h *handler) reapDue(at *atomic.Int64) bool {
+// due tells whether every has passed since at, and sets at.
+func (h *handler) due(at *atomic.Int64, every time.Duration) bool {
 	last, now := at.Load(), h.now().UnixNano()
-	return now-last >= int64(reapEvery) && at.CompareAndSwap(last, now)
+	return now-last >= int64(every) && at.CompareAndSwap(last, now)
 }
 
 // fenceRetired stops every retired primary that still runs or whose formation

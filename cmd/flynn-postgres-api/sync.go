@@ -451,10 +451,23 @@ func (h *handler) refuseWaiting(app string) error {
 	if err != nil {
 		return fmt.Errorf("read whether writes of %s wait for a follower: %w; nothing was changed", app, err)
 	}
-	if rec.SyncState == nil || !rec.SyncState.On || rec.SyncState.Waits == nil {
+	if !waitsForFollower(rec) {
 		return nil
 	}
 	return fmt.Errorf("writes wait: synchronous replication of %s is %s. Nothing was changed", app, syncState(app, rec))
+}
+
+func waitsForFollower(rec postgres.InstanceRecord) bool {
+	return rec.SyncState != nil && rec.SyncState.On && rec.SyncState.Waits != nil
+}
+
+// writesWait tells whether writes of app are known to wait for a follower.
+func (h *handler) writesWait(app string) bool {
+	if h.records == nil {
+		return false
+	}
+	rec, _, err := h.records.Get(app)
+	return err == nil && waitsForFollower(rec)
 }
 
 // confirmed makes a change that a user gets an OK for.

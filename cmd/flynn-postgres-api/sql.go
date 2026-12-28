@@ -120,11 +120,11 @@ func grantReader(inst *postgres.Instance, reader, database string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := runSQL(inst.MaintenanceURL(), connect); err != nil {
+	if _, err := runSQL(inst.MaintenanceURL(), withLockLimit(connect)); err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
 	for _, sql := range []string{read, postgres.FollowerReaderOwnersSQL()} {
-		if _, err := runSQL(instanceDatabaseURL(inst, database), sql); err != nil {
+		if _, err := runSQL(instanceDatabaseURL(inst, database), withLockLimit(sql)); err != nil {
 			return fmt.Errorf("read: %w", err)
 		}
 	}
@@ -424,6 +424,7 @@ func (h *handler) followerReaders() (map[string]bool, error) {
 // Every statement is idempotent, so a leader that cannot be reached (psql
 // connection failure) is retried for followerReaderRetryTimeout; after that
 // the error wraps errLeaderUnavailable and the API answers a retryable 503.
+// With errLoginLater the follower can start, and tendLogins does the rest.
 func createFollowerReader(leader, fol *postgres.Instance) error {
 	if leader == nil || fol == nil {
 		return postgres.ErrNotFound
@@ -447,18 +448,29 @@ func createFollowerReaderOnce(leader, fol *postgres.Instance) error {
 		return err
 	}
 	if _, err := runSQL(leader.MaintenanceURL(), role); err != nil {
-		return fmt.Errorf("create follower login on %s: %w", leader.App, err)
+		err = fmt.Errorf("create follower login on %s: %w", leader.App, err)
+		if fol.LoginCanWait && lockedOut(err) {
+			err = fmt.Errorf("%w: %w", errLoginLater, err)
+		}
+		return err
 	}
 	dbs, err := leaderDatabases(leader)
 	if err != nil {
 		return fmt.Errorf("list databases on %s: %w", leader.App, err)
 	}
+	var later error
 	for _, db := range dbs {
-		if err := grantReader(leader, fol.ReaderUser, db); err != nil && !pgDatabaseMissing(err, db) {
-			return fmt.Errorf("grant follower login on %s/%s: %w", leader.App, db, err)
+		err := grantReader(leader, fol.ReaderUser, db)
+		if err == nil || pgDatabaseMissing(err, db) {
+			continue
 		}
+		err = fmt.Errorf("grant follower login on %s/%s: %w", leader.App, db, err)
+		if !lockedOut(err) {
+			return err
+		}
+		later = fmt.Errorf("%w: %w", errLoginLater, err)
 	}
-	return nil
+	return later
 }
 
 // errLeaderUnavailable marks a leader that stayed unreachable; writeAPIError

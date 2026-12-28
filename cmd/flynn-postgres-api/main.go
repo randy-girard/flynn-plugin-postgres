@@ -148,6 +148,7 @@ type handler struct {
 	copies       workSlots
 	lastReap     atomic.Int64
 	lastFence    atomic.Int64
+	lastLogins   atomic.Int64
 	lastLeft     atomic.Int64
 	leftApps     pluginkit.Backoff // for moveLeftApps only
 	jobs         func(string) ([]*ct.Job, error)

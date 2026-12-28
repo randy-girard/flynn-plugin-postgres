@@ -325,7 +325,8 @@ func RevokeReaderOwnersSQL(name string) (string, error) {
 // that, so the app role is a member of each owner for the length of the
 // statement; its own rights stay what they were. An owner that cannot be
 // granted, such as one that is itself a member of the app role, is left out
-// with a warning. The fixed order keeps two of these from blocking each other.
+// with a warning. A lock_timeout ends the statement. The fixed order keeps two
+// of these from blocking each other.
 func readerOwnersSQL(readers, change, toFrom string) string {
 	return strings.NewReplacer("<readers>", readers, "<change>", change, "<to>", toFrom).Replace(`DO $flynn_readers$
 DECLARE
@@ -359,7 +360,9 @@ BEGIN
       IF joined THEN
         EXECUTE format('REVOKE %I FROM CURRENT_USER', o.rolname);
       END IF;
-    EXCEPTION WHEN OTHERS THEN
+    EXCEPTION WHEN lock_not_available THEN
+      RAISE; -- The caller tries again.
+    WHEN OTHERS THEN
       RAISE WARNING 'followers and the tables of %: %', o.rolname, SQLERRM;
     END;
   END LOOP;

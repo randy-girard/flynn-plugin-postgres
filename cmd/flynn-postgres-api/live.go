@@ -305,6 +305,9 @@ func (h *handler) startInstance(inst *postgres.Instance) error {
 	if inst != nil && inst.Role == postgres.RoleFollower && (leader == nil || strings.TrimSpace(leader.ConnectionURL()) == "") {
 		return fmt.Errorf("follow requires a running primary")
 	}
+	if leader != nil && inst.Role == postgres.RoleFollower {
+		inst.LoginCanWait = h.writesWait(leader.App)
+	}
 	place := func() (map[string]map[string]string, error) {
 		tags, err := h.autoFailoverPlacementTags(inst, leader)
 		return dbruntime.MergeProcessTags(h.runtimePlacementTags(inst), tags), err
@@ -348,11 +351,13 @@ func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Ins
 	if err != nil {
 		return err
 	}
+	loginLater := false
 	reader := inst.Role == postgres.RoleFollower && leader != nil && strings.TrimSpace(inst.ReaderUser) != "" && strings.TrimSpace(inst.ReaderPassword) != ""
 	if reader {
 		// NEW-06: the follower's own login must exist on the leader before
 		// pg_basebackup copies the role table.
-		if err := createFollowerReader(leader, inst); err != nil {
+		err := createFollowerReader(leader, inst)
+		if loginLater = errors.Is(err, errLoginLater); err != nil && !loginLater {
 			return err
 		}
 	}
@@ -458,6 +463,9 @@ func startIsolatedInstance(c instanceControl, imageID string, inst *postgres.Ins
 		if leader != nil && leader.App != "" {
 			app.Meta["flynn-postgres-leader"] = leader.App
 		}
+	}
+	if loginLater {
+		app.Meta[loginLaterMeta] = "true"
 	}
 	if inst.CopyOf != "" {
 		// It is there before the job is: this process can end at any time.

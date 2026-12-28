@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -90,7 +91,11 @@ func (h *handler) scrubFollowerAttachments(only map[string]struct{}) []string {
 		} else if fol != nil && fol.Role == postgres.RoleFollower && leader != nil && fol.ReaderUser != "" && fol.ReaderPassword != "" {
 			// Databases and users made before the plugin gave the followers
 			// access to them (DATA-47), or with plain SQL.
-			if err := createFollowerReaderOnce(leader, fol); err != nil {
+			err := createFollowerReaderOnce(leader, fol)
+			if errors.Is(err, errLoginLater) {
+				err = errors.Join(err, h.noteLogin(fol.App, "true"))
+			}
+			if err != nil {
 				note("%s: could not renew the grants of its login on %s: %v", fol.App, leader.App, err)
 			}
 		}

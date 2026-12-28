@@ -19,7 +19,7 @@ const leftAppsRetry = 10 * time.Minute
 // primary, and the apps of the resource of the one that was promoted first use its
 // own name. It looks once in reapEvery.
 func (h *handler) moveLeftApps(t *workTask) {
-	if !h.live() || !h.reapDue(&h.lastLeft) {
+	if !h.live() || !h.due(&h.lastLeft, reapEvery) {
 		return
 	}
 	now := h.now()

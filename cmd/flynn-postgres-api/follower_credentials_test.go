@@ -84,10 +84,10 @@ func TestStartIsolatedFollowerCreatesReaderOnLeader(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"CREATE ROLE ro_fol LOGIN",
-		"GRANT CONNECT ON DATABASE db_shop TO ro_fol",
-		"GRANT CONNECT ON DATABASE db_extra TO ro_fol",
-		"[db_shop] GRANT USAGE ON SCHEMA public TO ro_fol",
-		"[db_extra] GRANT USAGE ON SCHEMA public TO ro_fol",
+		withLockLimit("GRANT CONNECT ON DATABASE db_shop TO ro_fol"),
+		withLockLimit("GRANT CONNECT ON DATABASE db_extra TO ro_fol"),
+		"[db_shop] " + withLockLimit("GRANT USAGE ON SCHEMA public TO ro_fol"),
+		"[db_extra] " + withLockLimit("GRANT USAGE ON SCHEMA public TO ro_fol"),
 	} {
 		if !strings.Contains(joined, needle) {
 			t.Fatalf("missing %q in %s", needle, joined)

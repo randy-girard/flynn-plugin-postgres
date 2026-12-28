@@ -147,6 +147,9 @@ type Instance struct {
 	// Starting is set while this process creates the instance's app. Until
 	// then a missing app does not mean that the instance was deleted.
 	Starting bool `json:"-"`
+	// LoginCanWait is for a follower that is needed although its primary may not take its login
+	// now: writes wait for it.
+	LoginCanWait bool `json:"-"`
 	// CopyOf goes into the metadata of the instance's app: which data it copies.
 	CopyOf  string `json:"-"`
 	Nodes   int

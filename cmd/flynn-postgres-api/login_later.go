@@ -1,0 +1,89 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/randy-girard/flynn-plugin-postgres"
+	ct "github.com/randy-girard/flynn/controller/types"
+	"github.com/randy-girard/flynn/pkg/pluginkit"
+)
+
+// While commits wait for a follower (DATA-151) the statements of the tenants keep their locks: an
+// ALTER TABLE keeps its table, and a VACUUM FULL of the system tables stops every new connection
+// to its database. The login of a new follower needs those locks, and that follower is what ends
+// the wait. So it starts without the grants, and the watch makes them later.
+
+// loginLaterMeta is on the app of a follower whose login is not complete.
+const loginLaterMeta = "flynn-postgres-login-later"
+
+var (
+	// loginLockWait is how long a grant waits for a lock.
+	loginLockWait = 5 * time.Second
+	// errLoginLater is the answer when a lock holds up the login of a follower. Its data need
+	// nothing of that.
+	errLoginLater = errors.New("a statement of another client has the locks that the login needs")
+)
+
+// lockedOut tells whether a statement ended because of a lock. One that stops the connections to a
+// database gives no answer at all.
+func lockedOut(err error) bool {
+	return err != nil && (errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "due to lock timeout"))
+}
+
+// withLockLimit is sql that ends with an error when it waits longer for a lock.
+func withLockLimit(sql string) string {
+	return fmt.Sprintf("SET lock_timeout = %d;\n%s", loginLockWait.Milliseconds(), sql)
+}
+
+// loginEvery is the time between two tries. Each one can hold up other statements for as long as
+// it waits itself.
+const loginEvery = 15 * time.Second
+
+// tendLogins completes the logins that errLoginLater has left.
+func (h *handler) tendLogins(apps []*ct.App) {
+	if h.due(&h.lastLogins, loginEvery) {
+		h.finishLogins(apps)
+	}
+}
+
+func (h *handler) finishLogins(apps []*ct.App) {
+	for _, app := range apps {
+		if !pluginkit.IsInstance(app, postgres.IsolatedInstanceApp) || app.Meta[loginLaterMeta] == "" || instanceDeleting(app) {
+			continue
+		}
+		fol := h.knownInstance(app.Name)
+		if fol == nil {
+			continue
+		}
+		leader := h.leaderOf(fol)
+		if fol.Role == postgres.RolePrimary { // It was promoted, and the apps that read still have the login.
+			leader = fol
+		}
+		if leader == nil {
+			continue
+		}
+		if err := createFollowerReaderOnce(leader, fol); err != nil {
+			h.logFailover("the login of a follower is not complete yet; the plugin tries again", "instance", fol.App, "primary", leader.App, "err", err)
+			continue
+		}
+		if err := h.noteLogin(fol.App, ""); err != nil {
+			h.logFailover("the login of a follower is complete, but not noted; the plugin makes it again", "instance", fol.App, "err", err)
+			continue
+		}
+		h.logFailover("the login of a follower is complete", "instance", fol.App, "primary", leader.App)
+	}
+}
+
+// noteLogin writes loginLaterMeta.
+func (h *handler) noteLogin(app, later string) error {
+	_, release, err := h.claim(app)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return h.setAppMeta(app, loginLaterMeta, later)
+}
