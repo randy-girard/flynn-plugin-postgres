@@ -733,6 +733,35 @@ func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
 	}
 }
 
+// A promote writes a file of the WAL that the volume may have no room for. postgres says only that
+// a write failed.
+func TestAPromoteWithoutSpaceSaysWhatToDo(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file string
+		free uint64
+		says bool
+	}{
+		"a promote":                   {promotesFile, 5 << 20, true},
+		"a promote with space":        {promotesFile, 100 << 20, false},
+		"the start of a primary":      {"", 5 << 20, false},
+		"nobody knows how much it is": {promotesFile, 0, false},
+	} {
+		dir := t.TempDir()
+		if tc.file != "" {
+			if err := os.WriteFile(filepath.Join(dir, tc.file), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := endedInStart(dir, func(string) uint64 { return tc.free }, errors.New("exit status 1"))
+		if got := strings.Contains(err.Error(), "needs 20 MB"); got != tc.says || !strings.Contains(err.Error(), "exit status 1") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if free := freeSpace(t.TempDir()); free == 0 {
+		t.Error("nobody knows how much space there is")
+	}
+}
+
 // The mark of a promote goes when clients can find the server, and not before.
 func TestTheMarkOfAPromote(t *testing.T) {
 	old := dataDir

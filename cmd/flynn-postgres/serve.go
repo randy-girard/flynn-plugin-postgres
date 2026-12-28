@@ -126,7 +126,7 @@ func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *at
 				return err
 			}
 		case <-inst.exited:
-			return fmt.Errorf("postgres ended during its start: %v", inst.err)
+			return endedInStart(dataDir, freeSpace, inst.err)
 		}
 	}
 	ensurePgStatStatements(bin)

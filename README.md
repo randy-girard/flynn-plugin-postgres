@@ -1184,7 +1184,9 @@ The `/data` volume is sized from the database runtime's disk (`--runtime`, defau
 
 With no room left, writes fail with `No space left on device`, and the server can stop at its next
 checkpoint. A copy from it fails too, so `pg:maintenance` and `pg:follow` fail, on each image. A
-cluster admin can make the volume bigger, without a new image:
+cluster admin can make the volume bigger, without a new image. A promote needs 20 MB on the volume of
+the follower, for the first file of its new timeline. With less its server does not start, the log
+says so, and the promote goes back. So do this first there too:
 
 ```
 flynn -a <instance> volume      # the ID, HOST and SIZE of its volume

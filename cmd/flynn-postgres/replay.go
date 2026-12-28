@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -137,7 +138,7 @@ func startToWrite(bin string) error {
 			seen, away = true, 0
 		} else if away++; seen && away > 2 || time.Now().After(appears) {
 			// Once can be the moment in which postgres takes over the file of a job that was killed.
-			return "", errors.New("postgres ended during its start")
+			return "", endedInStart(dataDir, freeSpace, errors.New("see its lines before this one"))
 		}
 		return startWork(dataDir), nil
 	}); err != nil {
@@ -145,6 +146,25 @@ func startToWrite(bin string) error {
 	}
 	promoted(dataDir)
 	return nil
+}
+
+// endedInStart is the error for a postgres that ended before it took writes. A new timeline needs a
+// new file of the WAL, 16 MB, and postgres says no more than that a write failed.
+func endedInStart(dir string, free func(string) uint64, err error) error {
+	err = fmt.Errorf("postgres ended during its start: %w", err)
+	if has := free(dir); has > 0 && has < 20<<20 && exists(filepath.Join(dir, promotesFile)) {
+		return fmt.Errorf("%w. A promote needs 20 MB on the volume, and %d MB are free: make the volume bigger (README of the plugin, \"A full volume\"), then the next start goes on", err, has>>20)
+	}
+	return err
+}
+
+// freeSpace is 0 when it is not known.
+func freeSpace(dir string) uint64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0
+	}
+	return max(1, st.Bavail*uint64(st.Bsize))
 }
 
 func asPostgres(name string, args ...string) *exec.Cmd {
