@@ -214,6 +214,8 @@ type Info struct {
 	CrashLoop string `json:"crash_loop,omitempty"`
 	// TLS says whether it refuses clients without TLS, and else which are connected.
 	TLS string `json:"tls,omitempty"`
+	// CutOff says what a primary with followers does when its host is cut off.
+	CutOff string `json:"cut_off,omitempty"`
 	*pluginkit.ImageStatus
 }
 

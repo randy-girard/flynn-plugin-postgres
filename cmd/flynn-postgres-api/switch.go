@@ -648,6 +648,9 @@ func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 	sw.note = ad.Note
 	if sw.leader != nil {
 		ad.Stopped = func() error {
+			if err := h.waitCutOff(sw); err != nil {
+				return err
+			}
 			if err := h.proveComplete(sw); err != nil {
 				return err
 			}

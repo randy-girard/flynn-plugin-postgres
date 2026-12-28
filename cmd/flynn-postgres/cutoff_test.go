@@ -6,7 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +23,8 @@ import (
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/pgtest"
+	discoverd "github.com/randy-girard/flynn/discoverd/client"
+	"github.com/randy-girard/flynn/pkg/httphelper"
 )
 
 // cutOffRig is a guard whose clock, discoverd and followers the test moves.
@@ -129,14 +136,16 @@ func TestFollowersKeepThePrimaryUpWhileDiscoverdIsAway(t *testing.T) {
 	for name, tc := range map[string]struct {
 		followers []string
 		connected int
-		silent    bool
+		silent    int
 		stops     bool
 	}{
-		"its follower":                   {[]string{"a"}, 1, false, false},
-		"both of two":                    {[]string{"a", "b"}, 2, false, false},
-		"one of two":                     {[]string{"a", "b"}, 1, false, true},
-		"none":                           {[]string{"a"}, 0, false, true},
-		"a connection that says nothing": {[]string{"a"}, 1, true, true},
+		"its follower":                          {[]string{"a"}, 1, 0, false},
+		"both of two":                           {[]string{"a", "b"}, 2, 0, false},
+		"one of two":                            {[]string{"a", "b"}, 1, 0, true},
+		"none":                                  {[]string{"a"}, 0, 0, true},
+		"a connection that says nothing":        {[]string{"a"}, 1, 1, true},
+		"one of two connections says nothing":   {[]string{"a", "b"}, 2, 1, true},
+		"one says nothing, and another is more": {[]string{"a"}, 2, 1, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newCutOffRig(tc.followers...)
@@ -148,7 +157,7 @@ func TestFollowersKeepThePrimaryUpWhileDiscoverdIsAway(t *testing.T) {
 					for n := range tc.connected {
 						// Not at the same moment.
 						last := (r.clock + time.Duration(n)*4*time.Second) / (10 * time.Second)
-						if tc.silent {
+						if n < tc.silent {
 							last = 0
 						}
 						r.answers[fmt.Sprint(n)] = fmt.Sprint(last)
@@ -186,6 +195,91 @@ func TestAnAnswerFromBeforeASuspendIsNoContact(t *testing.T) {
 	}
 }
 
+// An answer shows that somebody was there when the question was asked, and a new reply of a
+// follower that it came after the look before.
+func TestAContactCountsFromTheQuestion(t *testing.T) {
+	r := newCutOffRig("fol-1")
+	inner := r.guard.discoverd
+	r.guard.discoverd = func() (postgres.InstanceRecord, error) {
+		r.set(func() { r.clock += 15 * time.Second })
+		return inner()
+	}
+	r.askDiscoverd()
+	r.set(func() { r.clock += 5*time.Second + time.Millisecond })
+	if r.mustStop() == "" {
+		t.Error("a slow answer counts from its end")
+	}
+
+	r = newCutOffRig("fol-1")
+	r.set(func() { r.away, r.answers, r.clock = true, map[string]string{"1": "a"}, 10*time.Second })
+	r.askFollowers(context.Background())
+	r.set(func() { r.answers, r.clock = map[string]string{"1": "b"}, 18*time.Second })
+	r.askFollowers(context.Background())
+	r.set(func() { r.clock = 30 * time.Second })
+	if why := r.mustStop(); why != "" {
+		t.Errorf("the reply does not count: %s", why)
+	}
+	r.set(func() { r.clock += time.Millisecond })
+	if r.mustStop() == "" {
+		t.Error("the reply counts from the look that found it")
+	}
+
+	// One of two followers is silent after its first reply, and stays connected.
+	r = newCutOffRig("fol-1", "fol-2")
+	r.set(func() { r.away = true })
+	why := ""
+	for n := 0; n < 60 && why == ""; n++ {
+		r.set(func() { r.answers = map[string]string{"1": fmt.Sprint(n), "2": fmt.Sprint(min(n, 5))} })
+		why = r.step(time.Second)
+	}
+	if at := r.now(); why == "" || at > 5*time.Second+cutOffAfter+3*time.Second {
+		t.Errorf("stopped at %s: %q", at, why)
+	}
+
+	// The follower is gone. Its last reply counts no more.
+	r = newCutOffRig("fol-1")
+	r.set(func() { r.away, r.answers, r.clock = true, map[string]string{"1": "a"}, 10*time.Second })
+	r.askFollowers(context.Background())
+	r.set(func() { r.answers, r.clock = map[string]string{"1": "b", "2": "a"}, 12*time.Second })
+	r.askFollowers(context.Background())
+	r.set(func() { r.guard.heard, r.answers, r.clock = 0, map[string]string{"3": "a"}, 13*time.Second })
+	r.guard.fresh = map[string]time.Duration{"1": 12 * time.Second}
+	r.guard.seen = map[string]string{"3": "a"}
+	r.askFollowers(context.Background())
+	if r.guard.heard != 0 {
+		t.Error("a follower that is gone is a contact")
+	}
+}
+
+// A discoverd on a host that is cut off still answers what it knew before.
+func TestContactNeedsADiscoverdWithALeader(t *testing.T) {
+	var asked []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path != "/raft/leader":
+			fmt.Fprint(w, `{"data":{"release":"rel-1","followers":["a"]},"index":7}`)
+		case len(asked) < 5:
+			httphelper.ServiceUnavailableError(w, "discoverd: no known leader")
+		default:
+			fmt.Fprint(w, `{"host":"10.0.0.1:1111"}`)
+		}
+	}))
+	defer srv.Close()
+	disc := discoverd.NewClientWithURL(srv.URL)
+	rec, err := discoverdContact(disc, postgres.NewInstanceRecords(disc), "pg")()
+	if err != nil || !slices.Equal(rec.Followers, []string{"a"}) {
+		t.Fatalf("%+v, %v", rec, err)
+	}
+	if want := []string{"/raft/leader", "/raft/leader", "/raft/leader", "/raft/leader", "/raft/leader", "/services/pg/meta"}; !slices.Equal(asked, want) {
+		t.Errorf("asked %v", asked)
+	}
+}
+
 func TestPrimaryStopsWhenAnotherTakesItsPlace(t *testing.T) {
 	r := newCutOffRig() // Also when it does not know that it has a follower.
 	r.set(func() { r.rec.Yield = "rel-0" })
@@ -193,8 +287,18 @@ func TestPrimaryStopsWhenAnotherTakesItsPlace(t *testing.T) {
 		t.Fatalf("stopped for another release: %s", why)
 	}
 	r.set(func() { r.rec.Yield = "rel-1" })
-	if why := r.step(contactEvery); !strings.Contains(why, "takes its place") {
+	if why := r.step(contactEvery); why != whyYields {
 		t.Errorf("goes on: %q", why)
+	}
+	r.guard.followers = 1
+	if why := r.step(time.Hour); why != whyYields { // pg:info would call it cut off.
+		t.Errorf("the reason changed: %q", why)
+	}
+
+	i, _, _ := testInstance(t, syscall.SIGINT, cleanControlData)
+	i.guardedBy(r.guard)
+	if down := i.stoodDown(); down.at.IsZero() || down.cutOff {
+		t.Errorf("down: %+v", down)
 	}
 }
 
@@ -243,9 +347,9 @@ func TestGuardStopsPostgres(t *testing.T) {
 
 // Between its return and the stop of its job by the scheduler, the old primary must not run.
 func TestStartWaitsWhileAnotherTakesItsPlace(t *testing.T) {
-	poll := standDownPoll
-	t.Cleanup(func() { standDownPoll = poll })
-	standDownPoll = 5 * time.Millisecond
+	poll, wait := standDownPoll, startRecordTimeout
+	t.Cleanup(func() { standDownPoll, startRecordTimeout = poll, wait })
+	standDownPoll, startRecordTimeout = 5*time.Millisecond, 0
 	i, _, records := testInstance(t, syscall.SIGINT, cleanControlData)
 	change := func(f func(*postgres.InstanceRecord)) {
 		if _, err := postgres.UpdateInstanceRecord(records, "pg", time.Second, func(r *postgres.InstanceRecord) error { f(r); return nil }); err != nil {
@@ -390,6 +494,131 @@ func TestRepliesOfARealFollower(t *testing.T) {
 		}
 		if before = got; time.Now().After(deadline) {
 			t.Fatalf("no new reply: %v", got)
+		}
+	}
+}
+
+// wire is the network between a primary and its follower. cut keeps the connections, and
+// nothing arrives any more.
+type wire struct {
+	port string
+	cut  atomic.Bool
+}
+
+func newWire(t *testing.T, to string) *wire {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	w := &wire{port: port}
+	pass := func(from, to net.Conn) {
+		defer to.Close()
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := from.Read(buf)
+			for w.cut.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if _, werr := to.Write(buf[:n]); err != nil || werr != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			a, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			b, err := net.Dial("tcp", to)
+			if err != nil {
+				a.Close()
+				continue
+			}
+			go pass(a, b)
+			go pass(b, a)
+		}
+	}()
+	return w
+}
+
+// Real servers: a follower keeps its primary up while discoverd is away. When the network
+// goes, the primary still lists the follower as connected, and stops all the same. After its
+// restart the follower gets the rest, and nothing that was acknowledged is missing.
+func TestPrimaryStopsWhenTheNetworkToItsFollowerIsCut(t *testing.T) {
+	pg := pgtest.Start(t)
+	resource, err := url.Parse(pg.Resource("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := newWire(t, resource.Host)
+	resource.Host = "127.0.0.1:" + link.port
+	fol := pg.Follow(resource.String())
+	fol.Admin("postgres", "ALTER SYSTEM SET wal_receiver_status_interval = 1", "SELECT pg_reload_conf()")
+	pg.Admin("postgres", "CREATE TABLE writes (id int PRIMARY KEY)")
+
+	psql := instancePsql
+	t.Cleanup(func() { instancePsql = psql })
+	instancePsql = func(_ context.Context, sql string) (string, error) {
+		out, err := exec.Command("psql", pg.URL("postgres"), "-X", "-A", "-t", "-q", "-c", sql).Output()
+		return string(out), err
+	}
+	i := &instance{service: "pg", release: "rel-1", role: "primary", records: &fakerecords.Records{}, exited: make(chan struct{})}
+	i.controlData = func() (string, error) { return cleanControlData, nil }
+	i.signal = pg.Signal
+	go func() {
+		for pg.Runs() {
+			time.Sleep(time.Millisecond)
+		}
+		close(i.exited)
+	}()
+	g := newGuard("rel-1", boottime, boottime(), postgres.InstanceRecord{Followers: []string{"a"}})
+	g.after, g.every = 4*time.Second, 200*time.Millisecond
+	g.discoverd = func() (postgres.InstanceRecord, error) { return postgres.InstanceRecord{}, errors.New("away") }
+	g.replies = followerReplies
+	go i.guardedBy(g)
+
+	in, out, wait := pg.Session("postgres")
+	last := make(chan int, 1)
+	go func() {
+		defer wait()
+		lines := bufio.NewScanner(out)
+		n := 0
+		for ; ; n++ {
+			if _, err := fmt.Fprintf(in, "INSERT INTO writes VALUES (%d) RETURNING id;\n", n+1); err != nil || !lines.Scan() {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		last <- n
+	}()
+	select {
+	case <-i.exited:
+		t.Fatal("stopped while its follower was there")
+	case <-time.After(3 * g.after):
+	}
+	link.cut.Store(true)
+	cut := time.Now()
+	select {
+	case <-i.exited:
+	case <-time.After(30 * time.Second):
+		t.Fatal("goes on without its follower")
+	}
+	if took := time.Since(cut); took < g.after-2*time.Second || took > g.after+5*time.Second {
+		t.Errorf("stopped after %s", took)
+	}
+	acked := <-last
+	link.cut.Store(false)
+	pg.Restart()
+	want := fmt.Sprint(acked)
+	if got := pg.Admin("postgres", "SELECT count(*) FROM writes WHERE id <= "+want); got != want || acked == 0 {
+		t.Fatalf("%s acknowledged, %s there", want, got)
+	}
+	for deadline := time.Now().Add(30 * time.Second); fol.Admin("postgres", "SELECT count(*) FROM writes WHERE id <= "+want) != want; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the follower does not get the rest")
 		}
 	}
 }

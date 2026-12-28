@@ -289,6 +289,9 @@ func (s *Server) url(login, db string) string {
 	return fmt.Sprintf("postgres://%s@127.0.0.1:%s/%s?sslmode=disable", login, s.port, db)
 }
 
+// URL is the one of the superuser.
+func (s *Server) URL(db string) string { return s.url("postgres", db) }
+
 // Admin runs statements as the superuser. It returns what Exec does.
 func (s *Server) Admin(db string, sql ...string) string {
 	s.t.Helper()

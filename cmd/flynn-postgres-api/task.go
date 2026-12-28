@@ -157,6 +157,9 @@ func runInfoTask(resource string) error {
 	if info.TLS != "" {
 		fmt.Printf("tls\t%s\n", info.TLS)
 	}
+	if info.CutOff != "" {
+		fmt.Printf("cut_off\t%s\n", info.CutOff)
+	}
 	if len(info.Attachments) == 0 {
 		fmt.Printf("attached\t-\n")
 		return nil

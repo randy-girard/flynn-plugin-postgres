@@ -35,7 +35,8 @@ and the replacement of a follower at the end of an upgrade, goes through `cmd/fl
 (DATA-21). Keep these rules: take the lock (`claim`) and read the roles under it
 (`checkRoles`); never replace a primary without `proveComplete`; never undo a
 primary that is `Open` in its `InstanceRecord` (`record.go`, written by
-`cmd/flynn-postgres` before it registers); never delete the last copy; a new step
+`cmd/flynn-postgres` before it registers); never promote in place of a primary that nobody can stop
+without `waitCutOff` (it stops itself after 20 s, `cmd/flynn-postgres/cutoff.go`, DATA-138); never delete the last copy; a new step
 must survive a crash (`TestOtherProcessSettlesACrashedSwitch` stops at each
 controller write). Before a step deletes an instance that no user asked to delete, or
 begins an upgrade, it compares the data (`lost_data.go`, NEW-223): `lostData` for a

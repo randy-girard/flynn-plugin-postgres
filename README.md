@@ -258,9 +258,10 @@ must have replayed one of these positions:
   processes with it. A stored one does not count when another job of the primary
   ran after it. Replication is asynchronous, so writes after that position can be
   lost: normally those of the last seconds, at most of the last 30. When the
-  network of the host fails first and the host is lost later, it can be those of up
-  to about 4 minutes: apps can still reach the primary in that time, and the API
-  processes cannot.
+  network of the host fails first and the host is lost later, apps on that host can
+  still write, and the API processes do not see it. Those writes are lost too. They are
+  those of about 20 seconds, because the primary then stops itself (see below). On an
+  image from before that it can be up to about 4 minutes.
 
 Before the follower starts as the primary it has to replay all WAL that it received. When the
 primary was killed, that can end in a part of a record, for example during a bulk load. Postgres
@@ -315,9 +316,36 @@ host is back. When a failover target waits for over a minute while its primary d
 run, the log says why, once for each reason: `failover target has waited for over a minute`.
 
 A host that is cut off from the plugin, from discoverd and from the follower looks
-the same as one without power. If apps still reach the primary there, what they write
-from then on is not on the promoted follower. The old primary is stopped when its
-host is back, and keeps its data.
+the same as one without power. So a primary that has a follower stops itself (DATA-138):
+
+- The process in its job asks discoverd every 2 seconds. When discoverd has no leader, it
+  looks for new replies of the followers; each sends one at least every 10 seconds. Every
+  follower counts, because each can be promoted.
+- After 20 seconds without an answer it stops postgres. That ends all sessions, and no
+  commit is acknowledged after it. What was acknowledged is on its volume.
+- When discoverd has a leader again and nothing was promoted, postgres starts again in the
+  same job. Otherwise it stays stopped, the scheduler ends the job, and the volume stays.
+  The plugin makes a new follower of the new primary, as after every failover.
+- A primary without a follower goes on. The plugin writes the names of the followers into
+  the record of the primary within 10 seconds after a follow, an unfollow or a destroy.
+- When only discoverd is away, also in the whole cluster, a primary whose followers are all
+  connected goes on. One whose follower is stopped or is copied at that moment stops, and
+  starts when discoverd is back.
+- The time that the host sleeps counts. A primary that wakes up later than 20 seconds stops
+  within a tenth of a second. If a hypervisor pauses a machine and its clock with it,
+  the primary cannot know that. It stops at its next question to discoverd, about 2 seconds
+  after the machine goes on.
+
+A failover, or a `pg:promote --force`, whose primary nobody can stop tells the primary to
+stop, in its record in discoverd. It then waits until the primary says that it has, or for 32
+seconds. So the failover of a lost host takes half a minute longer. One that was stopped or
+that ended by itself does not wait.
+
+What an app on the host that is cut off writes in the 20 seconds before the stop is only on
+the old primary, when the follower is promoted. Its volume keeps that.
+
+An instance on an image from before this does not stop itself, until `pg:maintenance`.
+`pg:info` says it in the line `cut_off`, and also when the primary did it last.
 
 A primary that takes connections and answers no question of the plugin, for example
 because it is overloaded, runs and can take writes. So its last position gets old: when it

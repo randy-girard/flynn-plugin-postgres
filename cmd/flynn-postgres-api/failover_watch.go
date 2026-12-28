@@ -307,6 +307,7 @@ const reapEvery = time.Minute
 // does not keep the watch from seeing that another primary is gone.
 func (h *handler) startFailoverWork(term *failoverTerm, apps []*ct.App) {
 	h.startSettling(term, apps)
+	h.work.start(term.ctx, h.checks, []string{"cut off"}, func(*workTask) { h.tendCutOff(apps) })
 	mode, err := h.currentAvailability()
 	if err != nil {
 		if term.down.waits.Say("", "", h.now()) {

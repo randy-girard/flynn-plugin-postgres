@@ -464,6 +464,7 @@ func (h *handler) info(w http.ResponseWriter, _ *http.Request, p httprouter.Para
 	info.ImageStatus = h.images().Of(info.App)
 	info.CrashLoop = h.crashNote(info.App)
 	info.TLS = h.tlsState(inst)
+	info.CutOff = h.cutOffState(inst, info.Followers)
 	httphelper.JSON(w, 200, info)
 }
 
