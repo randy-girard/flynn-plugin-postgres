@@ -106,6 +106,11 @@ func (h *handler) setSync(id, state string) (*postgres.Instance, error) {
 // syncOn returns when the follower of primary that a failover promotes confirms each commit. When
 // that fails the option is off again.
 func (h *handler) syncOn(primary *postgres.Instance) error {
+	before, _, err := h.records.Get(primary.App) // First of all: each off from now on counts.
+	if err != nil {
+		return fmt.Errorf("synchronous replication is not turned on: read the record of %s: %w", primary.App, err)
+	}
+	offs := before.Offs()
 	_, release, err := h.claim(primary.App)
 	if err != nil {
 		return fmt.Errorf("synchronous replication is not turned on: %w", err)
@@ -122,7 +127,6 @@ func (h *handler) syncOn(primary *postgres.Instance) error {
 	if err != nil {
 		return refused("read its record: %w", err)
 	}
-	offs := rec.Offs()
 	if on, known := rec.SyncWanted(); !known {
 		return refused("%w. Run pg:maintenance first", errNoSync)
 	} else if on && rec.SyncState.On {

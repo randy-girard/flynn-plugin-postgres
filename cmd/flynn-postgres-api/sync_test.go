@@ -15,6 +15,7 @@ import (
 
 	"github.com/randy-girard/flynn-plugin-postgres"
 	"github.com/randy-girard/flynn-plugin-postgres/internal/fakerecords"
+	controller "github.com/randy-girard/flynn/controller/client"
 	ct "github.com/randy-girard/flynn/controller/types"
 	"github.com/randy-girard/flynn/pkg/pluginkit"
 	"github.com/randy-girard/flynn/pkg/pluginkit/pluginkittest"
@@ -1008,10 +1009,24 @@ func TestOffStaysOffWhileTheWatchCorrects(t *testing.T) {
 	}
 }
 
+// slowController does first before its first answer about an app.
+type slowController struct {
+	controller.Client
+	first func()
+}
+
+func (c *slowController) GetApp(ref string) (*ct.App, error) {
+	if first := c.first; first != nil {
+		c.first = nil
+		first()
+	}
+	return c.Client.GetApp(ref)
+}
+
 // pg:sync on can take minutes. Who ends the command and says off gets an OK, and that counts, also
 // when the option was off before: on has written nothing to the primary then.
 func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
-	for _, at := range []string{"the order of the follower", "the order of the primary", "the wait for the follower"} {
+	for _, at := range []string{"the start", "the order of the follower", "the order of the primary", "the wait for the follower"} {
 		t.Run(at, func(t *testing.T) {
 			rig, leader, fol := newSyncRig(t)
 			rig.mustSync(leader.App, "off") // so that both have an order
@@ -1022,7 +1037,10 @@ func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
 			if at == "the order of the follower" {
 				app = fol.App
 			}
-			if at == "the wait for the follower" {
+			switch at {
+			case "the start": // The controller can be slow.
+				rig.h.client = &slowController{Client: rig.h.client, first: off}
+			case "the wait for the follower":
 				rig.syncs.mu.Lock()
 				rig.syncs.deaf[fol.App] = true
 				rig.syncs.mu.Unlock()
@@ -1036,11 +1054,11 @@ func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
 					}
 					off()
 				}()
-			} else {
+			default:
 				rig.h.records = &changedMeanwhile{InstanceRecords: rig.records, app: app, change: off}
 			}
 			start := time.Now()
-			_, err := rig.h.setSync(leader.App, "on")
+			err := rig.h.syncOn(leader)
 			if at == "the order of the primary" {
 				for _, rec := range rig.h.records.(*changedMeanwhile).later {
 					if rec.Sync.On {
