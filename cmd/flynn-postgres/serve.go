@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,17 +44,42 @@ func servePostgres() error {
 		return postgres.WrapDiscoverdAuth(err)
 	}
 	role := strings.TrimSpace(firstSet(os.Getenv("FLYNN_POSTGRES_ROLE"), os.Getenv("POSTGRES_ROLE")))
-	inst := &instance{
-		service:     service,
-		release:     os.Getenv("FLYNN_RELEASE_ID"),
-		role:        strings.ToLower(role),
-		records:     postgres.NewInstanceRecords(disc),
-		exited:      make(chan struct{}),
-		controlData: func() (string, error) { return pgControlData(bin) },
+	records := postgres.NewInstanceRecords(disc)
+	var running atomic.Pointer[instance]
+	shutdown.BeforeExit(func() {
+		if inst := running.Load(); inst != nil {
+			inst.stop()
+		}
+	})
+	var last standDown
+	for {
+		inst := &instance{
+			service:     service,
+			release:     os.Getenv("FLYNN_RELEASE_ID"),
+			role:        strings.ToLower(role),
+			records:     records,
+			exited:      make(chan struct{}),
+			controlData: func() (string, error) { return pgControlData(bin) },
+			last:        last,
+		}
+		if err := inst.begin(); err != nil {
+			return fmt.Errorf("postgres not started: %w", err)
+		}
+		err := runPostgres(bin, disc, inst, &running)
+		if last = inst.stoodDown(); last.at.IsZero() {
+			return err
+		}
+		// It starts again in this job, when discoverd says that nobody took its place. If
+		// somebody did, the scheduler stops this job.
+		<-inst.gone // A late removal would hit the next registration.
 	}
-	if err := inst.starting(); err != nil {
-		return fmt.Errorf("postgres not started: %w", err)
-	}
+}
+
+var serveMetricsOnce sync.Once
+
+// runPostgres runs postgres until it ends.
+func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *atomic.Pointer[instance]) error {
+	service, role := inst.service, inst.role
 	cmd := exec.Command("setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all", bin, "-D", dataDir)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -64,10 +91,15 @@ func servePostgres() error {
 		inst.err = cmd.Wait()
 		close(inst.exited)
 	}()
-	shutdown.BeforeExit(inst.stop)
+	running.Store(inst)
 	// Also when postgres ends first: the process must not exit while stop
 	// still records how.
 	defer inst.stop()
+	if role != "follower" {
+		g := newGuard(inst.release, boottime, inst.since, inst.before)
+		g.discoverd, g.replies = discoverdContact(disc, inst.records, service), followerReplies
+		go inst.guardedBy(g)
+	}
 
 	if err := waitLocalPort("127.0.0.1:5432", 60*time.Second, inst.exited); err != nil {
 		select {
@@ -98,7 +130,7 @@ func servePostgres() error {
 	}
 	// Before the first client can find this instance: the API takes one that
 	// refuses this port for an old image.
-	go serveInstanceMetrics()
+	serveMetricsOnce.Do(func() { go serveInstanceMetrics() })
 	reg := &discoverd.Instance{
 		Addr: ":5432",
 		Meta: map[string]string{"flynn-datastore": "true"},
@@ -125,6 +157,9 @@ func servePostgres() error {
 			return postgres.WrapDiscoverdAuth(err)
 		}
 		inst.registered(hb)
+		if !inst.stoodDown().at.IsZero() {
+			return errors.New("postgres was stopped") // The name can belong to a new primary now.
+		}
 		if err := claimServiceLeader(func() error { return disc.Service(name).SetLeader(reg.ID) }); err != nil {
 			return postgres.WrapDiscoverdAuth(err)
 		}

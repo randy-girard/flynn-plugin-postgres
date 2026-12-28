@@ -31,6 +31,7 @@ var (
 var (
 	errReleaseClosed = errors.New("the plugin gave this release up, another instance is the primary")
 	errOtherRelease  = errors.New("a job of another release has started postgres in the meantime")
+	errYields        = errors.New("another instance takes the place of this one")
 )
 
 // instance is the postgres process of this job and what discoverd knows of it.
@@ -44,25 +45,94 @@ type instance struct {
 	// controlData runs pg_controldata.
 	controlData func() (string, error)
 
+	// before is the record that starting wrote, and since when on boottime.
+	before postgres.InstanceRecord
+	since  time.Duration
+	// last is the stop that this start comes after.
+	last standDown
+
 	mu       sync.Mutex
 	names    []io.Closer
 	stopping bool
+	down     standDown
 	once     sync.Once
+	// gone is closed when the names are out of discoverd, or cannot be taken out.
+	gone chan struct{}
 }
 
 // starting records that postgres is about to run. Without that a clean stop
 // from before could still count when postgres has crashed since.
 func (i *instance) starting() error {
-	_, err := postgres.UpdateInstanceRecord(i.records, i.service, startRecordTimeout, func(rec *postgres.InstanceRecord) error {
+	since := boottime()
+	rec, err := postgres.UpdateInstanceRecord(i.records, i.service, startRecordTimeout, func(rec *postgres.InstanceRecord) error {
 		if rec.IsClosed(i.release) {
 			return errReleaseClosed
 		}
+		if rec.Yield != "" && rec.Yield == i.release {
+			return errYields
+		}
+		if i.last.cutOff {
+			at := i.last.at
+			rec.CutOffAt = &at
+		}
+		rec.CutOffAfter = int(cutOffAfter.Seconds())
 		rec.Open = rec.Open && rec.Release == i.release
 		rec.Release, rec.Role = i.release, i.role
 		rec.Stopped, rec.WAL, rec.TLSOnly = false, 0, true // start.sh writes such a pg_hba.conf.
 		return nil
 	})
+	if err == nil {
+		i.before, i.since = rec, since
+	}
 	return err
+}
+
+// begin is starting for a job that waits while another instance takes its place: that can be
+// undone. After a stop by this job it also waits for discoverd.
+func (i *instance) begin() error {
+	said := ""
+	for {
+		err := i.starting()
+		if err == nil || errors.Is(err, errReleaseClosed) || i.last.at.IsZero() && !errors.Is(err, errYields) {
+			return err
+		}
+		if said != err.Error() {
+			said = err.Error()
+			fmt.Printf("postgres is not started yet: %s\n", said)
+		}
+		time.Sleep(standDownPoll)
+	}
+}
+
+// guardedBy stops postgres when g says so.
+func (i *instance) guardedBy(g *guard) {
+	why := g.watch(i.exited)
+	if why == "" {
+		return
+	}
+	i.mu.Lock()
+	i.down = standDown{time.Now().UTC().Truncate(time.Second), why != whyYields}
+	i.mu.Unlock()
+	fmt.Printf("postgres stops: %s\n", why)
+	// First the sessions. discoverd may not answer now.
+	if !i.shutDown(cutOffSteps) {
+		// The end of this process ends the job, and postgres with it.
+		fmt.Fprintln(os.Stderr, "postgres does not stop")
+		os.Exit(1)
+	}
+	i.stop()
+}
+
+// standDown is a stop of postgres by its own job. The zero value is none.
+type standDown struct {
+	at     time.Time
+	cutOff bool
+}
+
+func (i *instance) stoodDown() standDown {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.down
 }
 
 // open records that clients can find this instance from now on. It comes
@@ -103,7 +173,7 @@ func (i *instance) registered(name io.Closer) {
 func (i *instance) stop() {
 	i.once.Do(func() {
 		i.deregister()
-		if !i.shutDown() {
+		if !i.shutDown(stopSteps()) {
 			return
 		}
 		out, err := i.controlData()
@@ -139,8 +209,9 @@ func (i *instance) deregister() {
 	i.mu.Lock()
 	i.stopping = true
 	names := i.names
-	i.mu.Unlock()
 	done := make(chan struct{})
+	i.gone = done
+	i.mu.Unlock()
 	go func() {
 		defer close(done)
 		for n := len(names) - 1; n >= 0; n-- {
@@ -153,12 +224,22 @@ func (i *instance) deregister() {
 	}
 }
 
+type stopStep struct {
+	sig  os.Signal
+	wait time.Duration
+}
+
+func stopSteps() []stopStep {
+	return []stopStep{{syscall.SIGINT, fastStopTimeout}, {syscall.SIGQUIT, quitTimeout}}
+}
+
+// cutOffSteps have less time: SIGINT ends the sessions at once, and then waits for a follower
+// that cannot be reached. After SIGQUIT postgres kills what does not end within 5 seconds.
+var cutOffSteps = []stopStep{{syscall.SIGINT, 3 * time.Second}, {syscall.SIGQUIT, 6 * time.Second}}
+
 // shutDown ends postgres. false: it still runs.
-func (i *instance) shutDown() bool {
-	for _, step := range []struct {
-		sig  os.Signal
-		wait time.Duration
-	}{{syscall.SIGINT, fastStopTimeout}, {syscall.SIGQUIT, quitTimeout}} {
+func (i *instance) shutDown(steps []stopStep) bool {
+	for _, step := range steps {
 		select {
 		case <-i.exited:
 			return true

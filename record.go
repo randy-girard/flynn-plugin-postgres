@@ -29,6 +29,17 @@ type InstanceRecord struct {
 	// TLSOnly says that the job that started postgres last takes no connection of another
 	// host without TLS (DATA-36). The job of an older image removes it.
 	TLSOnly bool `json:"tls_only,omitempty"`
+	// CutOffAfter is after how many seconds without an answer of discoverd and of its Followers
+	// a primary stops itself (DATA-138). An older image does not do that, and removes it.
+	CutOffAfter int `json:"cut_off_after,omitempty"`
+	// CutOffAt is when it did that last. It has started again since.
+	CutOffAt *time.Time `json:"cut_off_at,omitempty"`
+	// Followers are the apps that can be promoted in place of this primary. The API writes
+	// them. A primary without any goes on when it is cut off.
+	Followers []string `json:"followers,omitempty"`
+	// Yield is the release that has to stop and must not start, because a follower takes its
+	// place and the controller cannot stop its job. The API writes and removes it.
+	Yield string `json:"yield,omitempty"`
 	// Closed are the releases that the API gave up before they opened. They
 	// must not open any more.
 	Closed []string `json:"closed,omitempty"`

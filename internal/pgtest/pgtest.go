@@ -4,6 +4,7 @@ package pgtest
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -141,6 +142,50 @@ func (s *Server) SetRules(rules string) {
 	s.t.Helper()
 	s.write("pg_hba.conf", rules)
 	s.restart()
+}
+
+// Restart starts the server again, also after a stop by Signal.
+func (s *Server) Restart() {
+	s.t.Helper()
+	s.restart()
+}
+
+// pid is that of the postmaster, 0 when the server is stopped.
+func (s *Server) pid() int {
+	raw, _ := os.ReadFile(filepath.Join(s.data, "postmaster.pid"))
+	line, _, _ := strings.Cut(string(raw), "\n")
+	pid, _ := strconv.Atoi(line)
+	return pid
+}
+
+// Signal sends sig to the postmaster.
+func (s *Server) Signal(sig os.Signal) error {
+	pid := s.pid()
+	if pid == 0 {
+		return os.ErrProcessDone
+	}
+	return syscall.Kill(pid, sig.(syscall.Signal))
+}
+
+// Runs is whether the postmaster runs. It removes its file last.
+func (s *Server) Runs() bool { return s.pid() != 0 }
+
+// Session is one session of the superuser, for statements that end with a new line. wait
+// waits for its end.
+func (s *Server) Session(db string) (in io.Writer, out io.Reader, wait func()) {
+	s.t.Helper()
+	cmd := exec.Command("psql", s.url("postgres", db), "-X", "-A", "-t", "-q")
+	in, err := cmd.StdinPipe()
+	if err == nil {
+		out, err = cmd.StdoutPipe()
+	}
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return in, out, func() { _ = cmd.Wait() }
 }
 
 func (s *Server) restart() {

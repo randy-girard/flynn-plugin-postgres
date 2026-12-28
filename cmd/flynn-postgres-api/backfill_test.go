@@ -191,6 +191,7 @@ func TestMaintenanceStopsWithoutTheRuntimes(t *testing.T) {
 func TestAFollowerOnTheCurrentImageIsNoSwap(t *testing.T) {
 	for _, auto := range []bool{false, true} {
 		rig, ctl, leader, fol := newOldRig(t, "img-before")
+		rig.change(fol.App, func(rec *postgres.InstanceRecord) { rec.TLSOnly = true })
 		_, skipped, notes := maintain(t, rig.h, fol.App)
 		if ctl.currentRelease(t, fol.App).ArtifactIDs[0] != rig.h.imageID || skipped != "" || notes != fol.App+" was restarted on the current image" {
 			t.Fatalf("the follower: skipped %q, notes %q", skipped, notes)
