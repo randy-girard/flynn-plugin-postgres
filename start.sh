@@ -337,12 +337,9 @@ if [[ "${role}" != "follower" && ! -f /data/standby.signal && ! -f /data/.flynn-
     echo "postgres credentials must be alphanumeric" >&2
     exit 1
   fi
-  # The copy of such a primary, when it is promoted (timeline.go).
-  promotes=""
-  if [[ -f /data/recovery.signal ]]; then
-    promotes="-c restore_command=false -c hot_standby=off"
-  fi
-  as_postgres "${PG_BIN}/pg_ctl" -D /data -o "${promotes}" -w start
+  # Not pg_ctl -w: that does not wait for the end of a long replay (replay.go), and the copy of
+  # such a primary can be promoted here.
+  POSTGRES_BIN="${PG_BIN}/postgres" /bin/flynn-postgres start
   # Older images finished bootstrap without .flynn-bootstrapped. CREATE ROLE
   # and CREATE DATABASE then fail, the marker is never written, and the job
   # crash-loops. Skip the ones that already exist.

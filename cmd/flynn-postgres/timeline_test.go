@@ -1,9 +1,12 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -275,32 +278,154 @@ func TestASecondPromoteLosesNothingOfTheFirst(t *testing.T) {
 	until(t, h.g, sqlTimeline, "3")
 }
 
-// A volume of an old image has no .flynn-bootstrapped. start.sh starts its server once before this
-// program does, and then writes.
-func TestTheBootstrapOfAPromotedServerCanWrite(t *testing.T) {
-	src, err := os.ReadFile("../../start.sh")
+// A volume of an old image has no .flynn-bootstrapped. start.sh starts its server once before serve
+// does, and then writes. A long replay came after the first statement, which ended each job.
+func TestTheBootstrapStartsAServerThatWrites(t *testing.T) {
+	if src := string(mustReadFile(t, "../../start.sh")); !strings.Contains(src, "POSTGRES_BIN=\"${PG_BIN}/postgres\" /bin/flynn-postgres start\n") || strings.Contains(src, "-w start") {
+		t.Fatal("start.sh does not start the server for its statements with flynn-postgres")
+	}
+	old, delay := dataDir, replayRetryDelay
+	defer func() { dataDir, replayRetryDelay = old, delay }()
+	replayRetryDelay = 20 * time.Millisecond
+	for name, tc := range map[string]struct {
+		promotes, left bool
+		timeline       string
+	}{
+		"a promoted follower":                       {promotes: true, timeline: "2"},
+		"a promoted follower that left its primary": {promotes: true, left: true, timeline: "3"},
+		"a primary after a crash":                   {timeline: "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHistory(t)
+			s, want := h.f, "bootstrap:1 first:100 more:1500000"
+			if !tc.promotes {
+				s = h.p
+			}
+			s.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "ALTER SYSTEM SET max_wal_size = '4GB'", "SELECT pg_reload_conf()")
+			if tc.left {
+				h.g.Stop("fast")
+			}
+			h.write(h.p, "more", 1500000)
+			h.same(h.f)
+			if tc.left {
+				h.p.Stop("immediate")
+				h.promote(h.g)
+				for n := 0; ; n++ {
+					if _, err := os.Stat(filepath.Join(s.Dir(), "pg_wal", "00000002.history")); err == nil {
+						break
+					} else if n > 200 {
+						t.Fatal(err)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				s.Stop("fast")
+				begin(t, s, "follower") // It says on its disk how far it was.
+				until(t, s, "SELECT pg_is_in_recovery()", "t")
+				s.Stop("fast")
+			} else {
+				if tc.promotes {
+					h.p.Stop("fast")
+				}
+				s.Stop("immediate")
+			}
+			signals(t, "primary", s.Dir())
+			dataDir = s.Dir()
+			if err := startToWrite(filepath.Join(s.Bin(), "postgres")); err != nil {
+				t.Fatal(err)
+			}
+			h.write(s, "bootstrap", 1)
+			s.Stop("fast")
+			begin(t, s, "primary")
+			until(t, s, sqlRows, want)
+			until(t, s, sqlTimeline, tc.timeline)
+		})
+	}
+}
+
+func TestTheBootstrapEndsWithTheServer(t *testing.T) {
+	s := pgtest.Start(t)
+	s.Stop("fast")
+	old, delay := dataDir, replayRetryDelay
+	defer func() { dataDir, replayRetryDelay = old, delay }()
+	dataDir, replayRetryDelay = s.Dir(), 20*time.Millisecond
+	f, err := os.OpenFile(filepath.Join(s.Dir(), "postgresql.conf"), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, opts, ok := strings.Cut(string(src), "if [[ -f /data/recovery.signal ]]; then\n    promotes=\"")
-	opts, _, closed := strings.Cut(opts, "\"\n")
-	if !ok || !closed || !strings.Contains(string(src), `pg_ctl" -D /data -o "${promotes}" -w start`) {
-		t.Fatal("start.sh does not say how the bootstrap starts a promoted server")
+	fmt.Fprintln(f, "no_such_setting = 1")
+	f.Close()
+	if err := startToWrite(filepath.Join(s.Bin(), "postgres")); err == nil || !strings.Contains(err.Error(), "postgres ended") {
+		t.Errorf("%v", err)
 	}
+}
+
+// The wait goes on as long as the start of postgres works, and ends when it does nothing or has ended.
+func TestWhileStarting(t *testing.T) {
+	delay, idle := replayRetryDelay, replayIdle
+	defer func() { replayRetryDelay, replayIdle = delay, idle }()
+	replayRetryDelay, replayIdle = time.Millisecond, 50*time.Millisecond
+	starting := errors.New("FATAL: the database system is not accepting connections")
+	for name, tc := range map[string]struct {
+		// It is ready after the time that is not zero.
+		ready  time.Duration
+		err    error
+		works  bool
+		gone   error
+		want   string
+		atMost time.Duration
+	}{
+		"it works for longer than the limit": {ready: 4 * replayIdle, works: true},
+		"it does nothing":                    {want: "has done nothing", atMost: 4 * replayIdle},
+		"it has ended":                       {works: true, gone: errors.New("it has ended"), want: "it has ended", atMost: replayIdle},
+		"another error":                      {err: errors.New("syntax error"), works: true, want: "syntax error", atMost: replayIdle},
+	} {
+		start, n := time.Now(), 0
+		err := whileStarting(func() error {
+			if tc.ready > 0 && time.Since(start) > tc.ready {
+				return nil
+			}
+			return cmp.Or(tc.err, starting)
+		}, func() (string, error) {
+			if tc.works {
+				n++
+			}
+			return fmt.Sprint(n), tc.gone
+		})
+		if took := time.Since(start); (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) || tc.atMost > 0 && took > tc.atMost+time.Second {
+			t.Errorf("%s: %v after %s", name, err, took)
+		}
+	}
+}
+
+// What tells that a replay goes on, and that postgres has ended.
+func TestTheWorkOfAStart(t *testing.T) {
 	h := newHistory(t)
-	h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "SELECT pg_reload_conf()")
-	h.write(h.p, "more", 300000)
-	h.same(h.f)
 	h.p.Stop("fast")
-	h.f.Stop("immediate")
-	signals(t, "primary", h.f.Dir())
-	h.f.BeginAndWait(opts)
-	h.write(h.f, "bootstrap", 1)
-	h.f.Stop("fast")
-	h.promote(h.f)
-	until(t, h.f, sqlRows, "bootstrap:1 first:100 more:300000")
-	until(t, h.f, sqlTimeline, "2")
-	until(t, h.g, sqlRows, "bootstrap:1 first:100 more:300000")
+	h.f.Admin("postgres", "SELECT 1")
+	pid, port, _, address := postmasterFile(h.f.Dir())
+	if !processRuns(pid) || net.JoinHostPort(address, port) != h.f.Host() {
+		t.Errorf("process %s runs %v, at %s:%s", pid, processRuns(pid), address, port)
+	}
+	before := startWork(h.f.Dir())
+	if !strings.Contains(before, "startup recovering 0000000") || !strings.Contains(before, "checkpointer") {
+		t.Fatalf("it does %q", before)
+	}
+	h.g.Stop("fast")
+	if got := startWork(h.g.Dir()); got != "" {
+		t.Errorf("a stopped server does %q", got)
+	}
+	if processRuns("") || processRuns("0") || processRuns("2147483646") {
+		t.Error("a process that is not there runs")
+	}
+}
+
+func mustReadFile(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // The job of the promoted follower can end at any point of the promote. The next one goes on, also

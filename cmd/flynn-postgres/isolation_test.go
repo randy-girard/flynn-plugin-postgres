@@ -10,13 +10,13 @@ import (
 func stubIsolationPsql(t *testing.T, fn func(psql, sql string) error) {
 	t.Helper()
 	orig := runIsolationPsql
-	origDelay, origTimeout := isolationRetryDelay, isolationRetryTimeout
+	origDelay, origTimeout := replayRetryDelay, replayIdle
 	t.Cleanup(func() {
 		runIsolationPsql = orig
-		isolationRetryDelay, isolationRetryTimeout = origDelay, origTimeout
+		replayRetryDelay, replayIdle = origDelay, origTimeout
 	})
-	isolationRetryDelay = time.Millisecond
-	isolationRetryTimeout = time.Second
+	replayRetryDelay = time.Millisecond
+	replayIdle = time.Second
 	t.Setenv("POSTGRES_USER", "app_abc")
 	t.Setenv("POSTGRES_DB", "db_abc")
 	runIsolationPsql = fn
@@ -67,7 +67,7 @@ func TestEnsureConnectIsolationGivesUpAfterTimeout(t *testing.T) {
 	stubIsolationPsql(t, func(psql, sql string) error {
 		return fmt.Errorf(`FATAL:  the database system is starting up`)
 	})
-	isolationRetryTimeout = 20 * time.Millisecond
+	replayIdle = 20 * time.Millisecond
 	if err := ensureConnectIsolation("/usr/lib/postgresql/16/bin/postgres"); err == nil {
 		t.Fatal("expected an error after the recovery wait timed out")
 	}

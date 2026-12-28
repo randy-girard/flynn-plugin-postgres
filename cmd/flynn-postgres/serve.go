@@ -115,8 +115,6 @@ func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *at
 		}
 	}
 	postgres.LogEngineVersion(os.Stderr)
-	ensurePgStatStatements(bin)
-	ensureWalKeepSize()
 	if _, err := os.Stat(filepath.Join(dataDir, "standby.signal")); err != nil && os.Getenv("FLYNN_POSTGRES_PRIMARY_URL") == "" {
 		// It writes, so it also proves that a primary has left recovery.
 		isolated := make(chan error, 1)
@@ -130,6 +128,8 @@ func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *at
 			return fmt.Errorf("postgres ended during its start: %v", inst.err)
 		}
 	}
+	ensurePgStatStatements(bin)
+	ensureWalKeepSize()
 	if err := inst.open(); err != nil {
 		return fmt.Errorf("postgres is not opened to clients: %w", err)
 	}
@@ -410,25 +410,12 @@ func ensureConnectIsolation(postgresBin string) error {
 	}
 	sql = sql + admin
 	psql := filepath.Join(filepath.Dir(postgresBin), "psql")
-	// After a crash the port opens while Postgres still replays WAL. Wait for
-	// it to accept connections instead of exiting and crash-looping.
-	deadline := time.Now().Add(isolationRetryTimeout)
-	for {
-		err := runIsolationPsql(psql, sql)
-		if err == nil {
-			return nil
-		}
-		if !postgresStillStarting(err) || time.Now().After(deadline) {
-			return fmt.Errorf("postgres CONNECT isolation: %w", err)
-		}
-		time.Sleep(isolationRetryDelay)
+	err = whileStarting(func() error { return runIsolationPsql(psql, sql) }, func() (string, error) { return startWork(dataDir), nil })
+	if err != nil {
+		return fmt.Errorf("postgres CONNECT isolation: %w", err)
 	}
+	return nil
 }
-
-var (
-	isolationRetryDelay   = time.Second
-	isolationRetryTimeout = 10 * time.Minute
-)
 
 func postgresStillStarting(err error) bool {
 	msg := strings.ToLower(err.Error())

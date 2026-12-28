@@ -20,6 +20,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "start":
+		if err := startToWrite(os.Getenv("POSTGRES_BIN")); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "install-tls":
 		dir := "/data"
 		if len(os.Args) > 2 {

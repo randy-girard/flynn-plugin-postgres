@@ -25,7 +25,7 @@ func (i *instance) args() []string {
 		// primary the name would also be that of a copy that pg_basebackup makes.
 		args = append(args, "-c", "cluster_name="+postgres.StandbyName(i.service))
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, "recovery.signal")); err == nil {
+	if exists(filepath.Join(dataDir, "recovery.signal")) {
 		args = append(args, "-c", "restore_command=false", "-c", "hot_standby=off")
 	} else if i.role != "follower" {
 		return args
@@ -95,4 +95,9 @@ func leftHistory(pgWAL, controlData string) bool {
 	}
 	end, ok := ends[timeline]
 	return !ok || recovered > end
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

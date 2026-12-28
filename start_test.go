@@ -611,7 +611,7 @@ func TestStartScriptAppliesMemorySettings(t *testing.T) {
 func TestStartScriptSetsTheLockLimit(t *testing.T) {
 	src := string(mustRead(t, "start.sh"))
 	fn := startFunction(t, "apply_lock_limit")
-	call, start := strings.Index(src, "\napply_lock_limit \"${conf}\""), strings.Index(src, `pg_ctl" -D /data -o "${promotes}" -w start`)
+	call, start := strings.Index(src, "\napply_lock_limit \"${conf}\""), strings.Index(src, "/bin/flynn-postgres start\n")
 	if signal := strings.Index(src, "\nrole_signals \"${role}\" /data\n"); signal < 0 || start < 0 || call < signal || call > start {
 		t.Fatal("start.sh must call apply_lock_limit when it knows the role, and before the first start")
 	}

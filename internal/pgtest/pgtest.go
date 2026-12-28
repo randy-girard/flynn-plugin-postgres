@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // major is the version that the image of an instance has.
@@ -196,6 +197,9 @@ func (s *Server) Session(db string) (in io.Writer, out io.Reader, wait func()) {
 // Dir is the data directory.
 func (s *Server) Dir() string { return s.data }
 
+// Bin is the directory with the programs of the server.
+func (s *Server) Bin() string { return s.bin }
+
 // Stop stops the server: fast, or immediate as in a crash.
 func (s *Server) Stop(mode string) {
 	s.t.Helper()
@@ -208,10 +212,17 @@ func (s *Server) Begin(args ...string) {
 	s.run("pg_ctl", "-D", s.data, "-l", filepath.Join(filepath.Dir(s.data), "log"), "-o", strings.Join(args, " "), "-W", "start")
 }
 
-// BeginAndWait is Begin as start.sh does it before the bootstrap SQL.
+// BeginAndWait is Begin that waits until the server takes statements: pg_ctl does not wait for the
+// end of a promote.
 func (s *Server) BeginAndWait(args string) {
 	s.t.Helper()
 	s.run("pg_ctl", "-D", s.data, "-l", filepath.Join(filepath.Dir(s.data), "log"), "-o", args, "-w", "start")
+	for n := 0; exec.Command("psql", s.URL("postgres"), "-X", "-c", "SELECT 1").Run() != nil; n++ {
+		if n > 600 {
+			s.t.Fatalf("it takes no statement: %s", s.Log())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // Log is what the server has said.
