@@ -762,24 +762,30 @@ func TestSyncOrders(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		primary, a, b postgres.InstanceRecord
-		severed       bool // b
+		severed       string
 		want          string
 	}{
-		"off":                           {primary: postgres.InstanceRecord{SyncState: &postgres.SyncState{}}, a: with(func(r *postgres.InstanceRecord) { r.Sync, r.SyncState = nil, &postgres.SyncState{} })},
-		"off, and one keeps it":         {primary: postgres.InstanceRecord{SyncState: &postgres.SyncState{}}, a: ready, want: "a:off"},
-		"an older image":                {primary: postgres.InstanceRecord{Sync: order(true, "", "")}, a: ready},
-		"on":                            {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready, b: ready},
-		"on, and one lacks it":          {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready, b: with(func(r *postgres.InstanceRecord) { r.Sync = nil; r.SyncState = &postgres.SyncState{} }), want: "b:on"},
-		"on, one is on an old image":    {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready},
-		"its order is gone":             {primary: postgres.InstanceRecord{SyncState: state("a", "1", false)}, a: ready, want: "p:a/1"},
-		"nobody is asked":               {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, a: ready, b: ready, want: "p:a/1"},
-		"nobody is ready":               {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, a: with(func(r *postgres.InstanceRecord) { r.Named = false }), b: with(func(r *postgres.InstanceRecord) { r.Open = false })},
-		"it has not the setting yet":    {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, a: with(func(r *postgres.InstanceRecord) { r.SyncState = &postgres.SyncState{} })},
-		"it is not connected":           {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, b: ready, severed: true},
-		"it was replaced":               {primary: postgres.InstanceRecord{Sync: order(true, "a", "0"), SyncState: state("a", "0", false)}, a: ready, want: "p:a/1"},
-		"it is being replaced":          {primary: postgres.InstanceRecord{Sync: order(true, "a", "0"), SyncState: state("a", "0", true)}, a: with(func(r *postgres.InstanceRecord) { r.Open = false })},
-		"it is gone":                    {primary: postgres.InstanceRecord{Sync: order(true, "x", "1"), SyncState: state("x", "1", true)}, a: postgres.InstanceRecord{}, want: "p:/"},
-		"it confirms, another is there": {primary: postgres.InstanceRecord{Sync: order(true, "b", "1"), SyncState: state("b", "1", false)}, a: ready, b: ready},
+		"off":                               {primary: postgres.InstanceRecord{SyncState: &postgres.SyncState{}}, a: with(func(r *postgres.InstanceRecord) { r.Sync, r.SyncState = nil, &postgres.SyncState{} })},
+		"off, and one keeps it":             {primary: postgres.InstanceRecord{SyncState: &postgres.SyncState{}}, a: ready, want: "a:off"},
+		"an older image":                    {primary: postgres.InstanceRecord{Sync: order(true, "", "")}, a: ready},
+		"on":                                {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready, b: ready},
+		"on, and one lacks it":              {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready, b: with(func(r *postgres.InstanceRecord) { r.Sync = nil; r.SyncState = &postgres.SyncState{} }), want: "b:on"},
+		"on, one is on an old image":        {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready},
+		"its order is gone":                 {primary: postgres.InstanceRecord{SyncState: state("a", "1", false)}, a: ready, want: "p:a/1"},
+		"nobody is asked":                   {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, a: ready, b: ready, want: "p:a/1"},
+		"nobody is ready":                   {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, a: with(func(r *postgres.InstanceRecord) { r.Named = false }), b: with(func(r *postgres.InstanceRecord) { r.Open = false })},
+		"it has not the setting yet":        {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, a: with(func(r *postgres.InstanceRecord) { r.SyncState = &postgres.SyncState{} })},
+		"it is not connected":               {primary: postgres.InstanceRecord{Sync: order(true, "", ""), SyncState: state("", "", true)}, b: ready, severed: "b"},
+		"it was replaced":                   {primary: postgres.InstanceRecord{Sync: order(true, "a", "0"), SyncState: state("a", "0", false)}, a: ready, want: "p:a/1"},
+		"it is being replaced":              {primary: postgres.InstanceRecord{Sync: order(true, "a", "0"), SyncState: state("a", "0", true)}, a: with(func(r *postgres.InstanceRecord) { r.Open = false })},
+		"it is gone":                        {primary: postgres.InstanceRecord{Sync: order(true, "x", "1"), SyncState: state("x", "1", true)}, a: postgres.InstanceRecord{}, want: "p:/"},
+		"it waits, another is there":        {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", true)}, a: ready, b: ready, severed: "a", want: "p:b/1"},
+		"it never confirmed, one is there":  {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("", "", true)}, a: ready, b: ready, severed: "a", want: "p:b/1"},
+		"it waits, and is connected":        {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", true)}, a: ready, b: ready},
+		"it is away, and nothing waits yet": {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", false)}, a: ready, b: ready, severed: "a"},
+		"it waits, both are away":           {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", true)}, a: ready, b: ready, severed: "a b"},
+		"it waits, the other is not ready":  {primary: postgres.InstanceRecord{Sync: order(true, "a", "1"), SyncState: state("a", "1", true)}, a: ready, b: with(func(r *postgres.InstanceRecord) { r.Named = false }), severed: "a"},
+		"it confirms, another is there":     {primary: postgres.InstanceRecord{Sync: order(true, "b", "1"), SyncState: state("b", "1", false)}, a: ready, b: ready},
 	} {
 		rig, leader, a := newPromoteRig(t, true)
 		b := rig.addFollower(leader, false)
@@ -788,7 +794,8 @@ func TestSyncOrders(t *testing.T) {
 		if a.App > b.App {
 			a, b = b, a
 		}
-		rig.set(b.App, func(n *pgNode) { n.severed = tc.severed })
+		rig.set(a.App, func(n *pgNode) { n.severed = strings.Contains(tc.severed, "a") })
+		rig.set(b.App, func(n *pgNode) { n.severed = strings.Contains(tc.severed, "b") })
 		apps := map[string]string{"a": a.App, "b": b.App}
 		rename := func(o *postgres.SyncOrder) {
 			if o != nil && apps[o.Standby] != "" {
@@ -818,6 +825,100 @@ func TestSyncOrders(t *testing.T) {
 }
 
 // While somebody has the primary, for example a promote, tendSync leaves it alone.
+// A question to a host that is gone can take a minute, and the watch has more to do.
+func TestTheWatchDoesNotAskADeadFollowerWithoutAnother(t *testing.T) {
+	rig, leader, fol := newSyncRig(t)
+	rig.mustSync(leader.App, "on")
+	rig.set(fol.App, func(n *pgNode) { n.up = false })
+	eventually(t, "writes do not wait", func() bool { return rig.h.writesWait(leader.App) })
+	run := runSQL
+	t.Cleanup(func() { runSQL = run })
+	runSQL = func(url, sql string) (string, error) {
+		if app, _ := rig.at(url); app != leader.App {
+			t.Errorf("it asks %q", url)
+		}
+		return run(url, sql)
+	}
+	if orders := rig.h.syncOrders(leader, []*postgres.Instance{fol}, false); len(orders) > 0 {
+		t.Errorf("orders %+v", orders)
+	}
+}
+
+// changedMeanwhile are records that somebody else changes right before the first write to app.
+type changedMeanwhile struct {
+	postgres.InstanceRecords
+	app    string
+	change func()
+}
+
+func (c *changedMeanwhile) Put(service string, rec postgres.InstanceRecord, index uint64) error {
+	if change := c.change; service == c.app && change != nil {
+		c.change = nil
+		change()
+	}
+	return c.InstanceRecords.Put(service, rec, index)
+}
+
+// pg:sync off needs no lock, so it can come while the watch corrects an order.
+func TestOffStaysOffWhileTheWatchCorrects(t *testing.T) {
+	for _, first := range []string{"primary", "follower"} {
+		t.Run(first, func(t *testing.T) {
+			rig, leader, fol := newSyncRig(t)
+			rig.mustSync(leader.App, "on")
+			other := rig.otherProcess()
+			at := leader.App
+			if first == "follower" {
+				at = fol.App
+				rig.change(fol.App, func(rec *postgres.InstanceRecord) { rec.Sync = &postgres.SyncOrder{} })
+			}
+			rig.change(leader.App, func(rec *postgres.InstanceRecord) { o := *rec.Sync; o.Of = "before"; rec.Sync = &o })
+			off := false
+			rig.h.records = &changedMeanwhile{InstanceRecords: rig.records, app: at, change: func() {
+				if err := other.syncOff(leader); err != nil {
+					t.Error(err)
+				}
+				off = true
+			}}
+			rig.syncTick()
+			if !off {
+				t.Fatal("fixture: the watch corrected nothing")
+			}
+			if order := rig.recordOf(leader.App).Sync; order == nil || order.On {
+				t.Errorf("off is undone: %+v", order)
+			}
+			// The follower gets the setting of its primary back.
+			rig.syncTick()
+			for _, app := range []string{leader.App, fol.App} {
+				eventually(t, app+" does not stay off", func() bool {
+					rec := rig.recordOf(app)
+					return !rec.Sync.On && rec.SyncState.Equal(postgres.SyncState{})
+				})
+			}
+		})
+	}
+}
+
+// While a broken follower is replaced the primary has two that a failover can promote.
+func TestTheReplacementConfirmsWhenTheOldFollowerIsDead(t *testing.T) {
+	rig, leader, old := newSyncRig(t)
+	rig.mustSync(leader.App, "on")
+	next := rig.addReplacement(leader, old)
+	eventually(t, "the new one does not get the setting", func() bool {
+		rig.syncTick()
+		rec := rig.recordOf(next.App)
+		return rec.SyncState != nil && rec.SyncState.On
+	})
+	rig.wantSync("both are there", leader.App, old.App)
+	rig.set(old.App, func(n *pgNode) { n.up = false })
+	rig.wantSync("the old one is dead", leader.App, next.App)
+	if why := rig.h.syncLacks(next); why != "" {
+		t.Errorf("a failover to the new one: %s", why)
+	}
+	if why := rig.h.syncLacks(old); why == "" {
+		t.Error("a failover to the old one is possible, and it lacks what the new one confirmed")
+	}
+}
+
 func TestTendSyncWaitsForTheLock(t *testing.T) {
 	rig, leader, fol := newSyncRig(t)
 	rig.mustSync(leader.App, "on")

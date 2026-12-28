@@ -161,6 +161,20 @@ func (r *promoteRig) addFollower(leader *postgres.Instance, auto bool) *postgres
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	return r.startFollower(leader, fol, auto)
+}
+
+// addReplacement adds the follower that is to take the place of old, which is still there.
+func (r *promoteRig) addReplacement(leader, old *postgres.Instance) *postgres.Instance {
+	r.t.Helper()
+	fol, _, err := r.store.ProvisionTrusted(postgres.ProvisionRequest{Tenant: old.Tenant, Follow: leader.App, Mode: postgres.ModeStreaming, AutoFailover: true, Replaces: old.ID})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return r.startFollower(leader, fol, true)
+}
+
+func (r *promoteRig) startFollower(leader, fol *postgres.Instance, auto bool) *postgres.Instance {
 	env := map[string]string{"FLYNN_POSTGRES": fol.App, "FLYNN_POSTGRES_ROLE": "follower", "FLYNN_POSTGRES_LEADER": leader.App}
 	if auto {
 		env[postgres.EnvAutoFailover] = "true"

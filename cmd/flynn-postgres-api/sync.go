@@ -33,7 +33,11 @@ var (
 	syncChangeWait = 10 * time.Second
 )
 
-var errNoSync = errors.New("its image is from before synchronous replication")
+var (
+	errNoSync = errors.New("its image is from before synchronous replication")
+	// errOtherOrder is the answer when somebody has changed an order since it was read.
+	errOtherOrder = errors.New("its order was changed meanwhile")
+)
 
 // syncAnswer is the answer to pg:sync.
 type syncAnswer struct {
@@ -249,9 +253,30 @@ func (h *handler) syncOff(primary *postgres.Instance) error {
 
 // orderSync writes order in the record of app.
 func (h *handler) orderSync(app string, order postgres.SyncOrder) error {
+	return h.changeOrder(app, order, func(*postgres.SyncOrder) bool { return true })
+}
+
+// syncChange is an order that takes the place of was.
+type syncChange struct {
+	postgres.SyncOrder
+	was *postgres.SyncOrder
+}
+
+// correctOrder writes change, unless was is not the order any more. pg:sync off has no lock, and
+// its user got an OK.
+func (h *handler) correctOrder(app string, change syncChange) error {
+	return h.changeOrder(app, change.SyncOrder, func(now *postgres.SyncOrder) bool {
+		return now == change.was || now != nil && change.was != nil && *now == *change.was
+	})
+}
+
+func (h *handler) changeOrder(app string, order postgres.SyncOrder, may func(now *postgres.SyncOrder) bool) error {
 	_, err := postgres.UpdateInstanceRecord(h.records, app, recordTimeout, func(rec *postgres.InstanceRecord) error {
 		if rec.SyncState == nil {
 			return errNoSync
+		}
+		if !may(rec.Sync) {
+			return errOtherOrder
 		}
 		rec.Sync = &order
 		return nil
@@ -312,7 +337,7 @@ func (h *handler) correctSync(primary *postgres.Instance, followers []*postgres.
 	defer release()
 	orders := h.syncOrders(primary, followers, system)
 	for _, app := range slices.Sorted(maps.Keys(orders)) {
-		if err := h.orderSync(app, orders[app]); err != nil {
+		if err := h.correctOrder(app, orders[app]); err != nil {
 			h.logFailover("the setting of synchronous replication is not in a record yet; the next check tries again", "primary", primary.App, "instance", app, "err", err)
 		} else if app == primary.App {
 			h.logFailover("synchronous replication", "primary", app, "confirmed_by", orders[app].Standby)
@@ -321,13 +346,13 @@ func (h *handler) correctSync(primary *postgres.Instance, followers []*postgres.
 }
 
 // syncOrders are the orders that primary and its followers should have and do not have.
-func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.Instance, system bool) map[string]postgres.SyncOrder {
+func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.Instance, system bool) map[string]syncChange {
 	rec, _, err := h.records.Get(primary.App)
 	on, known := rec.SyncWanted()
 	if err != nil || !known {
 		return nil
 	}
-	orders, ready := map[string]postgres.SyncOrder{}, map[string]string{}
+	orders, ready := map[string]syncChange{}, map[string]string{}
 	for _, fol := range followers {
 		at, _, err := h.records.Get(fol.App)
 		has, known := at.SyncWanted()
@@ -335,7 +360,7 @@ func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.I
 			continue
 		}
 		if has != on {
-			orders[fol.App] = postgres.SyncOrder{On: on}
+			orders[fol.App] = syncChange{postgres.SyncOrder{On: on}, at.Sync}
 		} else if on && at.SyncState.On && at.Named && at.Open {
 			ready[fol.App] = at.Release
 		}
@@ -349,19 +374,28 @@ func (h *handler) syncOrders(primary *postgres.Instance, followers []*postgres.I
 	}
 	next := postgres.SyncOrder{On: true}
 	targets := h.syncTargets(primary, system)
-	if slices.ContainsFunc(targets, func(f *postgres.Instance) bool { return f.App == now.Standby }) {
+	present := slices.IndexFunc(targets, func(f *postgres.Instance) bool { return f.App == now.Standby })
+	if present >= 0 {
 		next = now
 		if release := ready[now.Standby]; release != "" {
 			next.Of = release
 		}
 	}
-	for _, fol := range targets { // A primary has one, apart from the time in which it changes.
-		if next.Standby == "" && ready[fol.App] != "" && h.followerStreaming(fol) {
-			next.Standby, next.Of = fol.App, ready[fol.App]
+	if present < 0 || waitsForFollower(rec) {
+		// While one is replaced there are two. The job of the primary counts the new one when that
+		// has everything, so no confirmed commit is only on the one before.
+		for _, fol := range targets {
+			if fol.App == now.Standby || ready[fol.App] == "" || !h.followerStreaming(fol) {
+				continue
+			}
+			if present < 0 || !h.followerStreaming(targets[present]) {
+				next.Standby, next.Of = fol.App, ready[fol.App]
+			}
+			break
 		}
 	}
 	if rec.Sync == nil || *rec.Sync != next {
-		orders[primary.App] = next
+		orders[primary.App] = syncChange{next, rec.Sync}
 	}
 	return orders
 }
