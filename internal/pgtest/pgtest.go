@@ -73,7 +73,8 @@ func start(t *testing.T, cert, key string) *Server {
 	data := filepath.Join(dir, "data")
 	s.data = data
 	s.run("initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C.UTF-8", "--no-sync")
-	conf := "port = " + s.port + "\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = off\n"
+	// wal_keep_size is that of start.sh: a follower can be away while the server starts again.
+	conf := "port = " + s.port + "\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = off\nwal_keep_size = '1GB'\n"
 	if cert != "" {
 		if s.host = otherAddress(); s.host == "" {
 			t.Skip("this machine has only a loopback address")
@@ -257,6 +258,10 @@ func (s *Server) run(name string, args ...string) {
 	s.t.Helper()
 	cmd := exec.Command(filepath.Join(s.bin, name), args...)
 	cmd.SysProcAttr, cmd.Dir = s.cred, "/"
+	if s.cred != nil {
+		// As in a job. libpq looks for a client certificate there, and may not enter /root.
+		cmd.Env = append(os.Environ(), "HOME=/")
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		s.t.Fatalf("%s: %v: %s", name, err, out)
 	}
