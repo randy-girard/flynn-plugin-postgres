@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -118,13 +119,38 @@ func start(t *testing.T, cert, key string) *Server {
 	return s
 }
 
+// freePort is a port that the test has until its end. It is below those that the kernel gives to
+// outgoing connections: a server starts seconds after this, and again later.
 func freePort(t *testing.T) string {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	t.Helper()
+	for range 1000 {
+		port := strconv.Itoa(20000 + rand.IntN(12000))
+		if release, ok := takePort(port); ok {
+			t.Cleanup(release)
+			return port
+		}
 	}
-	defer ln.Close()
-	return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	t.Fatal("no port is free")
+	return ""
+}
+
+// takePort takes a port that no other test has, also of another package, and that nobody listens
+// on. The lock ends with this process at the latest.
+func takePort(port string) (release func(), ok bool) {
+	lock, err := os.OpenFile(filepath.Join(os.TempDir(), "flynn-pgtest-port-"+port), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		var ln net.Listener
+		if ln, err = net.Listen("tcp", "127.0.0.1:"+port); err == nil {
+			ln.Close()
+			return func() { os.Remove(lock.Name()); lock.Close() }, true
+		}
+		os.Remove(lock.Name())
+	}
+	lock.Close()
+	return nil, false
 }
 
 // otherAddress is an address of this machine that is not the loopback one.
@@ -321,7 +347,11 @@ func (s *Server) run(name string, args ...string) {
 		cmd.Env = append(os.Environ(), "HOME=/")
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
-		s.t.Fatalf("%s: %v: %s", name, err, out)
+		why := ""
+		if name == "pg_ctl" { // It only says where the reason is, and the file goes with the test.
+			why = "\nThe end of the log of the server:\n" + s.Log()[max(0, len(s.Log())-1500):]
+		}
+		s.t.Fatalf("%s: %v: %s%s", name, err, out, why)
 	}
 }
 
