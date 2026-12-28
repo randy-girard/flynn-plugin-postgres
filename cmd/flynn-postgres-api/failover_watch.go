@@ -691,6 +691,18 @@ func (h *handler) ensureAutoFailoverReplica(t *workTask, primary *postgres.Insta
 	if err != nil || primary == nil {
 		return err
 	}
+	// One process at a time (DATA-168): a promote runs in the one that was asked, and the watch in the
+	// other one looks for the same primary. Each of them would make a replica.
+	if h.locks != nil {
+		lock, err := h.locks.Acquire("replica/" + primary.App)
+		if errors.Is(err, pluginkit.ErrLocked) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
+	}
 	// A second API worker has an empty store after plugin:update or a host
 	// restart. Adopt the follower apps that already exist before provisioning
 	// another one.
