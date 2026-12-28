@@ -48,6 +48,7 @@ func newCutOffRig(followers ...string) *cutOffRig {
 		}
 		return r.rec, nil
 	}
+	r.guard.confirm = func(followers []string) error { r.set(func() { r.rec.Knows = followers }); return nil }
 	r.guard.replies = func(context.Context) (map[string]string, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -100,6 +101,45 @@ func TestCutOffPrimaryStopsBeforeAFollowerCanTakeItsPlace(t *testing.T) {
 	r.set(func() { r.away = false })
 	if why := r.step(contactEvery); why == "" {
 		t.Error("goes on without a new start")
+	}
+}
+
+// The API promotes a follower only when the primary has said that it knows it. From then on
+// the primary has to stop for it, also when it reads an older record.
+func TestPrimaryConfirmsItsFollowers(t *testing.T) {
+	r := newCutOffRig()
+	var said [][]string
+	fails := true
+	r.guard.confirm = func(followers []string) error {
+		if fails {
+			return errors.New("no known leader")
+		}
+		said = append(said, followers)
+		r.set(func() { r.rec.Knows = followers })
+		return nil
+	}
+	r.step(contactEvery)
+	if len(said) != 0 {
+		t.Errorf("without a follower: %v", said)
+	}
+	r.set(func() { r.rec.Followers = []string{"a"} })
+	r.step(contactEvery)
+	if fails = false; r.guard.followers != 1 {
+		t.Error("it does not count a follower that it could not confirm")
+	}
+	for range 3 {
+		r.step(contactEvery)
+	}
+	if len(said) != 1 || !slices.Equal(said[0], []string{"a"}) || r.guard.followers != 1 {
+		t.Errorf("said %v, counts %d", said, r.guard.followers)
+	}
+	// As long as the record says that it knows one, it stops for that one.
+	fails = true
+	r.set(func() { r.rec.Followers = nil })
+	r.step(contactEvery)
+	r.set(func() { r.away = true })
+	if r.step(cutOffAfter+contactEvery) == "" {
+		t.Error("goes on, and the API may promote")
 	}
 }
 
@@ -308,7 +348,7 @@ func TestGuardStopsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := newGuard("rel-1", boottime, boottime(), postgres.InstanceRecord{Followers: []string{"a"}})
-	g.after, g.every = 150*time.Millisecond, 10*time.Millisecond
+	g.after, g.every, g.confirm = 150*time.Millisecond, 10*time.Millisecond, func([]string) error { return nil }
 	var away atomic.Bool
 	g.discoverd = func() (postgres.InstanceRecord, error) {
 		if away.Load() {
@@ -377,7 +417,7 @@ func TestStartWaitsWhileAnotherTakesItsPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := mustRecord(t, records)
-	if rec.CutOffAfter != int(cutOffAfter.Seconds()) || rec.CutOffAt == nil || !rec.CutOffAt.Equal(at) || len(rec.Followers) != 1 || len(i.before.Followers) != 1 {
+	if rec.CutOffAfter != int(cutOffAfter.Seconds()) || rec.CutOffAt == nil || !rec.CutOffAt.Equal(at) || len(rec.Followers) != 1 || !slices.Equal(rec.Knows, []string{"a"}) || len(i.before.Followers) != 1 {
 		t.Errorf("record %+v, before %+v", rec, i.before)
 	}
 	// A later start keeps the time, and one after a stop for another instance has none.
@@ -620,5 +660,47 @@ func TestPrimaryStopsWhenTheNetworkToItsFollowerIsCut(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("the follower does not get the rest")
 		}
+	}
+}
+
+func TestConfirmWritesOnlyForItsRelease(t *testing.T) {
+	i, _, records := testInstance(t, syscall.SIGINT, cleanControlData)
+	if err := i.starting(); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.confirm([]string{"a"}); err != nil {
+		t.Fatal(err)
+	}
+	_, before, _ := records.Get("pg")
+	if err := i.confirm([]string{"a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, after, _ := records.Get("pg"); after != before || !slices.Equal(mustRecord(t, records).Knows, []string{"a"}) {
+		t.Errorf("written again, or not at all: %+v", mustRecord(t, records))
+	}
+	// The API has decided to promote a, so that name has to stay.
+	rec, index, _ := records.Get("pg")
+	rec.Yield = i.release
+	if err := records.Put("pg", rec, index); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.confirm(nil); !errors.Is(err, errYields) || !slices.Equal(mustRecord(t, records).Knows, []string{"a"}) {
+		t.Errorf("confirmed while it yields: %v", err)
+	}
+	i.release = "rel-0"
+	if err := i.confirm([]string{"b"}); err == nil || !slices.Equal(mustRecord(t, records).Knows, []string{"a"}) {
+		t.Errorf("an old job wrote: %v", err)
+	}
+}
+
+func TestAFollowerKnowsNoFollowers(t *testing.T) {
+	i, _, records := testInstance(t, syscall.SIGINT, cleanControlData)
+	_, index, _ := records.Get("pg")
+	if err := records.Put("pg", postgres.InstanceRecord{Followers: []string{"a"}, Knows: []string{"a"}}, index); err != nil {
+		t.Fatal(err)
+	}
+	i.role = "follower"
+	if err := i.starting(); err != nil || mustRecord(t, records).Knows != nil {
+		t.Errorf("err %v, record %+v: it has no guard, so it does not stop itself", err, mustRecord(t, records))
 	}
 }

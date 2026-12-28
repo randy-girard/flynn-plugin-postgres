@@ -122,6 +122,8 @@ type dbSwitch struct {
 	onlyCopy, stopped bool
 	// force goes on without the proof that fol has every write, and unproved is whether it did.
 	force, unproved bool
+	// canRun is why leader can still run when fol was promoted by force, "" when it does not.
+	canRun string
 	// locks is whether the other followers of leader have postgres.MaxLocks.
 	locks bool
 	// crashing are the jobs of a leader in a crash loop from right before it was

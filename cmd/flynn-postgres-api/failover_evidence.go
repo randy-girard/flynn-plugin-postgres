@@ -599,6 +599,12 @@ func (h *handler) considerFailover(t *workTask, down *failoverDowntime, fol *pos
 		}
 		return
 	}
+	if why := h.lostNotRead(leader.App, fol.App, jobs); why != "" {
+		if down.firstNote(fol.ID, why) {
+			h.logFailover("failover target not promoted: the primary can still run on its host; when that is off, run "+forcedPromote(fol), "primary", leader.App, "target", fol.App, "reason", why)
+		}
+		return
+	}
 	if t.moveTo(h.promotes) != nil {
 		return
 	}

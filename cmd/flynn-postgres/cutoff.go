@@ -43,6 +43,8 @@ type guard struct {
 	discoverd func() (postgres.InstanceRecord, error)
 	// replies returns the last reply of each follower that is connected.
 	replies func(context.Context) (map[string]string, error)
+	// confirm writes that this primary stops itself for these followers.
+	confirm func(followers []string) error
 
 	mu sync.Mutex
 	// heard is when the last question was asked that somebody has answered.
@@ -99,7 +101,15 @@ func (g *guard) askDiscoverd() {
 		g.mu.Unlock()
 		return
 	}
-	g.contact(at, len(rec.Followers))
+	// The API can promote each one in Knows, and each one in Followers as soon as confirm has
+	// written it. So the guard counts one before that, and until its name is gone. The next
+	// question tries again when confirm fails.
+	all := slices.Concat(rec.Followers, rec.Knows)
+	slices.Sort(all)
+	g.contact(at, len(slices.Compact(all)))
+	if !slices.Equal(rec.Followers, rec.Knows) {
+		_ = g.confirm(rec.Followers)
+	}
 }
 
 // askFollowers looks for new replies of the followers while discoverd does not answer. The

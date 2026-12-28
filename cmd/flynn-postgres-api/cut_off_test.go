@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ func cutOffHost(t *testing.T) *outage {
 	t.Cleanup(func() { cutOffMargin = margin })
 	cutOffMargin = 200 * time.Millisecond
 	o := newOutage(t)
-	o.change(o.leader.App, func(rec *postgres.InstanceRecord) { rec.CutOffAfter = 1 })
+	o.change(o.leader.App, func(rec *postgres.InstanceRecord) { rec.CutOffAfter, rec.Knows = 1, []string{o.fol.App} })
 	o.ticks(o.h, true, 3*autoFailoverTick)
 	killPrimary(o.promoteRig, o.leader)
 	o.ticks(o.h, true, 43*time.Second)
@@ -110,9 +111,11 @@ func TestFailoverDoesNotWaitForAPrimaryThatEnded(t *testing.T) {
 		reported bool
 		change   func(*postgres.InstanceRecord)
 	}{
-		"its host reported the end":         {true, func(rec *postgres.InstanceRecord) { rec.CutOffAfter = 15 }},
-		"it stopped cleanly":                {false, func(rec *postgres.InstanceRecord) { rec.CutOffAfter, rec.Stopped, rec.WAL = 15, true, 1 }},
-		"an old image does not stop itself": {false, func(rec *postgres.InstanceRecord) { rec.CutOffAfter = 0 }},
+		"its host reported the end": {true, func(rec *postgres.InstanceRecord) { rec.CutOffAfter = 15 }},
+		"it stopped cleanly": {false, func(rec *postgres.InstanceRecord) {
+			rec.CutOffAfter, rec.Stopped, rec.WAL, rec.Knows = 15, true, 1, nil
+		}},
+		"an old image does not stop itself": {false, func(rec *postgres.InstanceRecord) { rec.CutOffAfter, rec.Knows = 0, nil }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := cutOffHost(t)
@@ -150,6 +153,89 @@ func TestFailoverStopsWhenTheFollowerHearsThePrimaryAgain(t *testing.T) {
 	sw := &dbSwitch{kind: switchFailover, leader: o.leader, fol: o.fol}
 	if err := o.h.waitCutOff(sw); err == nil || !strings.Contains(err.Error(), "still runs") {
 		t.Errorf("err: %v", err)
+	}
+}
+
+// The follower is newer than what the primary has read, so the primary goes on when its host is
+// cut off, however long the failover waits.
+func TestFailoverRefusesWhenThePrimaryDoesNotKnowItsFollower(t *testing.T) {
+	for name, knows := range map[string][]string{"none": nil, "another one": {"postgresql-other-1"}} {
+		t.Run(name, func(t *testing.T) {
+			o := cutOffHost(t)
+			o.change(o.leader.App, func(rec *postgres.InstanceRecord) { rec.Knows = knows })
+			said := o.logged(o.h)
+			o.ops = nil
+			o.ticks(o.h, true, 3*autoFailoverGrace)
+			if rec, _, _ := o.records.Get(o.leader.App); o.promoted() || len(o.opsWith("scale ")) != 0 || rec.Yield != "" || !slices.Contains(rec.Followers, o.fol.App) {
+				t.Fatalf("promoted %v, record %+v; ops %v", o.promoted(), rec, o.ops)
+			}
+			if n := said("has not read yet that " + o.fol.App + " follows it"); n != 1 {
+				t.Errorf("said %d times", n)
+			}
+			want := "goes on: it has not read yet that " + o.fol.App + " follows it, so no failover is made when its host is lost"
+			if knows != nil {
+				want = "stops after 1 seconds without discoverd and its followers; it has not read yet that " + o.fol.App + " follows it, so that one does not take its place when its host is lost"
+			}
+			o.h.store.Adopt(&postgres.Instance{ID: "other", App: "postgresql-other-1", Role: postgres.RoleFollower, LeaderID: o.leader.ID})
+			followers := []string{o.fol.ID}
+			if knows != nil {
+				followers = append(followers, "other")
+			}
+			if got := o.h.cutOffState(o.leader, followers); got != want {
+				t.Errorf("pg:info says %q, want %q", got, want)
+			}
+			// The record can change after the look of the watch.
+			if err := o.h.waitCutOff(&dbSwitch{kind: switchFailover, leader: o.leader, fol: o.fol}); err == nil || !strings.Contains(err.Error(), "has not read yet") {
+				t.Errorf("the switch: %v", err)
+			}
+			sw := &dbSwitch{kind: switchPromote, force: true, leader: o.leader, fol: o.fol}
+			if err := o.h.waitCutOff(sw); err != nil {
+				t.Fatal(err)
+			}
+			if got := o.h.missing(sw); !strings.Contains(got, o.leader.App+" can still run") || !strings.Contains(got, "has not read yet") {
+				t.Errorf("a forced promote says %q", got)
+			}
+		})
+	}
+}
+
+// A follower that does not answer can still receive from the primary, which then goes on.
+func TestFailoverNeedsAFollowerThatReceivesNothing(t *testing.T) {
+	inner := runSQL
+	t.Cleanup(func() { runSQL = inner })
+	for name, tc := range map[string]struct {
+		answers func(since time.Duration) bool
+		force   bool
+		least   time.Duration
+		refused bool
+	}{
+		"it never answers":              {func(time.Duration) bool { return false }, false, 2 * time.Second, true},
+		"it answers after a while":      {func(d time.Duration) bool { return d > 900*time.Millisecond }, false, 2 * time.Second, false},
+		"it does not answer in between": {func(d time.Duration) bool { return d < 300*time.Millisecond || d > 700*time.Millisecond }, false, 1800 * time.Millisecond, false},
+		"it never answers, by force":    {func(time.Duration) bool { return false }, true, time.Second, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runSQL = inner
+			o := cutOffHost(t)
+			rig, began := runSQL, time.Now()
+			runSQL = func(url, query string) (string, error) {
+				if query == sqlReceivers && !tc.answers(time.Since(began)) {
+					return "", errors.New("connection refused")
+				}
+				return rig(url, query)
+			}
+			sw := &dbSwitch{kind: switchFailover, force: tc.force, leader: o.leader, fol: o.fol}
+			err := o.h.waitCutOff(sw)
+			if (err != nil) != tc.refused {
+				t.Errorf("err %v", err)
+			}
+			if took := time.Since(began); took < tc.least {
+				t.Errorf("only waited %s", took)
+			}
+			if tc.force && !strings.Contains(o.h.missing(sw), "can still run") {
+				t.Errorf("it says %q", o.h.missing(sw))
+			}
+		})
 	}
 }
 
@@ -249,8 +335,8 @@ func TestInfoSaysWhatAPrimaryDoesWhenItIsCutOff(t *testing.T) {
 		want string
 	}{
 		{postgres.InstanceRecord{}, "goes on, until pg:maintenance"},
-		{postgres.InstanceRecord{CutOffAfter: 20}, "stops after 20 seconds without discoverd and its followers"},
-		{postgres.InstanceRecord{CutOffAfter: 20, CutOffAt: &at}, "stops after 20 seconds without discoverd and its followers; it did so on 2026-12-27 04:12 UTC, and came back"},
+		{postgres.InstanceRecord{CutOffAfter: 20, Knows: []string{o.fol.App}}, "stops after 20 seconds without discoverd and its followers"},
+		{postgres.InstanceRecord{CutOffAfter: 20, CutOffAt: &at, Knows: []string{o.fol.App}}, "stops after 20 seconds without discoverd and its followers; it did so on 2026-12-27 04:12 UTC, and came back"},
 		{postgres.InstanceRecord{CutOffAfter: 20, Release: "r", Yield: "r"}, "stopped, because a follower takes its place"},
 	} {
 		o.change(o.leader.App, func(rec *postgres.InstanceRecord) { *rec = tc.rec })

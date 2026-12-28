@@ -97,7 +97,7 @@ func runPostgres(bin string, disc *discoverd.Client, inst *instance, running *at
 	defer inst.stop()
 	if role != "follower" {
 		g := newGuard(inst.release, boottime, inst.since, inst.before)
-		g.discoverd, g.replies = discoverdContact(disc, inst.records, service), followerReplies
+		g.discoverd, g.replies, g.confirm = discoverdContact(disc, inst.records, service), followerReplies, inst.confirm
 		go inst.guardedBy(g)
 	}
 

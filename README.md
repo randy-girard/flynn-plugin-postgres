@@ -328,23 +328,36 @@ the same as one without power. So a primary that has a follower stops itself (DA
   The plugin makes a new follower of the new primary, as after every failover.
 - A primary without a follower goes on. The plugin writes the names of the followers into
   the record of the primary within 10 seconds after a follow, an unfollow or a destroy.
+- The primary writes back which names it has read (`knows`). It stops itself only for those.
+  So the failover does not promote a follower that is not among them: when the primary was cut
+  off before it read the name, it goes on, and there would be two primaries. The log says it
+  once, and `pg:info` in `cut_off`. When you are sure that the host is off, use
+  `pg:promote --force`. That says it when the old primary can still run.
 - When only discoverd is away, also in the whole cluster, a primary whose followers are all
   connected goes on. One whose follower is stopped or is copied at that moment stops, and
   starts when discoverd is back.
 - The time that the host sleeps counts. A primary that wakes up later than 20 seconds stops
   within a tenth of a second. A write in that moment, for example one that ran when the host
   fell asleep, can still be acknowledged. It is lost when a follower was promoted
-  meanwhile. Only synchronous replication would rule that out. If a hypervisor pauses a machine and its clock with it,
-  the primary cannot know that. It stops at its next question to discoverd, about 2 seconds
-  after the machine goes on.
+  meanwhile. If a hypervisor pauses a machine and its clock with it, the primary cannot know
+  that. It stops at its next question to discoverd, about 2 seconds after the machine goes on.
 
 A failover, or a `pg:promote --force`, whose primary nobody can stop tells the primary to
-stop, in its record in discoverd. It then waits until the primary says that it has, or for 32
-seconds. So the failover of a lost host takes half a minute longer. One that was stopped or
-that ended by itself does not wait.
+stop, in its record in discoverd. It then waits until the primary says that it has, or until the
+follower has said for 32 seconds that it receives nothing. So the failover of a lost host takes
+half a minute longer. While the follower does not answer, nobody knows whether it still
+receives, and then the primary goes on. A failover gives up after about a minute of that, and the
+watch tries again. A forced promote goes on after half a minute and says it. A primary that was
+stopped or that ended by itself is not waited for.
 
-What an app on the host that is cut off writes in the 20 seconds before the stop is only on
-the old primary, when the follower is promoted. Its volume keeps that.
+**A cut can lose acknowledged writes.** Replication is asynchronous. What an app on the host that
+is cut off writes in the up to 22 seconds before the stop was acknowledged to that app, and
+is only on the old primary. The failover needs only the position that the plugin read last,
+before the cut. It cannot know of the later writes, so it does not refuse: it promotes the
+follower without them, and nothing copies them later. The volume of the old primary keeps
+them. When nothing is promoted, for example because the network is back within a minute,
+nothing is lost. Only synchronous replication would rule the loss out, and the plugin does
+not have it.
 
 An instance on an image from before this does not stop itself, until `pg:maintenance`.
 `pg:info` says it in the line `cut_off`, and also when the primary did it last.

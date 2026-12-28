@@ -37,6 +37,9 @@ type InstanceRecord struct {
 	// Followers are the apps that can be promoted in place of this primary. The API writes
 	// them. A primary without any goes on when it is cut off.
 	Followers []string `json:"followers,omitempty"`
+	// Knows are the Followers that the primary has read. It stops itself only for these. The
+	// API can have written the others after its host was cut off.
+	Knows []string `json:"knows,omitempty"`
 	// Yield is the release that has to stop and must not start, because a follower takes its
 	// place and the controller cannot stop its job. The API writes and removes it.
 	Yield string `json:"yield,omitempty"`

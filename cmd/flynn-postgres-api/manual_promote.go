@@ -301,13 +301,18 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 func (h *handler) missing(sw *dbSwitch) string {
 	fol, leader := sw.fol.App, sw.leader.App
 	var said []string
+	keeps := leader + " is stopped, and its volume keeps"
+	if sw.canRun != "" {
+		keeps = "The volume of " + leader + " keeps"
+		said = append(said, fmt.Sprintf("%s can still run on its lost host, and what it accepts there is lost: %s. It stops when it reaches discoverd again", leader, sw.canRun))
+	}
 	switch {
 	case sw.onlyCopy:
 		said = append(said, fmt.Sprintf("%s had data that %s lacked, and the restart of the promote can have destroyed a part of them. Compare it with the dump that you made before", fol, leader))
 	case sw.ahead != nil:
-		said = append(said, fmt.Sprintf("%s did not follow %s, so it can lack what was written since %s was promoted. %s is stopped, and its volume keeps that", fol, leader, leader, leader))
+		said = append(said, fmt.Sprintf("%s did not follow %s, so it can lack what was written since %s was promoted. %s that", fol, leader, leader, keeps))
 	case sw.unproved:
-		said = append(said, fmt.Sprintf("Nothing shows that %s has every write, so it can lack the last ones of %s. %s is stopped, and its volume keeps them", fol, leader, leader))
+		said = append(said, fmt.Sprintf("Nothing shows that %s has every write, so it can lack the last ones of %s. %s them", fol, leader, keeps))
 	}
 	for _, key := range slices.Sorted(maps.Keys(sw.note)) {
 		app, ok := strings.CutPrefix(key, noteHadMorePrefix)

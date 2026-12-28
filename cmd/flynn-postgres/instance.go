@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ var (
 	errReleaseClosed = errors.New("the plugin gave this release up, another instance is the primary")
 	errOtherRelease  = errors.New("a job of another release has started postgres in the meantime")
 	errYields        = errors.New("another instance takes the place of this one")
+	errConfirmed     = errors.New("the record says so already")
 )
 
 // instance is the postgres process of this job and what discoverd knows of it.
@@ -76,6 +78,10 @@ func (i *instance) starting() error {
 			rec.CutOffAt = &at
 		}
 		rec.CutOffAfter = int(cutOffAfter.Seconds())
+		rec.Knows = nil
+		if i.role != "follower" { // A follower has no guard.
+			rec.Knows = rec.Followers
+		}
 		rec.Open = rec.Open && rec.Release == i.release
 		rec.Release, rec.Role = i.release, i.role
 		rec.Stopped, rec.WAL, rec.TLSOnly = false, 0, true // start.sh writes such a pg_hba.conf.
@@ -83,6 +89,28 @@ func (i *instance) starting() error {
 	})
 	if err == nil {
 		i.before, i.since = rec, since
+	}
+	return err
+}
+
+// confirm records that the guard of this job counts followers. When that fails, the next
+// question to discoverd tries again. While another instance takes its place it changes nothing:
+// the API has decided with what is there.
+func (i *instance) confirm(followers []string) error {
+	_, err := postgres.UpdateInstanceRecord(i.records, i.service, 0, func(rec *postgres.InstanceRecord) error {
+		switch {
+		case rec.Release != i.release:
+			return errOtherRelease
+		case rec.Yield != "" && rec.Yield == i.release:
+			return errYields
+		case slices.Equal(rec.Knows, followers):
+			return errConfirmed
+		}
+		rec.Knows = followers
+		return nil
+	})
+	if errors.Is(err, errConfirmed) {
+		return nil
 	}
 	return err
 }
