@@ -8,7 +8,7 @@ require (
 	github.com/flynn/go-docopt v0.0.0-20140912013429-f6dd2ebbb31e
 	github.com/inconshreveable/log15 v0.0.0-20171019012758-0decfc6c20d9
 	github.com/julienschmidt/httprouter v0.0.0-20140925104356-46807412fe50
-	github.com/randy-girard/flynn v0.0.0-20261227174843-acf4eaf73d05
+	github.com/randy-girard/flynn v0.0.0-20261228070308-d6ee7a456e8b
 	golang.org/x/sys v0.40.0
 )
 
