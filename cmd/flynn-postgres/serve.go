@@ -213,7 +213,12 @@ func ignoreLeaderElectionError(err error) error {
 // instanceMetricsTimeout bounds collection under flynn-host's 2s scrape timeout.
 const instanceMetricsTimeout = 1500 * time.Millisecond
 
-var instancePsql = localPsqlContext
+// instancePsql runs a query of the metrics. The server ends one that takes longer than a scrape, and
+// says that only to the client: the log is the tenant's.
+var instancePsql = func(ctx context.Context, query string) (string, error) {
+	return databasePsql(ctx, tenantDB(), query, fmt.Sprintf("-c statement_timeout=%d", instanceMetricsTimeout.Milliseconds()), "-c log_min_messages=fatal")
+}
+
 var instanceMetricsLog = func(line string) {
 	// stdout so flynn-host can promote the line to StreamTypeSystem
 	// (flynn[postgres.N], white). stderr is painted red as app errors.
@@ -290,34 +295,42 @@ func logInstanceTopology() {
 	instanceMetricsLog(postgres.FormatTopologyLine(source, event, msg))
 }
 
-// sqlBlocked counts the locks that hold up every new connection to the database %s, or a query about
-// it: those of a VACUUM FULL of its system tables, which can wait for a follower (DATA-151).
-const sqlBlocked = `SELECT count(*) FROM pg_locks WHERE granted AND locktype = 'relation' AND mode = 'AccessExclusiveLock' AND relation < 16384 AND database = (SELECT oid FROM pg_database WHERE datname = '%s')`
+// scrapeTurn has room for the one query of the metrics that may run.
+var scrapeTurn = make(chan struct{}, 1)
 
-// blocked tells whether the database of the tenant takes no new connection until ctx ends. A
-// connection that waits there would stay when its client has gone.
-func blocked(ctx context.Context) bool {
-	db := os.Getenv("POSTGRES_DB")
-	if !postgresIdentOK(db) {
-		return false
+// scrape is the answer of the tenant's database to a query of the metrics. A lock of the tenant can
+// hold up the query, and the connection before it, for hours while commits wait for a follower
+// (DATA-151). Such a connection stays when its client is killed, and it is one of a superuser: many
+// of them take the last ones, which the job needs to end the wait. So nobody kills the client, and
+// while it waits there is no other one.
+func scrape(ctx context.Context, query string) (string, error) {
+	turn, ask := scrapeTurn, instancePsql
+	select {
+	case turn <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	for {
-		out, err := serverPsql(ctx, fmt.Sprintf(sqlBlocked, db))
-		if err != nil || strings.TrimSpace(out) == "0" {
-			return false // After the end of ctx nothing connects either.
-		}
-		if !sleep(ctx, 100*time.Millisecond) {
-			return true
-		}
+	type answer struct {
+		out string
+		err error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		out, err := ask(context.WithoutCancel(ctx), query)
+		<-turn
+		got <- answer{out, err}
+	}()
+	select {
+	case a := <-got:
+		return a.out, a.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
 }
 
 func collectInstanceSeries(ctx context.Context) map[string]float64 {
 	series := map[string]float64{"service_available": 0, "errors": 1}
-	if blocked(ctx) {
-		return series
-	}
-	raw, err := instancePsql(ctx, postgres.SnapshotSQL)
+	raw, err := scrape(ctx, postgres.SnapshotSQL)
 	if err != nil {
 		return series
 	}
@@ -338,7 +351,7 @@ func collectInstanceSeries(ctx context.Context) map[string]float64 {
 
 func countLocalSlowQueries(ctx context.Context) (int, bool) {
 	query := postgres.ActivitySlowSQL
-	if exists, err := instancePsql(ctx, postgres.StatStatementsExistsSQL); err == nil {
+	if exists, err := scrape(ctx, postgres.StatStatementsExistsSQL); err == nil {
 		v := strings.ToLower(strings.TrimSpace(exists))
 		if i := strings.IndexByte(v, '\n'); i >= 0 {
 			v = strings.TrimSpace(v[:i])
@@ -347,7 +360,7 @@ func countLocalSlowQueries(ctx context.Context) (int, bool) {
 			query = postgres.StatStatementsSQL
 		}
 	}
-	raw, err := instancePsql(ctx, query)
+	raw, err := scrape(ctx, query)
 	if err != nil {
 		return 0, false
 	}
@@ -359,16 +372,10 @@ func countLocalSlowQueries(ctx context.Context) (int, bool) {
 }
 
 func localPsql(query string) (string, error) {
-	return localPsqlContext(context.Background(), query)
+	return databasePsql(context.Background(), tenantDB(), query)
 }
 
-func localPsqlContext(ctx context.Context, query string) (string, error) {
-	db := os.Getenv("POSTGRES_DB")
-	if db == "" {
-		db = "postgres"
-	}
-	return databasePsql(ctx, db, query)
-}
+func tenantDB() string { return firstSet(os.Getenv("POSTGRES_DB"), "postgres") }
 
 // serverPsqlLimit is how long a query of serverPsql may take.
 var serverPsqlLimit = 10 * time.Second
@@ -381,7 +388,8 @@ var serverPsql = func(ctx context.Context, query string) (string, error) {
 	return databasePsql(ctx, "postgres", query)
 }
 
-func databasePsql(ctx context.Context, db, query string) (string, error) {
+// databasePsql runs query in db. options are more settings of its session.
+func databasePsql(ctx context.Context, db, query string, options ...string) (string, error) {
 	bin := os.Getenv("POSTGRES_BIN")
 	if bin == "" || strings.TrimSpace(query) == "" {
 		return "", fmt.Errorf("missing POSTGRES_BIN or query")
@@ -389,7 +397,7 @@ func databasePsql(ctx context.Context, db, query string) (string, error) {
 	psql := filepath.Join(filepath.Dir(bin), "psql")
 	cmd := exec.CommandContext(ctx, "setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "--inh-caps=-all",
 		psql, "-h", "/tmp", "-d", db, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", query)
-	cmd.Env = localCommit()
+	cmd.Env = localCommit(options...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("psql: %s: %s", err, strings.TrimSpace(string(out)))
@@ -400,8 +408,8 @@ func databasePsql(ctx context.Context, db, query string) (string, error) {
 // localCommit is the environment of a psql whose commits wait for no follower (DATA-151). Each
 // start of a primary runs these statements again, also one after a failover, so none is lost. With
 // a wait a new primary would never open: its first follower comes after that.
-func localCommit() []string {
-	return append(os.Environ(), "PGOPTIONS=-c synchronous_commit=local")
+func localCommit(options ...string) []string {
+	return append(os.Environ(), strings.Join(append([]string{"PGOPTIONS=-c synchronous_commit=local"}, options...), " "))
 }
 
 func ensureWalKeepSize() {

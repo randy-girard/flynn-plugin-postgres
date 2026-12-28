@@ -457,8 +457,7 @@ func TestTheJobAsksItsServerWhileATenantHasTheDatabase(t *testing.T) {
 		t.Errorf("the guard: %v", err)
 	}
 
-	// flynn-host asks for the metrics once a minute, and this can take hours. A connection that
-	// waits stays, also without its client, and a superuser takes the last ones of the server.
+	// One connection of the metrics waits, and not one for each scrape (scrape_server_test.go).
 	for range 3 {
 		scrape, stop := context.WithTimeout(context.Background(), instanceMetricsTimeout)
 		if series := collectInstanceSeries(scrape); series["service_available"] != 0 {
@@ -466,8 +465,8 @@ func TestTheJobAsksItsServerWhileATenantHasTheDatabase(t *testing.T) {
 		}
 		stop()
 	}
-	if n := pg.Admin("postgres", "SELECT count(*) FROM pg_locks WHERE NOT granted"); n != "0" {
-		t.Errorf("%s connections of the metrics stay", n)
+	if n := pg.Admin("postgres", "SELECT count(*) FROM pg_locks WHERE NOT granted"); n != "1" {
+		t.Errorf("%s connections of the metrics wait", n)
 	}
 	go func() {
 		time.Sleep(300 * time.Millisecond) // Such a lock is short as a rule, and says nothing.

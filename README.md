@@ -1001,7 +1001,10 @@ is refused with 409, and no backup starts before it has ended.
 Every instance release has `FLYNN_METRICS_PORT=9180`. The postgres job serves
 `GET /metrics/log` on that port (9180 when unset). The response is
 `200 text/plain` with one line, collected on request with a 1.5 s timeout.
-Keys that fail to collect are omitted. The port is not a release process port
+Keys that fail to collect are omitted. One query runs at a time, and Postgres ends
+it after 1.5 s. While a statement of the app holds a lock that the query needs, for
+example a `TRUNCATE` that waits for a follower, the line says
+`sample#service-available=0`. The port is not a release process port
 and tenant jobs cannot reach it; flynn-host and the plugin API can.
 `GET /disk` on it answers `{"total": <bytes>, "free": <bytes>}` for the data
 volume.

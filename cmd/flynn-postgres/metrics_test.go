@@ -16,9 +16,9 @@ import (
 
 func stubInstancePsql(t *testing.T, fn func(context.Context, string) (string, error)) {
 	t.Helper()
-	orig := instancePsql
-	t.Cleanup(func() { instancePsql = orig })
-	instancePsql = fn
+	orig, turn := instancePsql, scrapeTurn
+	t.Cleanup(func() { instancePsql, scrapeTurn = orig, turn })
+	instancePsql, scrapeTurn = fn, make(chan struct{}, 1)
 }
 
 func TestMetricsLogEndpointServesResourceSample(t *testing.T) {
