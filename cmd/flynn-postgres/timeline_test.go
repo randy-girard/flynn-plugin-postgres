@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,6 +54,8 @@ func begin(t *testing.T, s *pgtest.Server, role string) {
 	i := &instance{service: "pg", role: role, controlData: func() (string, error) {
 		out, err := exec.Command("pg_controldata", "-D", s.Dir()).Output()
 		return string(out), err
+	}, walRecords: func(timeline uint64, from string, n int) []walRecord {
+		return pgWALRecords(filepath.Join(s.Bin(), "postgres"), timeline, from, n)
 	}}
 	s.Begin(i.args()[2:]...)
 }
@@ -219,6 +222,182 @@ func TestAFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+}
+
+const sqlInsertAt = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::bigint"
+
+// fillPage writes a record in the primary that ends where a page of the WAL ends.
+func (h *history) fillPage() {
+	h.t.Helper()
+	at := func() int64 {
+		n, err := strconv.ParseInt(h.p.Admin("postgres", sqlInsertAt), 10, 64)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		return n
+	}
+	message := func(n int64) {
+		h.p.Admin("postgres", fmt.Sprintf("SELECT pg_logical_emit_message(false, 'a', repeat('x', %d))", n))
+	}
+	from := at()
+	message(304)
+	over := at() - from - 304
+	for range 50 {
+		from := at()
+		left := 8192 - from%8192
+		if left < 400 {
+			message(400)
+			continue
+		}
+		message(left - over)
+		// The next record begins after the header of the next page, which is longer in a new file.
+		if end := at(); end/8192 == from/8192+1 && (end%8192 == 24 || end%8192 == 40) {
+			time.Sleep(500 * time.Millisecond) // The WAL writer writes the message to the disk.
+			return
+		}
+	}
+	h.t.Fatal("no record ended at the end of a page")
+}
+
+// longRecord writes a record in the primary that ends in the middle of a page, some pages later.
+func (h *history) longRecord() {
+	h.t.Helper()
+	for range 50 {
+		h.p.Admin("postgres", "SELECT pg_logical_emit_message(false, 'a', repeat('x', 20000))")
+		if at, _ := strconv.ParseInt(h.p.Admin("postgres", sqlInsertAt), 10, 64); at%8192 < 7000 {
+			time.Sleep(500 * time.Millisecond) // The WAL writer writes the message to the disk.
+			return
+		}
+	}
+	h.t.Fatal("no record ended in the middle of a page")
+}
+
+// heard waits until s knows the timeline 2.
+func heard(t *testing.T, s *pgtest.Server) {
+	t.Helper()
+	for n := 0; ; n++ {
+		if exists(filepath.Join(s.Dir(), "pg_wal", "00000002.history")) {
+			return
+		} else if n > 400 {
+			t.Fatal("it has not heard of the new timeline")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// walFile is the file of timeline 1 in s that has the position at, and where at is in it.
+func walFile(s *pgtest.Server, at int64) (string, int64) {
+	const size = 16 << 20
+	n := at / size
+	return filepath.Join(s.Dir(), "pg_wal", fmt.Sprintf("%08X%08X%08X", 1, n>>8, n&0xff)), at % size
+}
+
+// forkOf is where the timeline 2 began.
+func forkOf(t *testing.T, s *pgtest.Server) int64 {
+	t.Helper()
+	line := strings.Fields(string(mustReadFile(t, filepath.Join(s.Dir(), "pg_wal", "00000002.history"))))
+	at, ok := parseLSN(line[1])
+	if !ok {
+		t.Fatalf("%q", line)
+	}
+	return at
+}
+
+// The processes of a follower that had more are killed before it saved anything of that. Its
+// pg_control then says nothing, but its WAL does: also when the record after the fork is at the
+// start of a page or of a file, or goes over some of them.
+func TestAKilledFollowerThatHadMoreKeepsItsDataApart(t *testing.T) {
+	message := func(size int) func(h *history) {
+		return func(h *history) {
+			h.p.Admin("postgres", fmt.Sprintf("BEGIN; SELECT pg_logical_emit_message(true, 'a', repeat('x', %d)); INSERT INTO t VALUES ('lost'); COMMIT", size))
+		}
+	}
+	row := message(1)
+	for name, tc := range map[string]struct {
+		before, lost func(h *history)
+		// after changes the WAL of g while it is stopped.
+		after   func(t *testing.T, h *history)
+		follows bool
+	}{
+		"a row":                          {lost: row},
+		"a row at the start of a page":   {before: (*history).fillPage, lost: row},
+		"a row at the start of a file":   {before: func(h *history) { h.p.Admin("postgres", "SELECT pg_switch_wal()") }, lost: row},
+		"a row after a long record":      {before: message(20000), lost: row},
+		"a record over pages":            {lost: message(100000)},
+		"a record over files":            {lost: message(20 << 20)},
+		"nothing":                        {lost: func(*history) {}, follows: true},
+		"nothing at the start of a page": {before: (*history).fillPage, lost: func(*history) {}, follows: true},
+		"a part of a record": {lost: message(100000), follows: true, after: func(t *testing.T, h *history) {
+			name, at := walFile(h.g, forkOf(t, h.g))
+			f, err := os.OpenFile(name, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.WriteAt(make([]byte, 200000), at+3*8192); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		// postgres uses old files again, and does not empty them. When a long record ends at the fork,
+		// the page has nothing before it that could tell that the next record is of long ago.
+		"a record of an old file": {before: (*history).longRecord, lost: func(*history) {}, follows: true, after: func(t *testing.T, h *history) {
+			fork := forkOf(t, h.g)
+			name, at := walFile(h.g, fork)
+			raw := mustReadFile(t, name)
+			dump := func(from int64, more ...string) string {
+				out, _ := exec.Command("pg_waldump", append([]string{"-p", filepath.Dir(name), "-t", "1", "-s", fmt.Sprintf("0/%X", from)}, more...)...).Output()
+				return string(out)
+			}
+			for _, m := range regexp.MustCompile(`tot\): +\d+/ +(\d+), tx: +\d+, lsn: (\S+), prev`).FindAllStringSubmatch(dump(fork-at), -1) {
+				size, _ := strconv.ParseInt(m[1], 10, 64)
+				from, _ := parseLSN(m[2])
+				if from %= 16 << 20; from%8192+size <= 8192 && size < 300 {
+					copy(raw[at:], raw[from:from+size])
+					break
+				}
+			}
+			if err := os.WriteFile(name, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if dump(fork, "-n", "1") == "" {
+				t.Fatal("pg_waldump does not take the old record for a new one")
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHistory(t)
+			if tc.before != nil {
+				tc.before(h)
+			}
+			h.same(h.f, h.g)
+			h.f.Stop("fast")
+			tc.lost(h)
+			h.same(h.g)
+			had := h.g.Admin("postgres", sqlRows)
+			h.p.Stop("immediate")
+			h.promote(h.f)
+			h.write(h.f, "after", 10)
+			heard(t, h.g)
+			for range 3 {
+				h.g.Stop("immediate")
+				if tc.after != nil {
+					tc.after(t, h)
+					tc.after = nil
+				}
+				h.write(h.f, "after", 300)
+				begin(t, h.g, "follower")
+				if tc.follows {
+					until(t, h.g, sqlRows, h.f.Admin("postgres", sqlRows))
+					continue
+				}
+				until(t, h.g, "SELECT pg_is_in_recovery()", "t")
+				time.Sleep(time.Second)
+				if got := h.g.Admin("postgres", sqlRows); got != had {
+					t.Fatalf("it has %q, and had %q", got, had)
+				}
 			}
 		})
 	}
@@ -817,28 +996,28 @@ func TestLeftHistory(t *testing.T) {
 	for name, tc := range map[string]struct {
 		control string
 		files   map[string]string
-		want    bool
+		want    string
 	}{
-		"no other timeline":                       {sameSegment, nil, false},
-		"it had more":                             {sameSegment, map[string]string{"00000002.history": "1\t0/4001950\tno recovery target specified\n"}, true},
-		"it had the same":                         {sameSegment, map[string]string{"00000002.history": "1\t0/4003290\tno recovery target specified\n"}, false},
-		"it had less":                             {sameSegment, map[string]string{"00000002.history": "1\t0/5000000\tno recovery target specified\n"}, false},
-		"the last checkpoint is after that":       {"Latest checkpoint location: 0/4002000\nLatest checkpoint's TimeLineID: 1\nMinimum recovery ending location: 0/0\nMin recovery ending loc's timeline: 0\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, true},
-		"the last checkpoint is right there":      {"Latest checkpoint location: 0/4001950\nLatest checkpoint's TimeLineID: 1\nMinimum recovery ending location: 0/0\nMin recovery ending loc's timeline: 0\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, true},
-		"two promotes, it left at the first":      {sameSegment, map[string]string{"00000002.history": "1\t0/4001950\tx\n", "00000003.history": "1\t0/4001950\tx\n\n2\t0/6000000\tx\n"}, true},
-		"two promotes, it goes on":                {sameSegment, map[string]string{"00000002.history": "1\t0/5001950\tx\n", "00000003.history": "1\t0/5001950\tx\n\n2\t0/6000000\tx\n"}, false},
-		"its own timeline":                        {strings.ReplaceAll(sameSegment, ":       1", ":       2") + "Min recovery ending loc's timeline:   2\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
-		"its timeline is not in the new one":      {strings.ReplaceAll(strings.ReplaceAll(sameSegment, "TimeLineID:       1", "TimeLineID:       2"), "timeline:   1", "timeline:   2"), map[string]string{"00000002.history": "1\t0/3000000\tx\n", "00000003.history": "1\t0/3000000\tx\n"}, true},
-		"timelines are hex, and not in order":     {sameSegment, map[string]string{"0000000A.history": "1\t0/4001950\tx\n", "00000009.history": "1\t0/5000000\tx\n"}, true},
-		"a position is hex":                       {sameSegment, map[string]string{"00000002.history": "1\t0/400328F\tx\n"}, true},
-		"other files":                             {sameSegment, map[string]string{"00000002.history.tmp": "1\t0/1\tx\n", "000000020000000000000004": "", "00000002.history": "# no line\n1\t0/5000000\tx\n"}, false},
-		"it changed, and has no checkpoint since": {at("0/3000060", 1, "0/5000000", 2), map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
-		"it changed to one that was left":         {at("0/3000060", 1, "0/5000000", 2), map[string]string{"00000003.history": "1\t0/4001950\tx\n"}, true},
-		"a primary with a clean stop":             {at("0/4001000", 1, "0/0", 0), map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
-		"a primary that was left":                 {at("0/4001000", 2, "0/0", 0), map[string]string{"00000003.history": "1\t0/3000000\tx\n"}, true},
-		"no timeline":                             {"Latest checkpoint location: 0/3000060\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
-		"no checkpoint":                           {"Latest checkpoint's TimeLineID: 3\n", map[string]string{"00000004.history": "1\t0/4001950\tx\n"}, false},
-		"no control data":                         {"", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, false},
+		"no other timeline":                       {sameSegment, nil, ""},
+		"it had more":                             {sameSegment, map[string]string{"00000002.history": "1\t0/4001950\tno recovery target specified\n"}, "current"},
+		"it had the same":                         {sameSegment, map[string]string{"00000002.history": "1\t0/4003290\tno recovery target specified\n"}, ""},
+		"it had less":                             {sameSegment, map[string]string{"00000002.history": "1\t0/5000000\tno recovery target specified\n"}, ""},
+		"the last checkpoint is after that":       {"Latest checkpoint location: 0/4002000\nLatest checkpoint's TimeLineID: 1\nMinimum recovery ending location: 0/0\nMin recovery ending loc's timeline: 0\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, "current"},
+		"the last checkpoint is right there":      {"Latest checkpoint location: 0/4001950\nLatest checkpoint's TimeLineID: 1\nMinimum recovery ending location: 0/0\nMin recovery ending loc's timeline: 0\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, "current"},
+		"two promotes, it left at the first":      {sameSegment, map[string]string{"00000002.history": "1\t0/4001950\tx\n", "00000003.history": "1\t0/4001950\tx\n\n2\t0/6000000\tx\n"}, "current"},
+		"two promotes, it goes on":                {sameSegment, map[string]string{"00000002.history": "1\t0/5001950\tx\n", "00000003.history": "1\t0/5001950\tx\n\n2\t0/6000000\tx\n"}, ""},
+		"its own timeline":                        {strings.ReplaceAll(sameSegment, ":       1", ":       2") + "Min recovery ending loc's timeline:   2\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, ""},
+		"its timeline is not in the new one":      {strings.ReplaceAll(strings.ReplaceAll(sameSegment, "TimeLineID:       1", "TimeLineID:       2"), "timeline:   1", "timeline:   2"), map[string]string{"00000002.history": "1\t0/3000000\tx\n", "00000003.history": "1\t0/3000000\tx\n"}, "current"},
+		"timelines are hex, and not in order":     {sameSegment, map[string]string{"0000000A.history": "1\t0/4001950\tx\n", "00000009.history": "1\t0/5000000\tx\n"}, "current"},
+		"a position is hex":                       {sameSegment, map[string]string{"00000002.history": "1\t0/400328F\tx\n"}, "current"},
+		"other files":                             {sameSegment, map[string]string{"00000002.history.tmp": "1\t0/1\tx\n", "000000020000000000000004": "", "00000002.history": "# no line\n1\t0/5000000\tx\n"}, ""},
+		"it changed, and has no checkpoint since": {at("0/3000060", 1, "0/5000000", 2), map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, ""},
+		"it changed to one that was left":         {at("0/3000060", 1, "0/5000000", 2), map[string]string{"00000003.history": "1\t0/4001950\tx\n"}, "current"},
+		"a primary with a clean stop":             {at("0/4001000", 1, "0/0", 0), map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, ""},
+		"a primary that was left":                 {at("0/4001000", 2, "0/0", 0), map[string]string{"00000003.history": "1\t0/3000000\tx\n"}, "current"},
+		"no timeline":                             {"Latest checkpoint location: 0/3000060\n", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, ""},
+		"no checkpoint":                           {"Latest checkpoint's TimeLineID: 3\n", map[string]string{"00000004.history": "1\t0/4001950\tx\n"}, ""},
+		"no control data":                         {"", map[string]string{"00000002.history": "1\t0/4001950\tx\n"}, ""},
 	} {
 		dir := t.TempDir()
 		for file, text := range tc.files {
@@ -846,8 +1025,49 @@ func TestLeftHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got := leftHistory(dir, tc.control); got != tc.want {
-			t.Errorf("%s: %v", name, got)
+		if got := leftHistory(dir, tc.control, noRecords); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func noRecords(uint64, string, int) []walRecord { return nil }
+
+// What the WAL of a killed server tells. The files of a WAL are used again, so what is in them can
+// be of long ago.
+func TestLeftHistoryInTheWAL(t *testing.T) {
+	saved := at("0/3000060", 1, "0/3000100", 1)
+	const next = "1\t0/4000000\tx\n\n2\t0/6000000\tx\n"
+	for name, tc := range map[string]struct {
+		control string
+		// wal are the records from a position on, with that of the one before.
+		wal  map[string][]walRecord
+		want string
+	}{
+		"nothing after the fork": {control: saved, wal: map[string][]walRecord{"1 0/3FFFF00": {{"0/3FFFF00", "0/3FFFE00"}}}},
+		"a record after it": {control: saved, want: "current", wal: map[string][]walRecord{
+			"1 0/4000000": {{"0/4000028", "0/3FFFF00"}}, "1 0/3FFFF00": {{"0/3FFFF00", "0/3FFFE00"}, {"0/4000028", "0/3FFFF00"}}}},
+		"one of long ago": {control: saved, wal: map[string][]walRecord{"1 0/4000000": {{"0/4000028", "0/2FFFF00"}}}},
+		"one of long ago, and its file is still there": {control: saved, wal: map[string][]walRecord{
+			"1 0/4000000": {{"0/4000028", "0/2FFFF00"}}, "1 0/2FFFF00": {{"0/2FFFF00", "0/2FFFE00"}, {"0/3000028", "0/2FFFF00"}}}},
+		"one of long ago, and another begins at its place": {control: saved, wal: map[string][]walRecord{
+			"1 0/4000000": {{"0/4000028", "0/2FFFF00"}}, "1 0/2FFFF00": {{"0/2FFFF80", "0/2FFFE00"}, {"0/4000028", "0/2FFFF00"}}}},
+		"after the second fork": {control: saved, want: "2", wal: map[string][]walRecord{
+			"2 0/6000000": {{"0/6000028", "0/5FFFF00"}}, "2 0/5FFFF00": {{"0/5FFFF00", "0/5FFFE00"}, {"0/6000028", "0/5FFFF00"}}}},
+		"after the second fork, and that is saved": {control: at("0/3000060", 1, "0/5000000", 2), want: "current", wal: map[string][]walRecord{
+			"2 0/6000000": {{"0/6000028", "0/5FFFF00"}}, "2 0/5FFFF00": {{"0/5FFFF00", "0/5FFFE00"}, {"0/6000028", "0/5FFFF00"}}}},
+		"on a timeline that it left long ago": {control: at("0/5000060", 2, "0/5000100", 2), wal: map[string][]walRecord{
+			"1 0/4000000": {{"0/4000028", "0/3FFFF00"}}, "1 0/3FFFF00": {{"0/3FFFF00", "0/3FFFE00"}, {"0/4000028", "0/3FFFF00"}}}},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "00000003.history"), []byte(next), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := leftHistory(dir, tc.control, func(timeline uint64, from string, n int) []walRecord {
+			found := tc.wal[fmt.Sprint(timeline, " ", from)]
+			return found[:min(n, len(found))]
+		}); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
 }
@@ -919,7 +1139,7 @@ func TestTheArgumentsOfARole(t *testing.T) {
 		}
 		old := dataDir
 		dataDir = dir
-		got := (&instance{service: "pg", role: tc.role, controlData: func() (string, error) { return tc.control, tc.err }}).args()
+		got := (&instance{service: "pg", role: tc.role, controlData: func() (string, error) { return tc.control, tc.err }, walRecords: noRecords}).args()
 		dataDir = old
 		if s := strings.Join(got[2:], " "); s != tc.want {
 			t.Errorf("%s: %q, want %q", name, s, tc.want)

@@ -30,13 +30,15 @@ func (i *instance) args() []string {
 	} else if i.role != "follower" {
 		return args
 	}
-	if out, err := i.controlData(); err == nil && leftHistory(filepath.Join(dataDir, "pg_wal"), out) {
-		// Without this postgres does not start. So a follower can be read: the plugin compares its
-		// data with those of the primary, and replaces it when it may. When it has the only copy
-		// of something, the user can promote it.
-		args = append(args, "-c", "recovery_target_timeline=current")
-		if i.role == "follower" {
-			fmt.Println("this follower has changes from before the promote of its primary, which that never had: it keeps its own data and does not follow")
+	if out, err := i.controlData(); err == nil {
+		if own := leftHistory(filepath.Join(dataDir, "pg_wal"), out, i.walRecords); own != "" {
+			// Without this postgres does not start, or it takes the data of the primary for its own. So
+			// a follower can be read: the plugin compares its data with those of the primary, and
+			// replaces it when it may. When it has the only copy of something, the user can promote it.
+			args = append(args, "-c", "recovery_target_timeline="+own)
+			if i.role == "follower" {
+				fmt.Println("this follower has changes from before the promote of its primary, which that never had: it keeps its own data and does not follow")
+			}
 		}
 	}
 	return args
@@ -44,10 +46,11 @@ func (i *instance) args() []string {
 
 var historyFile = regexp.MustCompile(`^([0-9A-F]{8})\.history$`)
 
-// leftHistory tells whether a server with this output of pg_controldata has data from after the
-// point where the newest timeline in the directory pgWAL began. The files there come from its
-// primary.
-func leftHistory(pgWAL, controlData string) bool {
+// leftHistory is the recovery_target_timeline of a server with this output of pg_controldata that
+// has data from after the point where the next timeline began, so it has to stay on its own. It is
+// empty when the server can go on with the newest one in the directory pgWAL. The files there come
+// from its primary. records are those of the WAL (walRecords).
+func leftHistory(pgWAL, controlData string, records func(timeline uint64, from string, n int) []walRecord) string {
 	at := map[string]string{}
 	for _, line := range strings.Split(controlData, "\n") {
 		key, val, _ := strings.Cut(line, ":")
@@ -56,7 +59,7 @@ func leftHistory(pgWAL, controlData string) bool {
 	checkpoint, okC := parseLSN(at["Latest checkpoint location"])
 	timeline, err := strconv.ParseUint(at["Latest checkpoint's TimeLineID"], 10, 32)
 	if !okC || err != nil {
-		return false
+		return ""
 	}
 	files, _ := os.ReadDir(pgWAL)
 	var newest uint64
@@ -68,33 +71,76 @@ func leftHistory(pgWAL, controlData string) bool {
 		}
 	}
 	if newest <= timeline {
-		return false
+		return ""
 	}
 	history, err := os.ReadFile(filepath.Join(pgWAL, name))
 	if err != nil {
-		return false
+		return ""
 	}
 	// Each line is a timeline before that one, and where the next one began.
-	ends := map[uint64]int64{}
+	ends := map[uint64]string{}
 	for _, line := range strings.Split(string(history), "\n") {
 		if part := strings.Fields(line); len(part) >= 2 {
 			id, err := strconv.ParseUint(part[0], 10, 32)
-			if end, ok := parseLSN(part[1]); ok && err == nil {
-				ends[id] = end
+			if _, ok := parseLSN(part[1]); ok && err == nil {
+				ends[id] = part[1]
 			}
 		}
 	}
-	if end, ok := ends[timeline]; !ok || checkpoint >= end {
-		return true
+	// after tells whether the position pos of the timeline id is not on the way to the newest one.
+	after := func(id uint64, pos int64) bool {
+		end, ok := parseLSN(ends[id])
+		return !ok || pos > end
 	}
-	// 0/0 for a server that has not been a follower since its last clean stop.
+	// The end of recovery is 0/0 for a server that has not been a follower since its last clean stop.
 	recovered, _ := parseLSN(at["Minimum recovery ending location"])
-	timeline, _ = strconv.ParseUint(at["Min recovery ending loc's timeline"], 10, 32)
-	if recovered == 0 || timeline == newest {
+	recoveredOn, _ := strconv.ParseUint(at["Min recovery ending loc's timeline"], 10, 32)
+	if recovered != 0 && recoveredOn != newest && after(recoveredOn, recovered) {
+		return "current"
+	}
+	if after(timeline, checkpoint+1) { // The checkpoint is a record too.
+		return "current"
+	}
+	// It writes these two only now and then. After a crash only the WAL tells what it had.
+	for id := newest - 1; id >= timeline; id-- {
+		if end, ok := ends[id]; ok && hasRecord(records, id, end) {
+			if id > max(timeline, recoveredOn) {
+				return strconv.FormatUint(id, 10)
+			}
+			return "current"
+		}
+	}
+	return ""
+}
+
+// walRecord is where a record of the WAL begins, and the one before it.
+type walRecord struct{ at, prev string }
+
+// hasRecord tells whether the WAL of this timeline goes on at the position from. postgres uses old
+// files again and does not empty them, so what is there can be of long ago. It is not when it is
+// the next one after the record that it names as the one before.
+func hasRecord(records func(uint64, string, int) []walRecord, timeline uint64, from string) bool {
+	next := records(timeline, from, 1)
+	if len(next) == 0 {
 		return false
 	}
-	end, ok := ends[timeline]
-	return !ok || recovered > end
+	both := records(timeline, next[0].prev, 2)
+	return len(both) == 2 && both[0].at == next[0].prev && both[1] == next[0]
+}
+
+var walRecordLine = regexp.MustCompile(`, lsn: ([0-9A-F]+/[0-9A-F]+), prev ([0-9A-F]+/[0-9A-F]+), desc: `)
+
+// pgWALRecords are the first n whole records of a timeline at the position from or after it. A
+// part of a record is none.
+func pgWALRecords(postgresBin string, timeline uint64, from string, n int) (found []walRecord) {
+	cmd := asPostgres(filepath.Join(filepath.Dir(postgresBin), "pg_waldump"), "-p", filepath.Join(dataDir, "pg_wal"),
+		"-t", strconv.FormatUint(timeline, 10), "-s", from, "-n", strconv.Itoa(n))
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, _ := cmd.Output() // At the end of the WAL it is an error.
+	for _, m := range walRecordLine.FindAllStringSubmatch(string(out), -1) {
+		found = append(found, walRecord{at: m[1], prev: m[2]})
+	}
+	return found
 }
 
 func exists(path string) bool {

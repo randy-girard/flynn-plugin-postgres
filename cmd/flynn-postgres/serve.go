@@ -61,6 +61,7 @@ func servePostgres() error {
 			records:     records,
 			exited:      make(chan struct{}),
 			controlData: func() (string, error) { return pgControlData(bin) },
+			walRecords:  func(timeline uint64, from string, n int) []walRecord { return pgWALRecords(bin, timeline, from, n) },
 			last:        last,
 		}
 		if err := inst.begin(); err != nil {

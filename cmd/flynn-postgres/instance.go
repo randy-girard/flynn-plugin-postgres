@@ -47,6 +47,8 @@ type instance struct {
 	err    error
 	// controlData runs pg_controldata.
 	controlData func() (string, error)
+	// walRecords runs pg_waldump (pgWALRecords).
+	walRecords func(timeline uint64, from string, n int) []walRecord
 
 	// before is the record that starting wrote, and since when on boottime.
 	before postgres.InstanceRecord

@@ -104,7 +104,8 @@ func processRuns(pid string) bool {
 // returns when it takes them. pg_ctl gives up after a minute of replay, and in a promote it does
 // not wait for the end of that.
 func startToWrite(bin string) error {
-	i := &instance{role: "primary", controlData: func() (string, error) { return pgControlData(bin) }}
+	i := &instance{role: "primary", controlData: func() (string, error) { return pgControlData(bin) },
+		walRecords: func(timeline uint64, from string, n int) []walRecord { return pgWALRecords(bin, timeline, from, n) }}
 	args := []string{"-D", dataDir, "-W"}
 	if own := i.args()[2:]; len(own) > 0 {
 		args = append(args, "-o", strings.Join(own, " "))
