@@ -124,6 +124,11 @@ func TestServerRefusesPlaintext(t *testing.T) {
 func primaryTLS(t *testing.T, url string, env ...string) (got, ca string) {
 	t.Helper()
 	file := filepath.Join(t.TempDir(), "primary-ca.pem")
+	for _, v := range env {
+		if name, ok := strings.CutPrefix(v, "CA_FILE="); ok {
+			file = name
+		}
+	}
 	cmd := exec.Command("bash", "-c", "set -euo pipefail\nprimary_ca=\"$2\"\n"+startFunction(t, "primary_tls")+"\nprimary_tls \"$1\"", "bash", url, file)
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
 	out, err := cmd.Output()
@@ -171,6 +176,61 @@ func TestStartScriptConnectsToThePrimaryWithTLS(t *testing.T) {
 	if set < 0 || tls < set || strings.Contains(src[set+1:tls], `"${primary_url}" /data`) || strings.Count(src, "primary_url=") != 2 {
 		t.Fatal("start.sh has to use the URL of the primary only as primary_tls returns it")
 	}
+}
+
+// A follower and its primary can be on images from before and after DATA-36. All four pairs
+// stream, with TLS. One that knows the CA of its primary does not take the WAL of another server.
+func TestReplicationBetweenOldAndNewImages(t *testing.T) {
+	bundle, err := GenerateTLSBundle(TLSHosts("pg-x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := GenerateTLSBundle(TLSHosts("pg-x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := pgtest.StartTLS(t, bundle.ServerCert, bundle.ServerKey)
+	url := s.Resource("tls")
+	asNew := func(url string) string {
+		// The server can run as another user, who has to read the file.
+		dir, err := os.MkdirTemp("", "flynn-ca-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := primaryTLS(t, url, EnvPrimaryCA+"="+bundle.CACert, EnvPrimaryCAOf+"=pg-x", "FLYNN_POSTGRES_LEADER=pg-x", "CA_FILE="+filepath.Join(dir, "ca.pem"))
+		return strings.ReplaceAll(got, "CAFILE", filepath.Join(dir, "ca.pem"))
+	}
+	fromPlugin := s.HostURL(url, "sslmode=require") // what an older image uses as it is
+	s.SetRules(oldRules)
+	names := []string{"old_to_old", "new_to_old", "old_to_new", "new_to_new"}
+	follow := func(name string, url string) { s.Follow(url + "&application_name=" + name) }
+	follow(names[0], fromPlugin)
+	follow(names[1], asNew(fromPlugin))
+	s.SetRules(accessRules(t, oldRules))
+	follow(names[2], fromPlugin)
+	follow(names[3], asNew(fromPlugin))
+	streams := func(want ...string) {
+		t.Helper()
+		got := ""
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			got, _ = query(url, "SELECT string_agg(application_name||' '||ssl, ',' ORDER BY application_name) FROM pg_stat_replication JOIN pg_stat_ssl USING (pid) WHERE state = 'streaming'")
+			if got == strings.Join(want, " true,")+" true" {
+				return
+			}
+		}
+		t.Fatalf("streams: %s, want %v", got, want)
+	}
+	streams("new_to_new", "new_to_old", "old_to_new", "old_to_old")
+	s.SetCertificate(other.ServerCert, other.ServerKey)
+	streams("old_to_new", "old_to_old")
+	time.Sleep(time.Second) // They have tried again by now.
+	streams("old_to_new", "old_to_old")
+	s.SetCertificate(bundle.ServerCert, bundle.ServerKey)
+	streams("new_to_new", "new_to_old", "old_to_new", "old_to_old")
 }
 
 func TestCertificateIsHandedOnWhileItIsGoodForAYear(t *testing.T) {

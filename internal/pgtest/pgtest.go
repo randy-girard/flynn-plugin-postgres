@@ -67,12 +67,7 @@ func start(t *testing.T, cert, key string) *Server {
 	if os.Geteuid() == 0 {
 		s.dropRoot(dir)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.port = strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
-	ln.Close()
+	s.port = freePort(t)
 
 	data := filepath.Join(dir, "data")
 	s.data = data
@@ -107,6 +102,15 @@ func start(t *testing.T, cert, key string) *Server {
 	return s
 }
 
+func freePort(t *testing.T) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+}
+
 // otherAddress is an address of this machine that is not the loopback one.
 func otherAddress() string {
 	addrs, _ := net.InterfaceAddrs()
@@ -136,7 +140,42 @@ func (s *Server) write(name, body string) {
 func (s *Server) SetRules(rules string) {
 	s.t.Helper()
 	s.write("pg_hba.conf", rules)
+	s.restart()
+}
+
+func (s *Server) restart() {
+	s.t.Helper()
 	s.run("pg_ctl", "-D", s.data, "-l", filepath.Join(filepath.Dir(s.data), "log"), "-m", "fast", "-w", "restart")
+}
+
+// SetCertificate restarts the server with another certificate.
+func (s *Server) SetCertificate(cert, key string) {
+	s.t.Helper()
+	s.write("server.crt", cert)
+	s.write("server.key", key)
+	s.restart()
+}
+
+// Follow starts a standby of the server at url, which has to be the URL of a login for
+// replication. It ends with the test.
+func (s *Server) Follow(url string) *Server {
+	s.t.Helper()
+	dir, err := os.MkdirTemp("", "flynn-pgtest-")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	f := &Server{t: s.t, bin: s.bin, port: freePort(s.t), data: filepath.Join(dir, "data"), cred: s.cred}
+	s.t.Cleanup(func() { os.RemoveAll(dir) })
+	if s.cred != nil {
+		if err := os.Chown(dir, int(s.cred.Credential.Uid), int(s.cred.Credential.Gid)); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	f.run("pg_basebackup", "-d", url, "-D", f.data, "-R", "-X", "stream", "--checkpoint=fast", "--no-password")
+	f.write("postgresql.conf", "port = "+f.port+"\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = off\nwal_retrieve_retry_interval = '200ms'\n")
+	f.run("pg_ctl", "-D", f.data, "-l", filepath.Join(dir, "log"), "-w", "start")
+	s.t.Cleanup(func() { f.run("pg_ctl", "-D", f.data, "-m", "immediate", "-w", "stop") })
+	return f
 }
 
 // HostURL is the URL that Resource returned, for the address that another host uses.
