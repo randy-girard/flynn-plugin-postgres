@@ -332,7 +332,9 @@ the same as one without power. So a primary that has a follower stops itself (DA
   connected goes on. One whose follower is stopped or is copied at that moment stops, and
   starts when discoverd is back.
 - The time that the host sleeps counts. A primary that wakes up later than 20 seconds stops
-  within a tenth of a second. If a hypervisor pauses a machine and its clock with it,
+  within a tenth of a second. A write in that moment, for example one that ran when the host
+  fell asleep, can still be acknowledged. It is lost when a follower was promoted
+  meanwhile. Only synchronous replication would rule that out. If a hypervisor pauses a machine and its clock with it,
   the primary cannot know that. It stops at its next question to discoverd, about 2 seconds
   after the machine goes on.
 
@@ -813,6 +815,9 @@ An instance starts to refuse clients without TLS when it first starts on an imag
 these rules. That is at its next `pg:maintenance` or `pg:upgrade`, or earlier when a
 follower that is on such an image already is promoted. An update of the plugin alone
 changes nothing for a running instance.
+
+There is no way back: the rules are in a file on the volume. An instance that goes back to an
+older image keeps refusing these clients, although `pg:info` says `tls not required` then.
 
 `flynn pg:info` says `tls required` or `tls not required until pg:maintenance`. In the
 second case it also names the clients that are connected without TLS at that moment, with
