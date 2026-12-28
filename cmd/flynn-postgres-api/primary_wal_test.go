@@ -64,3 +64,46 @@ func TestWhatAPrimaryAnswers(t *testing.T) {
 		}
 	}
 }
+
+// A follower without all of the WAL can be one that commits wait for.
+func TestAFollowerHasReceivedAll(t *testing.T) {
+	ask, run := askIdentity, runSQL
+	t.Cleanup(func() { askIdentity, runSQL = ask, run })
+	const answer = "7724416988197789910|1|%s|\n%s\n"
+	down := errors.New("connection refused")
+	for name, tc := range map[string]struct {
+		primary, follower string
+		recovery          string
+		primaryErr, err   error
+		sql               string
+		want              bool
+	}{
+		"it has all":                       {primary: "0/3000000", follower: "0/3000000", recovery: "on", want: true},
+		"it has more by now":               {primary: "0/3000000", follower: "0/3000100", recovery: "on", want: true},
+		"it is behind":                     {primary: "0/3000000", follower: "0/2FFFFFF", recovery: "on"},
+		"it is no follower any more":       {primary: "0/3000000", follower: "0/3000000", recovery: "off"},
+		"it is down":                       {primary: "0/3000000", err: down},
+		"the primary is down":              {primaryErr: down, follower: "0/3000000", recovery: "on"},
+		"asked with SQL, it is connected":  {primary: "0/3000000", err: errNoReplication, sql: "1|71|0|50331648", want: true},
+		"asked with SQL, it has no sender": {primary: "0/3000000", err: errNoReplication, sql: "1|0|0|50331648"},
+	} {
+		askIdentity = func(url string) (string, error) {
+			if strings.Contains(url, "primary") {
+				return fmt.Sprintf(answer, tc.primary, "off"), tc.primaryErr
+			}
+			return fmt.Sprintf(answer, tc.follower, tc.recovery), tc.err
+		}
+		runSQL = func(_, query string) (string, error) {
+			if tc.sql == "" {
+				t.Errorf("%s: asked with SQL: %s", name, query)
+			}
+			return tc.sql, nil
+		}
+		at := func(host string) *postgres.Instance {
+			return &postgres.Instance{App: host, ServiceHost: host, AppUser: "app_a", AppPassword: "secret", Databases: []postgres.Database{{Name: "db_a"}}}
+		}
+		if got := (&handler{}).hasReceived(at("follower"), at("primary")); got != tc.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}

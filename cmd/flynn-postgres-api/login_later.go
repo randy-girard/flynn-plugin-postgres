@@ -69,8 +69,8 @@ func (h *handler) finishLogins(apps []*ct.App) {
 		if leader == nil {
 			continue
 		}
-		if leader != fol && !h.followerStreaming(fol) {
-			continue // Nobody can use the login before.
+		if leader != fol && !h.hasReceived(fol, leader) {
+			continue // Nobody can use the login before, and a try can stay as a connection of the app.
 		}
 		err := createFollowerReaderOnce(leader, fol)
 		if err == nil && leader != fol && !hasReplayed(fol, leader) {
@@ -87,6 +87,18 @@ func (h *handler) finishLogins(apps []*ct.App) {
 		}
 		h.logFailover("the login of a follower is complete", "instance", fol.App, "primary", leader.App)
 	}
+}
+
+// hasReceived tells whether fol runs and has on its disk what leader has written. While it has not,
+// commits can wait for it. A look by SQL can fail or stay: a copy that was made while a VACUUM FULL
+// of the system tables waited takes no connection to that database at first.
+func (h *handler) hasReceived(fol, leader *postgres.Instance) bool {
+	want, ok := readPrimaryWAL(leader.MaintenanceURL())
+	id, err := readIdentity(fol.MaintenanceURL())
+	if errors.Is(err, errNoReplication) {
+		return h.followerStreaming(fol)
+	}
+	return ok && id.recovery && id.flushed >= want
 }
 
 // hasReplayed waits until fol has replayed what leader has written up to now.
