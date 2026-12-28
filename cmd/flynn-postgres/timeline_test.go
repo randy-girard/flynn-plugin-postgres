@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -428,47 +430,113 @@ func mustReadFile(t *testing.T, name string) []byte {
 	return b
 }
 
+// children are the processes of s with title in their title.
+func children(s *pgtest.Server, title string) (pids []int) {
+	postmaster, _, _, _ := postmasterFile(s.Dir())
+	stats, _ := filepath.Glob("/proc/[0-9]*/stat")
+	for _, path := range stats {
+		stat, ok := processStat(path)
+		if !ok || postmaster == "" || stat[1] != postmaster || stat[0] == "Z" {
+			continue
+		}
+		if name, _ := os.ReadFile(filepath.Join(filepath.Dir(path), "cmdline")); strings.Contains(string(name), title) {
+			pid, _ := strconv.Atoi(filepath.Base(filepath.Dir(path)))
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// within calls done until it is true.
+func within(t *testing.T, s *pgtest.Server, d time.Duration, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(d); !done(); time.Sleep(200 * time.Microsecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("not within %s: %s. The end of its log:\n%s", d, what, s.Log()[max(0, len(s.Log())-1500):])
+		}
+	}
+}
+
+// hold stops the process of s with title in its title, where it is.
+func hold(t *testing.T, s *pgtest.Server, title string) {
+	t.Helper()
+	within(t, s, 20*time.Second, "a process "+title, func() bool {
+		pids := children(s, title)
+		return len(pids) > 0 && syscall.Kill(pids[0], syscall.SIGSTOP) == nil
+	})
+}
+
+// kill ends all processes of s at once, as the end of a job does.
+func kill(t *testing.T, s *pgtest.Server) {
+	t.Helper()
+	postmaster, _, _, _ := postmasterFile(s.Dir())
+	pids := children(s, "")
+	if err := s.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range pids {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	within(t, s, 20*time.Second, "the end of its processes", func() bool {
+		return !slices.ContainsFunc(pids, func(pid int) bool { return processRuns(strconv.Itoa(pid)) }) && !processRuns(postmaster)
+	})
+	if err := os.Remove(filepath.Join(s.Dir(), "postmaster.pid")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The job of the promoted follower can end at any point of the promote. The next one goes on, also
 // on an image from before DATA-112.
 func TestAPromoteThatIsKilledGoesOn(t *testing.T) {
-	for round := range 2 {
-		h := newHistory(t)
-		h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "SELECT pg_reload_conf()")
-		h.write(h.p, "more", 150000)
-		h.same(h.f, h.g)
-		h.p.Stop("fast")
-		h.f.Stop("immediate")
-		for range 5 {
-			begin(t, h.f, "primary")
-			for !h.f.Runs() { // It has its PID in the file.
-				time.Sleep(time.Millisecond)
-			}
-			time.Sleep(time.Duration(rand.IntN(400)) * time.Millisecond)
-			_ = h.f.Signal(syscall.SIGKILL)
-			// The others notice that the postmaster is gone.
-			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-				if out, _ := exec.Command("pgrep", "-f", h.f.Dir()).Output(); len(out) == 0 {
-					break
+	recovery := func(s *pgtest.Server) bool { return exists(filepath.Join(s.Dir(), "recovery.signal")) }
+	for name, tc := range map[string]struct {
+		reach   func(*testing.T, *pgtest.Server)
+		promote bool // whether recovery.signal is still there then
+	}{
+		"at once": {func(t *testing.T, s *pgtest.Server) {
+			within(t, s, 20*time.Second, "its file", s.Runs)
+		}, true},
+		"in the replay": {func(t *testing.T, s *pgtest.Server) {
+			hold(t, s, "startup recovering 000000010000000000000005")
+		}, true},
+		"in the last checkpoint": {func(t *testing.T, s *pgtest.Server) {
+			hold(t, s, "checkpointer")
+			within(t, s, 20*time.Second, "the end of the replay", func() bool { return !recovery(s) })
+		}, false},
+		"when it is open": {func(t *testing.T, s *pgtest.Server) {
+			until(t, s, sqlWritable, "t")
+		}, false},
+	} {
+		for image, next := range map[string]func(*testing.T, *pgtest.Server, string){"new": begin, "old": beginOld} {
+			t.Run(name+", then an image that is "+image, func(t *testing.T) {
+				h := newHistory(t)
+				h.f.Admin("postgres", "ALTER SYSTEM SET checkpoint_timeout = '1h'", "ALTER SYSTEM SET max_wal_size = '4GB'", "SELECT pg_reload_conf()")
+				h.write(h.p, "more", 600000)
+				h.same(h.f, h.g)
+				h.p.Stop("fast")
+				kill(t, h.f)
+				for range 2 {
+					begin(t, h.f, "primary")
+					tc.reach(t, h.f)
+					kill(t, h.f)
+					if recovery(h.f) != tc.promote {
+						t.Fatalf("recovery.signal is there: %v", !tc.promote)
+					}
 				}
-			}
-			_ = os.Remove(filepath.Join(h.f.Dir(), "postmaster.pid"))
+				next(t, h.f, "primary")
+				until(t, h.f, sqlWritable, "t")
+				h.take(h.f)
+				if image == "new" && name != "in the last checkpoint" {
+					until(t, h.f, sqlTimeline, "2")
+				}
+				h.write(h.f, "after", 10)
+				const want = "after:10 first:100 more:600000"
+				if got := h.f.Admin("postgres", sqlRows); got != want {
+					t.Fatalf("%q", got)
+				}
+				until(t, h.g, sqlRows, want)
+			})
 		}
-		if round == 0 {
-			beginOld(t, h.f, "primary")
-			until(t, h.f, sqlWritable, "t")
-			h.take(h.f)
-		} else {
-			h.promote(h.f)
-			until(t, h.f, sqlTimeline, "2")
-		}
-		h.write(h.f, "after", 10)
-		const want = "after:10 first:100 more:150000"
-		if got := h.f.Admin("postgres", sqlRows); got != want {
-			t.Fatalf("round %d: %q", round, got)
-		}
-		until(t, h.g, sqlRows, want)
-		h.g.Stop("immediate")
-		h.f.Stop("immediate")
 	}
 }
 
