@@ -1033,12 +1033,13 @@ func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
 			other := rig.otherProcess()
 			said := make(chan error, 1)
 			off := func() { said <- other.syncOff(leader) }
-			app := leader.App
+			id, app := leader.App, leader.App
 			if at == "the order of the follower" {
 				app = fol.App
 			}
 			switch at {
 			case "the start": // The controller can be slow.
+				id = leader.ID
 				rig.h.client = &slowController{Client: rig.h.client, first: off}
 			case "the wait for the follower":
 				rig.syncs.mu.Lock()
@@ -1058,7 +1059,7 @@ func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
 				rig.h.records = &changedMeanwhile{InstanceRecords: rig.records, app: app, change: off}
 			}
 			start := time.Now()
-			err := rig.h.syncOn(leader)
+			_, err := rig.h.setSync(id, "on")
 			if at == "the order of the primary" {
 				for _, rec := range rig.h.records.(*changedMeanwhile).later {
 					if rec.Sync.On {
@@ -1094,6 +1095,48 @@ func TestOffStaysOffWhileOnIsAtWork(t *testing.T) {
 			rig.syncs.mu.Unlock()
 			rig.mustSync(leader.App, "on") // The next one counts.
 		})
+	}
+}
+
+// An API process that has just begun reads the database from the controller first.
+func TestOffStaysOffInAProcessThatDoesNotKnowTheDatabase(t *testing.T) {
+	rig, leader, _ := newSyncRig(t)
+	rig.mustSync(leader.App, "off")
+	begun := rig.otherProcess()
+	begun.jobs = rig.h.jobs
+	load, asked := begun.store.LoadMissing, false
+	begun.store.LoadMissing = func(ref string) *postgres.Instance {
+		if !asked {
+			asked = true
+			if err := rig.h.syncOff(leader); err != nil {
+				t.Errorf("off: %v", err)
+			}
+		}
+		return load(ref)
+	}
+	if _, err := begun.setSync(leader.App, "on"); !asked || err == nil || !strings.Contains(err.Error(), "pg:sync off") {
+		t.Errorf("asked %v, and on ended with %v", asked, err)
+	}
+	rig.wantSync("off was last", leader.App, "")
+	id := begun.store.Known(leader.App).ID
+	if id == leader.App {
+		t.Fatalf("fixture: %s has no id of its own", id)
+	}
+	if _, err := begun.setSync(id, "on"); err != nil {
+		t.Errorf("the next on, by the id: %v", err)
+	}
+	rig.mustSync(leader.App, "off")
+	rig.ctl.addApp("postgresql-before-10000", map[string]string{"FLYNN_POSTGRES": leader.App})
+	begun = rig.otherProcess()
+	begun.jobs = rig.h.jobs
+	if inst, err := begun.setSync("postgresql-before-10000", "on"); err != nil || inst.App != leader.App {
+		t.Errorf("by a name that leads to it: %v", err)
+	}
+	if _, err := begun.setSync("postgresql-nobody-10000", "on"); !errors.Is(err, postgres.ErrNotFound) {
+		t.Errorf("of a database that is not there: %v", err)
+	}
+	if _, err := begun.setSync("nobody", "on"); !errors.Is(err, postgres.ErrNotFound) {
+		t.Errorf("of an id that is not there: %v", err)
 	}
 }
 

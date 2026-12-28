@@ -83,9 +83,27 @@ func (h *handler) setSync(id, state string) (*postgres.Instance, error) {
 	if !h.live() || h.records == nil {
 		return nil, errors.New("the plugin is not connected to the cluster")
 	}
+	// First of all: pg:sync off has no lock, and each one from now on counts. The rest asks the
+	// controller, and that can be slow.
+	app := id
+	if inst := h.store.Known(id); inst != nil {
+		app = inst.App
+	}
+	var before postgres.InstanceRecord
+	var err error
+	if state == "on" {
+		if before, _, err = h.records.Get(app); err != nil {
+			return nil, fmt.Errorf("read the record of %s: %w", app, err)
+		}
+	}
 	inst, err := h.refreshInstance(id)
 	if err != nil {
 		return nil, err
+	}
+	if state == "on" && inst.App != app { // id was another name of it.
+		if before, _, err = h.records.Get(inst.App); err != nil {
+			return nil, fmt.Errorf("read the record of %s: %w", inst.App, err)
+		}
 	}
 	if isReplica(inst) {
 		leader := inst.LeaderID
@@ -96,7 +114,7 @@ func (h *handler) setSync(id, state string) (*postgres.Instance, error) {
 	}
 	switch state {
 	case "on":
-		err = h.syncOn(inst)
+		err = h.syncOn(inst, before.Offs())
 	case "off":
 		err = h.syncOff(inst)
 	}
@@ -104,13 +122,8 @@ func (h *handler) setSync(id, state string) (*postgres.Instance, error) {
 }
 
 // syncOn returns when the follower of primary that a failover promotes confirms each commit. When
-// that fails the option is off again.
-func (h *handler) syncOn(primary *postgres.Instance) error {
-	before, _, err := h.records.Get(primary.App) // First of all: each off from now on counts.
-	if err != nil {
-		return fmt.Errorf("synchronous replication is not turned on: read the record of %s: %w", primary.App, err)
-	}
-	offs := before.Offs()
+// that fails the option is off again. offs is InstanceRecord.Offs at the start of the command.
+func (h *handler) syncOn(primary *postgres.Instance, offs int64) error {
 	_, release, err := h.claim(primary.App)
 	if err != nil {
 		return fmt.Errorf("synchronous replication is not turned on: %w", err)
