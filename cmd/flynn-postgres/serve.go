@@ -303,11 +303,8 @@ func blocked(ctx context.Context) bool {
 	}
 	for {
 		out, err := serverPsql(ctx, fmt.Sprintf(sqlBlocked, db))
-		if ctx.Err() != nil {
-			return true
-		}
 		if err != nil || strings.TrimSpace(out) == "0" {
-			return false
+			return false // After the end of ctx nothing connects either.
 		}
 		if !sleep(ctx, 100*time.Millisecond) {
 			return true
