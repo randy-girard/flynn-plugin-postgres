@@ -692,7 +692,7 @@ every write. Its volume can then have writes that nobody else has:
   nobody could compare its data. The log of the plugin says that.
 
 `pg:info` of the database has a line `old_primary` for each one, also for those of earlier
-failovers, and so has `pg:info` of the old primary itself:
+failovers:
 
 | The line says | What it means |
 | --- | --- |
