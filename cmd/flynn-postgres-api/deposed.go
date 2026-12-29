@@ -145,7 +145,36 @@ func (v *deposedView) serving(old liveInstance) *liveInstance {
 // when it is asked to delete the app.
 type markedController struct {
 	datastoreguard.Controller
-	name string
+	name, primary string
+}
+
+// ResourceListAll adds what a promote took away: that the accounts of the primary, which has
+// taken the place of name, are those of name too. The guard then counts their variables.
+func (c markedController) ResourceListAll() ([]*ct.Resource, error) {
+	list, err := c.Controller.ResourceListAll()
+	if err != nil {
+		return nil, err
+	}
+	apps, err := c.Controller.AppList()
+	if err != nil {
+		return nil, err
+	}
+	all := slices.Clone(list)
+	for _, r := range list {
+		if r == nil || !datastoreguard.References(r.Env, c.primary) {
+			continue
+		}
+		owners := []string{r.OwnerAccount}
+		for _, app := range apps {
+			if app != nil && slices.Contains(r.Apps, app.ID) {
+				owners = append(owners, app.OwnerAccount)
+			}
+		}
+		for _, owner := range owners {
+			all = append(all, &ct.Resource{OwnerAccount: owner, Env: map[string]string{"FLYNN_POSTGRES": c.name}})
+		}
+	}
+	return all, nil
 }
 
 func (c markedController) AppList() ([]*ct.App, error) {
@@ -199,7 +228,7 @@ func (h *handler) fate(v *deposedView, old liveInstance) deposedFate {
 		o.stays = fmt.Sprintf("an upgrade put %s aside for it, which can have data that nobody else has. When you do not need that copy, a cluster admin removes it with flynn -a %s apps:destroy, and %s goes by itself after that", strings.Join(aside, " and "), aside[0], old.App)
 		return o
 	}
-	who, err := datastoreguard.ReferencingApp(datastoreguard.NewControllerSource(markedController{h.client, old.App}), old.App)
+	who, err := datastoreguard.ReferencingApp(datastoreguard.NewControllerSource(markedController{h.client, old.App, primary.App}), old.App)
 	if err != nil {
 		o.stays = fmt.Sprintf("the controller does not say which apps name it: %v", err)
 		return o

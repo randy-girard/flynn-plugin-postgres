@@ -991,3 +991,29 @@ func TestTheIDInItsAddOnDoesNotKeepAnOldPrimary(t *testing.T) {
 		}
 	}
 }
+
+// After the promote no add-on names the old primary. Its accounts are then those of the primary
+// that took its place, so a variable in another app of them keeps it, and one of a stranger does not.
+func TestAVariableInAnotherAppOfTheAccountKeepsAnOldPrimary(t *testing.T) {
+	for owner, stays := range map[string]bool{"user:ada": true, "user:team": true, "user:eve": false} {
+		r := replaced(t, false)
+		old, primary := r.leader.App, r.fol.App
+		r.ctl.addApp("reports", map[string]string{"DB_HOST": "leader." + old + ".discoverd"})
+		r.ctl.mu.Lock()
+		r.ctl.apps["reports"].OwnerAccount = owner
+		// The add-ons are of one account, and an app of another one is attached.
+		r.ctl.apps["shop"].OwnerAccount = "user:team"
+		for _, res := range r.ctl.resources {
+			res.OwnerAccount = "user:ada"
+		}
+		r.ctl.resources[0].Apps = []string{r.ctl.apps["shop"].ID}
+		r.ctl.mu.Unlock()
+		r.after(8 * day)
+		if r.goes(r.h, old) == stays || r.goes(r.two, old) == stays {
+			t.Errorf("a variable in an app of %s: removed %v; pg:info %q", owner, stays, r.says(r.h, primary))
+		}
+		if got := r.says(r.two, primary); stays && !strings.Contains(got, "stays: the app reports names it") {
+			t.Errorf("a variable in an app of %s: pg:info %q", owner, got)
+		}
+	}
+}
