@@ -398,10 +398,13 @@ func (h *handler) reapDeposed(t *workTask) (deleted []string, err error) {
 		if !replacedPrimary(l) || !h.dueNow(l) || !h.fate(v, l).goes() {
 			continue
 		}
-		if err := h.removeDeposed(t, l); err != nil {
-			return deleted, fmt.Errorf("remove the old primary %s: %w", l.App, err)
+		removed, err := h.removeDeposed(t, l)
+		if err != nil {
+			return nil, fmt.Errorf("remove the old primary %s: %w", l.App, err)
 		}
-		return append(deleted, l.App), nil
+		if removed {
+			return []string{l.App}, nil
+		}
 	}
 	return nil, nil
 }
@@ -409,51 +412,51 @@ func (h *handler) reapDeposed(t *workTask) (deleted []string, err error) {
 // removeDeposed decides once more under the lock of old, on what the controller has then, and
 // deletes old with what upgrades of it put aside. The other API process, a promote and a destroy
 // take the same lock.
-func (h *handler) removeDeposed(t *workTask, old liveInstance) error {
+func (h *handler) removeDeposed(t *workTask, old liveInstance) (removed bool, err error) {
 	check, release, err := h.claimRemoval(old.Instance)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer release()
 	v, err := h.viewDeposed(false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := v.find(old.App)
 	if now == nil || now.deleting || now.Role != postgres.RoleDeposed || now.Deposed != old.Deposed {
-		return nil // Somebody else was faster, or it serves again.
+		return false, nil // Somebody else was faster, or it serves again.
 	}
 	if !h.fate(v, *now).goes() {
-		return nil
+		return false, nil
 	}
 	aside, err := h.putAside(old.App)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := errors.Join(check(), t.mayChange()); err != nil {
-		return err
+		return false, err
 	}
 	// A job can have started since the look at them, from an older release in which old is the
 	// primary. The mark is what the others see, so the last look comes after it.
 	d, _ := postgres.ParseDeposed(now.Deposed)
 	mark, err := h.markOwn(old.App)
 	if err != nil || mark == "" {
-		return err
+		return false, err
 	}
 	if why := h.ranSince(*now, d); why != "" {
 		if h.log != nil {
 			h.log.Warn("an old primary is not removed: "+why, "app", old.App)
 		}
-		return h.unmark(old.App, mark)
+		return false, h.unmark(old.App, mark)
 	}
 	if h.log != nil {
 		h.log.Info("remove an old primary with its volume: its grace is over, and the primary has all its data", "app", old.App, "replaced", old.Deposed)
 	}
 	if err := h.deleteInstanceApps(append(aside, old.App)...); err != nil {
-		return err
+		return false, err
 	}
 	h.forgetInstance(old.Instance)
-	return nil
+	return true, nil
 }
 
 // markOwn marks app as deleteInstanceApps does, and returns the mark. "": it has a mark
