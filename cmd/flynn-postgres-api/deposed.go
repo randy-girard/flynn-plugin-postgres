@@ -217,6 +217,12 @@ func (h *handler) fate(v *deposedView, old liveInstance) deposedFate {
 	return o
 }
 
+// dueNow is whether the record of l alone lets it go now. The reaper asks nothing else before.
+func (h *handler) dueNow(l liveInstance) bool {
+	d, ok := postgres.ParseDeposed(l.Deposed)
+	return ok && d.Complete() && !h.now().Before(d.At.Add(postgres.DeposedGrace))
+}
+
 // named is who names old, "" when nobody does. primary is the one that serves in its place.
 func (h *handler) named(v *deposedView, old liveInstance, primary *liveInstance) string {
 	for _, l := range v.all {
@@ -371,9 +377,17 @@ func (h *handler) oldPrimaries(inst *postgres.Instance) ([]string, error) {
 	return lines, nil
 }
 
-// reapDeposed removes the old primaries whose grace is over, one in a pass.
+// reapDeposed removes the old primaries whose grace is over, one in a pass. Before that it
+// asks nothing about them.
 func (h *handler) reapDeposed(t *workTask) (deleted []string, err error) {
 	if h.client == nil || !h.live() {
+		return nil, nil
+	}
+	all, err := h.everyInstance()
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(all, func(l liveInstance) bool { return replacedPrimary(l) && h.dueNow(l) }) {
 		return nil, nil
 	}
 	v, err := h.viewDeposed(false)
@@ -381,7 +395,7 @@ func (h *handler) reapDeposed(t *workTask) (deleted []string, err error) {
 		return nil, err
 	}
 	for _, l := range v.all {
-		if !replacedPrimary(l) || !h.fate(v, l).goes() {
+		if !replacedPrimary(l) || !h.dueNow(l) || !h.fate(v, l).goes() {
 			continue
 		}
 		if err := h.removeDeposed(t, l); err != nil {

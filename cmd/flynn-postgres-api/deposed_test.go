@@ -772,3 +772,33 @@ func TestInfoSaysBeforeTheDateThatAnOldPrimaryStays(t *testing.T) {
 		}
 	}
 }
+
+// Before its date the reaper asks nothing about an old primary: not the controller for its
+// jobs, its releases and the apps that name it, and not the primary that serves.
+func TestTheReaperLeavesAnOldPrimaryAloneBeforeItsDate(t *testing.T) {
+	r := replaced(t, true)
+	old := r.leader.App
+	var asked []string
+	for _, h := range []*handler{r.h, r.two} {
+		h.jobs = func(app string) ([]*ct.Job, error) {
+			if app == old {
+				asked = append(asked, "its jobs")
+			}
+			return r.ctl.JobList(app)
+		}
+	}
+	ask := askIdentity
+	t.Cleanup(func() { askIdentity = ask })
+	askIdentity = func(url string) (string, error) {
+		asked = append(asked, "identity")
+		return ask(url)
+	}
+	r.after(7*day - time.Minute)
+	if r.goes(r.h, old) || len(asked) > 0 {
+		t.Fatalf("before the date: asked %v", asked)
+	}
+	r.after(7 * day)
+	if !r.goes(r.h, old) || len(asked) == 0 {
+		t.Fatalf("at the date: asked %v", asked)
+	}
+}
