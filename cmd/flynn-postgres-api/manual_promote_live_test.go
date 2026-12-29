@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -528,6 +529,22 @@ func (c *promoteCtl) CreateRelease(app string, rel *ct.Release) error {
 	c.mu.Unlock()
 	c.rig.op("release %s role=%s alias=%s", app, rel.Env["FLYNN_POSTGRES_ROLE"], rel.Env[postgres.EnvServiceAlias])
 	return nil
+}
+
+// AppReleaseList is the releases that were made for the app, the newest first.
+func (c *promoteCtl) AppReleaseList(app string) (out []*ct.Release, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	app = c.key(app)
+	for _, rel := range c.releases {
+		if rel.AppID == app {
+			cp := *rel
+			cp.Env = cloneEnv(rel.Env)
+			out = append(out, &cp)
+		}
+	}
+	slices.SortFunc(out, func(a, b *ct.Release) int { return b.CreatedAt.Compare(*a.CreatedAt) })
+	return out, nil
 }
 
 func (c *promoteCtl) SetAppRelease(app, id string) error {

@@ -666,7 +666,8 @@ plugin removes its app and its volume, when all of this is true. Every doubt kee
   and after a failover from a primary that had shut down, for example on a host that was
   drained. A follower that is further than that end did not follow this run of the primary:
   the primary came back on an empty or an older volume, and what it took there is only there.
-- Its server has not started since, and its app has had no job since.
+- Its server has not started since, and its app has no job and got none since. A job counts
+  when the controller made it after the switch, whenever it ran.
 - Nothing names it: no follower and no older primary (the release of each names the one that it
   follows, or that took its place), no add-on, and no app in a variable. The name that the new
   primary serves after a failover does not count. The add-on that the old primary first had

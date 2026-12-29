@@ -601,3 +601,72 @@ func TestTheWatchFailsOverFromAPrimaryOnAnEmptyVolume(t *testing.T) {
 		t.Errorf("the old primary is removed with what it took on its empty volume")
 	}
 }
+
+// jobsOf makes the controller list jobs for app.
+func (r *oldRig) jobsOf(app string, jobs ...*ct.Job) {
+	for _, h := range []*handler{r.h, r.two} {
+		h.jobs = func(name string) ([]*ct.Job, error) {
+			if name != app {
+				return r.ctl.JobList(name)
+			}
+			return jobs, nil
+		}
+	}
+}
+
+// newRelease is what `flynn -a app env:set` and env:unset do: a new release with env changed.
+func (r *oldRig) newRelease(app string, change func(env map[string]string)) {
+	r.t.Helper()
+	rel, err := r.ctl.GetAppRelease(app)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	next := *rel
+	next.ID, next.Env = "", cloneEnv(rel.Env)
+	change(next.Env)
+	if err := r.ctl.CreateRelease(app, &next); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.ctl.SetAppRelease(app, next.ID); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// The old primary had a job after the switch. Then something writes its release again: a
+// promote that is run again, or env:set. The job is older than that release, and still counts.
+func TestAJobBeforeANewReleaseOfTheOldPrimaryKeepsIt(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		for _, by := range []string{"promote", "env:set"} {
+			r := replaced(t, auto)
+			old, primary := r.leader.App, r.fol.App
+			at := replacedAt.Add(day)
+			r.jobsOf(old, &ct.Job{ID: "job-9", State: ct.JobStateDown, CreatedAt: &at, UpdatedAt: &at})
+			r.after(2 * day)
+			if by == "promote" {
+				call(r.h, "POST", "/databases/"+primary+"/promote", "{}")
+			} else {
+				r.newRelease(old, func(env map[string]string) { env["NOTE"] = "x" })
+			}
+			r.after(8 * day)
+			if got := r.says(r.h, primary); !strings.Contains(got, "it had the job job-9") {
+				t.Errorf("auto %v, %s: pg:info %q", auto, by, got)
+			}
+			if r.goes(r.h, old) {
+				t.Errorf("auto %v, %s: removed although it had a job after it was replaced", auto, by)
+			}
+		}
+	}
+}
+
+// An update of the cluster writes every row of a stopped job again, with the time of the
+// update. Only when a job was made says something.
+func TestAnUpdateOfTheClusterDoesNotKeepAnOldPrimary(t *testing.T) {
+	r := replaced(t, false)
+	old := r.leader.App
+	made, updated := replacedAt.Add(-day), replacedAt.Add(3*day)
+	r.jobsOf(old, &ct.Job{ID: "job-1", State: ct.JobStateDown, CreatedAt: &made, UpdatedAt: &updated})
+	r.after(8 * day)
+	if !r.goes(r.h, old) {
+		t.Errorf("pg:info %q", r.says(r.h, r.fol.App))
+	}
+}

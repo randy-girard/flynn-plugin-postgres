@@ -244,12 +244,13 @@ func (h *handler) named(v *deposedView, old liveInstance, primary *liveInstance)
 	return ""
 }
 
-// ranSince is why old can have data from after d, "" when it has none: its app has or had a job,
-// or its server started.
+// ranSince is why old can have data from after d, "" when it has none: its app has a job, or got
+// one after it was replaced, or its server started. When a row of a job was written last says
+// nothing: an update of the cluster writes them all again.
 func (h *handler) ranSince(old liveInstance, d postgres.Deposed) string {
-	rel, err := h.client.GetAppRelease(old.App)
-	if err != nil || rel == nil || rel.CreatedAt == nil {
-		return fmt.Sprintf("the controller does not say since when its release is there: %v", err)
+	since, err := h.deposedSince(old)
+	if err != nil {
+		return fmt.Sprintf("the controller does not say since when it is replaced: %v", err)
 	}
 	ids, err := h.releasesInUse(old.App)
 	if err != nil {
@@ -267,7 +268,10 @@ func (h *handler) ranSince(old liveInstance, d postgres.Deposed) string {
 		if j == nil {
 			continue
 		}
-		if j.CreatedAt == nil || j.CreatedAt.After(*rel.CreatedAt) || j.UpdatedAt != nil && j.UpdatedAt.After(*rel.CreatedAt) {
+		if pluginkit.JobCanRun(j) {
+			return "it has a job, or a release of it asks for one"
+		}
+		if j.CreatedAt == nil || j.CreatedAt.After(since) {
 			return fmt.Sprintf("it had the job %s after it was replaced", j.ID)
 		}
 	}
@@ -280,6 +284,30 @@ func (h *handler) ranSince(old liveInstance, d postgres.Deposed) string {
 		return "its server started again after it was replaced"
 	}
 	return ""
+}
+
+// deposedSince is when the controller got the first release of old that has its EnvDeposed. A
+// later change of the release, by env:set or by a promote that is finished again, makes a new one.
+func (h *handler) deposedSince(old liveInstance) (since time.Time, err error) {
+	releases, err := h.client.AppReleaseList(old.App)
+	if err != nil {
+		return since, err
+	}
+	for _, rel := range releases {
+		if rel == nil || rel.Env[postgres.EnvDeposed] != old.Deposed || rel.Env["FLYNN_POSTGRES_ROLE"] != string(postgres.RoleDeposed) {
+			continue
+		}
+		if rel.CreatedAt == nil {
+			return since, errors.New("a release has no time")
+		}
+		if since.IsZero() || rel.CreatedAt.Before(since) {
+			since = *rel.CreatedAt
+		}
+	}
+	if since.IsZero() {
+		return since, errors.New("no release has the record")
+	}
+	return since, nil
 }
 
 // holds is nil when the server of primary is a primary that has all that d names: it has the same
