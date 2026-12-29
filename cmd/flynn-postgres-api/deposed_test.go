@@ -971,3 +971,23 @@ func TestAnOldPrimaryStaysWithWhatAnUpgradePutAside(t *testing.T) {
 		}
 	}
 }
+
+// An add-on keeps the ID of the instance that it was made with. After the promote it names the
+// new primary all the same, so the ID keeps nothing.
+func TestTheIDInItsAddOnDoesNotKeepAnOldPrimary(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		r := replaced(t, auto)
+		old, primary := r.leader.App, r.fol.App
+		r.ctl.mu.Lock()
+		env := r.ctl.resources[0].Env
+		env[postgres.ResourceIDEnv] = r.leader.ID
+		r.ctl.mu.Unlock()
+		if env["FLYNN_POSTGRES"] != primary {
+			t.Fatalf("auto %v: the add-on names %q", auto, env["FLYNN_POSTGRES"])
+		}
+		r.after(8 * day)
+		if !r.goes(r.h, old) {
+			t.Errorf("auto %v: %s", auto, r.says(r.h, primary))
+		}
+	}
+}

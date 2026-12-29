@@ -252,11 +252,13 @@ func (h *handler) named(v *deposedView, old liveInstance, primary *liveInstance)
 		name := strings.TrimSpace(r.Env["FLYNN_POSTGRES"])
 		any = any || name != ""
 		own := []string{old.App, old.ID}
-		if slices.Contains(own, name) || old.ID != "" && strings.TrimSpace(r.Env[postgres.ResourceIDEnv]) == old.ID {
+		if slices.Contains(own, name) {
 			return fmt.Sprintf("the add-on %s names it, and it goes with that add-on", r.ID)
 		}
-		// Its add-on is found by this ID. Without the app of old only the name leads to the database.
-		if ext := strings.TrimSpace(r.ExternalID); ext != "" && slices.Contains(own, path.Base(ext)) && name != primary.App {
+		// Its add-on has its ID for good. Without the app of old only the name leads to the database.
+		ext := strings.TrimSpace(r.ExternalID)
+		ids := []string{strings.TrimSpace(r.Env[postgres.ResourceIDEnv]), ext, path.Base(ext)}
+		if slices.ContainsFunc(ids, func(id string) bool { return id != "" && slices.Contains(own, id) }) && name != primary.App {
 			return fmt.Sprintf("its add-on %s does not name %s, which serves in its place; pg:promote %s repairs that", r.ID, primary.App, primary.App)
 		}
 	}
