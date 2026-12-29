@@ -98,6 +98,7 @@ func (i *instance) starting() error {
 		rec.Open = rec.Open && rec.Release == i.release
 		rec.Release, rec.Role = i.release, i.role
 		rec.Stopped, rec.WAL, rec.TLSOnly = false, 0, true // start.sh writes such a pg_hba.conf.
+		rec.System, rec.Timeline = "", 0
 		return nil
 	})
 	if err == nil {
@@ -279,6 +280,7 @@ func (i *instance) stop() {
 				return errOtherRelease
 			}
 			rec.Stopped, rec.WAL = true, wal
+			rec.System, rec.Timeline = controlIdentity(out)
 			return nil
 		})
 		if err != nil {
@@ -358,6 +360,24 @@ func parseControlData(out string) (state string, wal int64, err error) {
 		return "", 0, fmt.Errorf("no state or checkpoint in %q", out)
 	}
 	return state, wal, nil
+}
+
+// controlIdentity reads which data the latest checkpoint belongs to: both or none.
+func controlIdentity(out string) (system string, timeline uint32) {
+	for _, line := range strings.Split(out, "\n") {
+		key, val, _ := strings.Cut(line, ":")
+		switch val = strings.TrimSpace(val); strings.TrimSpace(key) {
+		case "Database system identifier":
+			system = val
+		case "Latest checkpoint's TimeLineID":
+			n, _ := strconv.ParseUint(val, 10, 32)
+			timeline = uint32(n)
+		}
+	}
+	if system == "" || strings.ContainsAny(system, " \t") || timeline == 0 {
+		return "", 0
+	}
+	return system, timeline
 }
 
 // parseLSN reads a WAL position like 1/3000028.

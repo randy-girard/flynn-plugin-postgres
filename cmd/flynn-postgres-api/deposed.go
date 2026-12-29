@@ -18,7 +18,8 @@ import (
 // removes it postgres.DeposedGrace later when all of this is true, and keeps it at every doubt:
 //
 //   - The switch recorded that the new primary had every write (deposedNow): the old one had
-//     shut down, and the follower had replayed past the last thing that it wrote.
+//     shut down and said which data it had, and the follower had the same and had replayed the
+//     last thing that it wrote, and no more.
 //   - Its server has not started since, and its app has had no job since.
 //   - No instance, add-on or app names it. The name that the new primary serves in its place
 //     does not count: the controller rules on that as it does when an add-on is destroyed.
@@ -33,17 +34,22 @@ func (h *handler) deposedNow(sw *dbSwitch) string {
 	if !sw.complete || h.records == nil {
 		return d.String()
 	}
-	// The record of its stop is what a later look compares with (fate).
+	// What the old primary had comes from its own job, which wrote it at the clean stop. A later
+	// look compares with that record (fate). An older image names no data, and stays.
 	rec, _, err := h.records.Get(sw.leader.App)
-	if err != nil || !rec.Stopped || rec.WAL >= sw.proven {
+	if err != nil || !rec.Stopped || rec.WAL >= sw.proven || rec.System == "" || rec.Timeline == 0 {
 		return d.String()
 	}
+	// A follower of this run of the primary has the same data, and has replayed its stop and
+	// nothing after it. One with another database, or with other data of the same one after an
+	// older volume came back, is further.
 	id, err := readIdentity(sw.fol.MaintenanceURL())
-	if err != nil || id.system == "" || id.timeline == 0 {
-		h.logSwitch("the follower does not say which data it has, so the old primary stays until somebody removes it", "primary", sw.leader.App, "follower", sw.fol.App, "err", err)
+	if err != nil || id.system != rec.System || id.timeline != rec.Timeline || !postgres.ReplayedToEnd(rec.WAL, sw.applied.replayed) {
+		h.logSwitch("nothing shows that the follower has the data of the old primary, which stays until somebody removes it", "primary", sw.leader.App, "follower", sw.fol.App,
+			"stopped_at", rec.WAL, "replayed", sw.applied.replayed, "err", err)
 		return d.String()
 	}
-	d.System, d.Timeline, d.End = id.system, id.timeline, sw.proven
+	d.System, d.Timeline, d.End = rec.System, rec.Timeline, sw.proven
 	return d.String()
 }
 
@@ -270,7 +276,7 @@ func (h *handler) ranSince(old liveInstance, d postgres.Deposed) string {
 	if err != nil {
 		return fmt.Sprintf("discoverd does not say whether its server started again: %v", err)
 	}
-	if !rec.Stopped || rec.WAL >= d.End {
+	if !rec.Stopped || rec.WAL >= d.End || rec.System != d.System || rec.Timeline != d.Timeline {
 		return "its server started again after it was replaced"
 	}
 	return ""

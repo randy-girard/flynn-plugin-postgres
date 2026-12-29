@@ -66,3 +66,21 @@ func TestTimelineHas(t *testing.T) {
 		}
 	}
 }
+
+func TestReplayedToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		stop, replayed int64
+		want           bool
+	}{
+		{1000, 1120, true},
+		{1000, 1160, true},
+		{1000, 1000, false}, // It has not replayed the stop.
+		{1000, 999, false},
+		{1000, 1000 + 8192, false}, // It did not follow this run.
+		{0, 120, false},            // No stop is known.
+	} {
+		if got := ReplayedToEnd(tc.stop, tc.replayed); got != tc.want {
+			t.Errorf("stop %d, replayed %d: %v", tc.stop, tc.replayed, got)
+		}
+	}
+}

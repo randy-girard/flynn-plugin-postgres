@@ -507,3 +507,97 @@ func TestAnOldPrimaryThatIsMarkedByHandGoes(t *testing.T) {
 	}
 	r.isUp(t, r.fol.App)
 }
+
+// The record of which data the old primary had comes from the old primary: its job writes at
+// its clean stop what pg_controldata names. A follower that has another database, or other
+// data of the same one, has replayed past any position of a primary that began again.
+func TestAPrimaryWithOtherDataGetsNoCompleteRecord(t *testing.T) {
+	for name, was := range map[string]func(r *oldRig, stopped bool){
+		// It came back on an empty volume, took writes, and was stopped before the watch noted it.
+		"an empty volume": func(r *oldRig, stopped bool) {
+			if !stopped {
+				r.losesItsData(r.leader.App)
+			}
+		},
+		// It came back on an older volume of the same database.
+		"an older volume": func(r *oldRig, stopped bool) {
+			if !stopped {
+				n := r.node(r.leader.App)
+				r.mu.Lock()
+				n.wal = 100
+				r.mu.Unlock()
+			}
+		},
+		"another timeline": func(r *oldRig, stopped bool) {
+			if stopped {
+				r.promoteRig.change(r.leader.App, func(rec *postgres.InstanceRecord) { rec.Timeline++ })
+			}
+		},
+		"an image that does not say which data it has": func(r *oldRig, stopped bool) {
+			if stopped {
+				r.promoteRig.change(r.leader.App, func(rec *postgres.InstanceRecord) { rec.System, rec.Timeline = "", 0 })
+			}
+		},
+		"": func(*oldRig, bool) {},
+	} {
+		r := beforeSwitch(t, true)
+		old := r.leader.App
+		was(r, false)
+		rel := r.ctl.runningRelease(old)
+		if err := r.ctl.ScaleAppRelease(old, rel, ct.ScaleOptions{Processes: map[string]int{postgres.ProcessName: 0}}); err != nil {
+			t.Fatal(err)
+		}
+		was(r, true)
+		end, ok := r.h.stoppedTarget(old, rel)
+		if !ok {
+			t.Fatalf("%s: no record of the stop", name)
+		}
+		if _, err := r.h.promoteFollower(r.fol.ID, promoteOptions{PrimaryDown: true, Target: end.wal, ReadAt: end.readAt}); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		d, ok := r.stamp(old)
+		if !ok || d.Complete() != (name == "") {
+			t.Errorf("%s: the record %q", name, r.env(old)[postgres.EnvDeposed])
+		}
+		r.after(8 * day)
+		if got := r.goes(r.h, old); got != (name == "") {
+			t.Errorf("%s: removed %v", name, got)
+		}
+	}
+}
+
+// The same through the watch: the primary on an empty volume was killed after a clean stop.
+func TestTheWatchFailsOverFromAPrimaryOnAnEmptyVolume(t *testing.T) {
+	r := beforeSwitch(t, true)
+	old := r.leader.App
+	release := r.ctl.runningRelease(old)
+	r.losesItsData(old)
+	r.promoteRig.change(old, func(rec *postgres.InstanceRecord) {
+		rec.Stopped, rec.WAL, rec.System, rec.Timeline = true, 150, "id-new", 1
+	})
+	killPrimary(r.promoteRig, r.leader)
+	stopped := r.now
+	for _, h := range []*handler{r.h, r.two} {
+		h.jobs = func(app string) ([]*ct.Job, error) {
+			if app != old {
+				return r.ctl.JobList(app)
+			}
+			return []*ct.Job{{ID: "j1", HostID: "h", State: ct.JobStateDown, ReleaseID: release, CreatedAt: &stopped, UpdatedAt: &stopped}}, nil
+		}
+	}
+	down := newFailoverDowntime()
+	for elapsed := time.Duration(0); elapsed <= autoFailoverGrace+autoFailoverTick; elapsed += autoFailoverTick {
+		r.now = stopped.Add(elapsed)
+		r.h.considerFailover(nil, down, r.fol)
+	}
+	if got := mustGet(t, r.store, r.fol.ID); got.Role != postgres.RolePrimary {
+		t.Fatalf("the watch did not fail over: %v", r.ops)
+	}
+	if d, ok := r.stamp(old); !ok || d.Complete() {
+		t.Errorf("the record %q for a primary whose data have another identifier", r.env(old)[postgres.EnvDeposed])
+	}
+	r.now = stopped.Add(8 * day)
+	if r.goes(r.h, old) {
+		t.Errorf("the old primary is removed with what it took on its empty volume")
+	}
+}

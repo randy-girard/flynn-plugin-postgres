@@ -659,10 +659,13 @@ promotes.
 A promote and a failover leave the old primary stopped, with its volume. 7 days later the
 plugin removes its app and its volume, when all of this is true. Every doubt keeps it.
 
-- The switch showed that the new primary had every write: the old primary had shut down, and
-  the follower had replayed past the last thing that it wrote. That is so after `pg:promote`
-  without `--force`, and after a failover from a primary that had shut down, for example on a
-  host that was drained.
+- The switch showed that the new primary had every write: the old primary had shut down and
+  its job had written which data it had (the system identifier and the timeline, from
+  `pg_controldata`), and the follower had the same data and had replayed the last thing that
+  the old primary wrote, and nothing after it. That is so after `pg:promote` without `--force`,
+  and after a failover from a primary that had shut down, for example on a host that was
+  drained. A follower that is further than that end did not follow this run of the primary:
+  the primary came back on an empty or an older volume, and what it took there is only there.
 - Its server has not started since, and its app has had no job since.
 - Nothing names it: no follower and no older primary (the release of each names the one that it
   follows, or that took its place), no add-on, and no app in a variable. The name that the new
@@ -679,9 +682,11 @@ every write. Its volume can then have writes that nobody else has:
   [synchronous replication](#synchronous-replication) too: a write that waited for its
   follower got no OK, and can still be on that volume;
 - after `pg:promote --force` that went on without the proof;
-- after a promote or a failover by a version of the plugin from before this;
+- after a promote or a failover by a version of the plugin from before this, or from a primary
+  whose image is from before this: its job does not write which data it had;
+- when the primary had come back on another volume than the one that its follower followed;
 - when the follower gave no connection for replication in the moment of the switch, so that
-  nobody could record which data it had. The log of the plugin says that.
+  nobody could compare its data. The log of the plugin says that.
 
 `pg:info` of the database has a line `old_primary` for each one, also for those of earlier
 failovers, and so has `pg:info` of the old primary itself:

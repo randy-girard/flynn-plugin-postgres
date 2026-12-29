@@ -15,7 +15,9 @@ import (
 )
 
 const cleanControlData = `pg_control version number:            1300
+Database system identifier:           7412345678901234567
 Database cluster state:               shut down
+Latest checkpoint's TimeLineID:       3
 Latest checkpoint location:           1/3000028
 Latest checkpoint's REDO location:    1/3000028
 `
@@ -86,12 +88,30 @@ func TestStopWaitsForAFastShutdownAndRecordsItsEnd(t *testing.T) {
 	if rec := mustRecord(t, records); !rec.Stopped || rec.WAL != 1<<32+0x3000028 || !rec.Open {
 		t.Fatalf("%+v", rec)
 	}
+	// DATA-144: which data ended there. The API takes that from the primary, not from its follower.
+	if rec := mustRecord(t, records); rec.System != "7412345678901234567" || rec.Timeline != 3 {
+		t.Fatalf("%+v", rec)
+	}
 	// The next start makes the old stop worthless.
 	if err := i.starting(); err != nil {
 		t.Fatal(err)
 	}
-	if rec := mustRecord(t, records); rec.Stopped || rec.WAL != 0 || !rec.Open {
+	if rec := mustRecord(t, records); rec.Stopped || rec.WAL != 0 || !rec.Open || rec.System != "" || rec.Timeline != 0 {
 		t.Fatalf("%+v", rec)
+	}
+}
+
+// DATA-144: a stop without them is still a clean stop for a promote. It names no data.
+func TestStopRecordsNoDataThatPostgresDoesNotName(t *testing.T) {
+	for _, without := range []string{"Database system identifier:           7412345678901234567\n", "Latest checkpoint's TimeLineID:       3\n"} {
+		i, _, records := testInstance(t, syscall.SIGINT, strings.Replace(cleanControlData, without, "", 1))
+		if err := i.starting(); err != nil {
+			t.Fatal(err)
+		}
+		i.stop()
+		if rec := mustRecord(t, records); !rec.Stopped || rec.WAL == 0 || rec.System != "" || rec.Timeline != 0 {
+			t.Errorf("without %q: %+v", without, rec)
+		}
 	}
 }
 

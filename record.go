@@ -30,6 +30,11 @@ type InstanceRecord struct {
 	// writes: a replica that replayed past it has every write.
 	Stopped bool  `json:"stopped,omitempty"`
 	WAL     int64 `json:"wal,omitempty"`
+	// System and Timeline are with Stopped the identifier of its data and the timeline of that
+	// checkpoint, as pg_controldata names them (DATA-144). The job of an older image writes
+	// neither, and removes them.
+	System   string `json:"system,omitempty"`
+	Timeline uint32 `json:"timeline,omitempty"`
 	// TLSOnly says that the job that started postgres last takes no connection of another
 	// host without TLS (DATA-36). The job of an older image removes it.
 	TLSOnly bool `json:"tls_only,omitempty"`

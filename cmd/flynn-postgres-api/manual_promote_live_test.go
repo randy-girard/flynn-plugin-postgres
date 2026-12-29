@@ -173,7 +173,7 @@ func (r *promoteRig) stop(app string, rel *ct.Release) {
 	r.mu.Lock()
 	clean := node.up && !node.recovery && !node.killed && (len(rel.ArtifactIDs) == 0 || rel.ArtifactIDs[0] != oldImage)
 	node.up = false
-	end := node.wal
+	end, system, timeline := node.wal, "id"+node.system, uint32(node.on())
 	if clean {
 		node.wal += shutdownWAL
 		for _, n := range r.nodes {
@@ -184,7 +184,9 @@ func (r *promoteRig) stop(app string, rel *ct.Release) {
 	}
 	r.mu.Unlock()
 	if clean {
-		r.change(rel.Processes[postgres.ProcessName].Service, func(rec *postgres.InstanceRecord) { rec.Stopped, rec.WAL = true, end })
+		r.change(rel.Processes[postgres.ProcessName].Service, func(rec *postgres.InstanceRecord) {
+			rec.Stopped, rec.WAL, rec.System, rec.Timeline = true, end, system, timeline
+		})
 	}
 }
 

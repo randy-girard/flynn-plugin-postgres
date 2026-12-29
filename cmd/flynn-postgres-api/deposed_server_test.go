@@ -145,3 +145,96 @@ func TestServerOnlyAPrimaryThatWentOnFromTheEndHasAllData(t *testing.T) {
 	third.Stop("fast")
 	has("third", "does not say which data it has")
 }
+
+// DATA-144: a follower that streamed from a primary until its clean stop has replayed the
+// shutdown checkpoint and nothing after it: there is nothing. So one that is further did not
+// follow this run of the primary, whatever its data are (postgres.ReplayedToEnd). The record can
+// begin anywhere: also where a page or a segment of the WAL ends.
+func TestServerAFollowerEndsWithinTheStopRecord(t *testing.T) {
+	p := startServer(t)
+	admin := p.Resource("a")
+	fol := p.Follow(admin)
+	number := func(s *pgtest.Server, sql string) int64 {
+		t.Helper()
+		n, err := strconv.ParseInt(s.Admin("postgres", sql), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	insert := func() int64 { return number(p, "SELECT pg_current_wal_insert_lsn() - '0/0'") }
+	// emit writes one record of 54+n bytes, and the header of each page that it begins.
+	emit := func(n int64) {
+		p.Admin("postgres", "SELECT pg_logical_emit_message(false, '', repeat('x', "+strconv.FormatInt(n, 10)+"))")
+	}
+	const page, segment = 8192, 16 << 20
+	// moveTo makes the next record begin at to, which is less than a record before the end of a page.
+	moveTo := func(to int64) {
+		t.Helper()
+		gap := to - insert()
+		for ; gap > 30000; gap = to - insert() {
+			emit(min(gap-20000, 1<<20))
+		}
+		for ; gap > 3000; gap = to - insert() {
+			emit(gap - 2500)
+		}
+		if gap < 400 {
+			t.Fatalf("%d bytes before %d", gap, to)
+		}
+		emit(gap - 54)
+		if at := insert(); at != to {
+			t.Fatalf("the next record begins at %d, not at %d", at, to)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		unit int64 // The record begins before the end of one of these,
+		left int64 // this many bytes.
+	}{
+		{"within a page", page, 4096},
+		{"it ends with the page", page, 120},
+		{"over the end of a page", page, 64},
+		{"its header over the end of a page", page, 16},
+		{"over the end of a segment", segment, 64},
+		{"its header over the end of a segment", segment, 8},
+	} {
+		for try := 0; ; try++ {
+			for n := 0; number(p, "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'") != 1; n++ {
+				if n > 200 {
+					t.Fatalf("the follower does not connect: %s", fol.Log())
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			to := (insert()/tc.unit+1)*tc.unit - tc.left
+			if tc.unit == page {
+				to += 2 * page
+			}
+			moveTo(to)
+			p.Stop("fast")
+			lsn, stop := stoppedAt(t, p)
+			for n := 0; fol.Admin("postgres", "SELECT pg_last_wal_replay_lsn() > '"+lsn+"'") != "t"; n++ {
+				if n > 200 {
+					t.Fatalf("%s: it does not replay %s: %s", tc.name, lsn, fol.Log())
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			time.Sleep(300 * time.Millisecond) // More would come now.
+			replayed := number(fol, "SELECT pg_last_wal_replay_lsn() - '0/0'")
+			t.Logf("%s: the stop record begins at %d (%s), %d before the end of the page, and the follower replayed %d more", tc.name, stop, lsn, page-stop%page, replayed-stop)
+			if !postgres.ReplayedToEnd(stop, replayed) {
+				t.Errorf("%s: stop at %d, replayed %d: not taken as the end", tc.name, stop, replayed)
+			}
+			if postgres.ReplayedToEnd(stop, replayed+page) || postgres.ReplayedToEnd(stop, stop) {
+				t.Errorf("%s: a follower before or far after the stop at %d is taken as one at its end", tc.name, stop)
+			}
+			p.BeginAndWait("")
+			if stop == to {
+				break
+			}
+			// Something else wrote a record in between.
+			if try > 3 {
+				t.Fatalf("%s: the stop record begins at %d, not at %d", tc.name, stop, to)
+			}
+		}
+	}
+}

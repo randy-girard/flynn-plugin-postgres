@@ -95,3 +95,16 @@ func TimelineHas(history string, timeline uint32, end int64) bool {
 	}
 	return found
 }
+
+// stopRecordMax is more than a shutdown checkpoint takes in the WAL: 120 bytes in postgres 16, and
+// 40 more for the header of the page when it goes over the end of a segment (a real server:
+// TestServerAFollowerEndsWithinTheStopRecord).
+const stopRecordMax = 256
+
+// ReplayedToEnd tells whether a follower that replayed to replayed is at the end of a primary
+// whose shutdown checkpoint begins at stop: past that record and no further, because a server
+// writes nothing after it. A follower that is further did not follow this run of the primary,
+// and has other data after stop, whatever its identifier says.
+func ReplayedToEnd(stop, replayed int64) bool {
+	return stop > 0 && replayed > stop && replayed-stop <= stopRecordMax
+}
