@@ -601,10 +601,12 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	} else if inst.LostAfter != "" {
 		env[postgres.EnvLostAfter] = inst.LostAfter
 	}
-	// A primary that serves again has writes that the value does not know.
-	if inst.Role != postgres.RoleDeposed {
+	// A primary that serves again has writes that the value does not know. So one in a release
+	// that was not that of a replaced primary says nothing about this switch.
+	if inst.Role != postgres.RoleDeposed || relEnv["FLYNN_POSTGRES_ROLE"] != string(postgres.RoleDeposed) {
 		delete(env, postgres.EnvDeposed)
-	} else if inst.Deposed != "" {
+	}
+	if inst.Role == postgres.RoleDeposed && inst.Deposed != "" {
 		env[postgres.EnvDeposed] = inst.Deposed
 	}
 	return env

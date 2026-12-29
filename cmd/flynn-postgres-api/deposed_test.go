@@ -153,7 +153,7 @@ func TestAPrimaryThatServesAgainHasNoRecord(t *testing.T) {
 		t.Fatal("the primary is removed")
 	}
 	for role, want := range map[postgres.Role]bool{postgres.RoleDeposed: true, postgres.RolePrimary: false, postgres.RoleFollower: false} {
-		env := isolatedRoleEnv(&postgres.Instance{App: "postgresql-a-1", Role: role}, map[string]string{postgres.EnvDeposed: "2026-12-28T10:00:00Z"}, nil)
+		env := isolatedRoleEnv(&postgres.Instance{App: "postgresql-a-1", Role: role}, map[string]string{"FLYNN_POSTGRES_ROLE": "deposed", postgres.EnvDeposed: "2026-12-28T10:00:00Z"}, nil)
 		if (env[postgres.EnvDeposed] != "") != want {
 			t.Errorf("%s: %q", role, env[postgres.EnvDeposed])
 		}
@@ -668,5 +668,81 @@ func TestAnUpdateOfTheClusterDoesNotKeepAnOldPrimary(t *testing.T) {
 	r.after(8 * day)
 	if !r.goes(r.h, old) {
 		t.Errorf("pg:info %q", r.says(r.h, r.fol.App))
+	}
+}
+
+// A record counts only when the release that has it already was that of a replaced primary. One
+// in the release of a primary is from an earlier life: an API process of an older version made
+// it the primary again, or somebody set it. A switch then writes what it knows, and an upgrade
+// knows nothing.
+func TestARecordFromAnEarlierLifeIsNotKept(t *testing.T) {
+	stale := postgres.Deposed{At: replacedAt.Add(-30 * day), System: "id", Timeline: 1, End: 50}.String()
+	now := postgres.Deposed{At: replacedAt}.String()
+	for _, tc := range []struct {
+		was, knows, want string
+	}{
+		{"primary", "", ""},
+		{"primary", now, now},
+		{"follower", "", ""},
+		{"", "", ""},
+		{"deposed", "", stale},
+		{"deposed", now, now},
+	} {
+		inst := &postgres.Instance{App: "postgresql-old", Role: postgres.RoleDeposed, Deposed: tc.knows}
+		env := isolatedRoleEnv(inst, map[string]string{"FLYNN_POSTGRES_ROLE": tc.was, postgres.EnvDeposed: stale}, nil)
+		if got := env[postgres.EnvDeposed]; got != tc.want {
+			t.Errorf("it was %q, the switch knows %q: %q, want %q", tc.was, tc.knows, got, tc.want)
+		}
+	}
+}
+
+// The same through a promote and a failover, which is then removed by no clock.
+func TestASwitchReplacesARecordFromAnEarlierLife(t *testing.T) {
+	stale := postgres.Deposed{At: replacedAt.Add(-30 * day), System: "id", Timeline: 1, End: 50}.String()
+	for _, kind := range []string{"promote", "failover"} {
+		r := beforeSwitch(t, true)
+		old := r.leader.App
+		r.env(old)[postgres.EnvDeposed] = stale
+		if kind == "promote" {
+			r.promote(t, r.h, r.fol)
+		} else {
+			killPrimary(r.promoteRig, r.leader)
+			if _, err := r.h.promoteFollower(r.fol.ID, promoteOptions{PrimaryDown: true, Force: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d, ok := r.stamp(old)
+		if !ok || !d.At.Equal(replacedAt) || d.Complete() != (kind == "promote") {
+			t.Errorf("%s: the record %q", kind, r.env(old)[postgres.EnvDeposed])
+		}
+		r.after(8 * day)
+		if got := r.goes(r.h, old); got != (kind == "promote") {
+			t.Errorf("%s: removed %v", kind, got)
+		}
+	}
+}
+
+// The user took the variable away to keep the old primary. A promote of the new primary that
+// is run again does not write it back.
+func TestAVariableThatWasTakenAwayIsNotWrittenBack(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		for _, h := range []string{"the same process", "the other process"} {
+			r := replaced(t, auto)
+			old, primary := r.leader.App, r.fol.App
+			r.after(day)
+			r.newRelease(old, func(env map[string]string) { delete(env, postgres.EnvDeposed) })
+			by := r.h
+			if h != "the same process" {
+				by = r.two
+			}
+			call(by, "POST", "/databases/"+primary+"/promote", "{}")
+			if got := r.env(old)[postgres.EnvDeposed]; got != "" {
+				t.Errorf("auto %v, %s: the record is back: %q", auto, h, got)
+			}
+			r.after(30 * day)
+			if r.goes(r.h, old) || r.goes(r.two, old) {
+				t.Errorf("auto %v, %s: removed although the user took the variable away", auto, h)
+			}
+		}
 	}
 }
