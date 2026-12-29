@@ -144,6 +144,8 @@ type Instance struct {
 	HadMore string `json:"-"`
 	// LostAfter is EnvLostAfter in the release of a deposed primary.
 	LostAfter string `json:"-"`
+	// Deposed is EnvDeposed in the release of a deposed primary.
+	Deposed string `json:"-"`
 	// Starting is set while this process creates the instance's app. Until
 	// then a missing app does not mean that the instance was deleted.
 	Starting bool `json:"-"`
@@ -227,6 +229,9 @@ type Info struct {
 	// Failovers says what the failovers that led to this primary can have lost, each one that
 	// can (LostWrites). It is there as long as the volume with these writes is.
 	Failovers []string `json:"failovers,omitempty"`
+	// OldPrimaries says of each primary that a promote or a failover replaced on the way to this
+	// one when the plugin removes it, or why it stays (DATA-144).
+	OldPrimaries []string `json:"old_primaries,omitempty"`
 	*pluginkit.ImageStatus
 }
 
@@ -831,7 +836,7 @@ func (s *Store) Refresh(live *Instance) *Instance {
 	inst.ReadOnly = live.ReadOnly
 	inst.AutoFailover = live.AutoFailover
 	inst.PlatformReplica = live.PlatformReplica
-	inst.HadMore, inst.LostAfter = live.HadMore, live.LostAfter
+	inst.HadMore, inst.LostAfter, inst.Deposed = live.HadMore, live.LostAfter, live.Deposed
 	inst.ServiceAlias = ""
 	if live.Role == RolePrimary {
 		// A retired primary keeps the name in its release, for the promote that
@@ -1622,6 +1627,7 @@ func InstanceFromEnv(id, app string, env map[string]string) *Instance {
 		inst.ReadOnly = true
 		inst.LeaderID = firstNonEmpty(env["FLYNN_POSTGRES_LEADER"], inst.LeaderID)
 		inst.LostAfter = strings.TrimSpace(env[EnvLostAfter])
+		inst.Deposed = strings.TrimSpace(env[EnvDeposed])
 	} else if strings.TrimSpace(env["FLYNN_POSTGRES_PRIMARY_URL"]) != "" || strings.EqualFold(role, "follower") || strings.TrimSpace(env["FLYNN_POSTGRES_LEADER"]) != "" {
 		inst.Role = RoleFollower
 		inst.ReadOnly = true

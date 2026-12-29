@@ -16,6 +16,7 @@ func init() {
 	os.Setenv("CONTROLLER_URL", httptest.NewServer(http.NotFoundHandler()).URL)
 	// Most tests answer to SQL only.
 	askIdentity = func(string) (string, error) { return "", errNoReplication }
+	askHistory = func(string, uint32) (string, error) { return "", errNoReplication }
 }
 
 func TestPluginAPIRequiresControllerKey(t *testing.T) {

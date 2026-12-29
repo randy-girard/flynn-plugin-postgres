@@ -66,7 +66,13 @@ type pgNode struct {
 	locks, dataLocks int
 	// unsaved: its data directory still names the timeline before the one that it follows.
 	unsaved bool
+	// timeline is the one that it writes or replays, 0 for the first, and history where it left
+	// the ones before, as the file of postgres has it.
+	timeline uint32
+	history  string
 }
+
+func (n pgNode) on() uint32 { return max(n.timeline, 1) }
 
 // shutdownWAL is what a primary writes while it shuts down.
 const shutdownWAL = 100
@@ -88,6 +94,8 @@ type promoteRig struct {
 	discoverd *pluginkittest.Discoverd
 	// syncs, when it is there, is what the jobs do about synchronous replication.
 	syncs *syncJobs
+	// clock, when it is there, is that of the controller.
+	clock func() time.Time
 }
 
 // connect gives h the locks and records of the cluster. addr is its API job.
@@ -128,6 +136,10 @@ func (r *promoteRig) start(app string, rel *ct.Release) {
 	r.mu.Lock()
 	node.up = role != "deposed" && !(records && rec.IsClosed(rel.ID))
 	if node.up && !node.stuck {
+		if node.recovery && role != "follower" && records { // DATA-112
+			node.history += fmt.Sprintf("%d\t%X/%X\tno recovery target specified\n", node.on(), node.replay>>32, uint32(node.replay))
+			node.timeline = node.on() + 1
+		}
 		node.recovery = role == "follower"
 		if !node.recovery && node.wal < node.replay {
 			// A promoted standby writes from where it replayed.
@@ -180,6 +192,16 @@ func (r *promoteRig) change(service string, change func(*postgres.InstanceRecord
 	_, _ = postgres.UpdateInstanceRecord(r.records, service, 0, func(rec *postgres.InstanceRecord) error { change(rec); return nil })
 }
 
+// made is when the controller makes a release: its own clock, which is that of the test when
+// it has one.
+func (r *promoteRig) made() *time.Time {
+	now := time.Now()
+	if r.clock != nil {
+		now = r.clock()
+	}
+	return &now
+}
+
 func (r *promoteRig) op(format string, args ...any) {
 	r.mu.Lock()
 	r.ops = append(r.ops, fmt.Sprintf(format, args...))
@@ -213,8 +235,16 @@ func (r *promoteRig) at(connURL string) (app string, byName bool) {
 
 // answersFollowers lets the nodes answer connections for replication (askIdentity) too.
 func (r *promoteRig) answersFollowers() {
-	ask := askIdentity
-	r.t.Cleanup(func() { askIdentity = ask })
+	ask, history := askIdentity, askHistory
+	r.t.Cleanup(func() { askIdentity, askHistory = ask, history })
+	askHistory = func(connURL string, timeline uint32) (string, error) {
+		app, _ := r.at(connURL)
+		n := r.look(app)
+		if app == "" || !n.up || n.unreadable || timeline != n.on() || n.history == "" {
+			return "", errors.New("no such file")
+		}
+		return fmt.Sprintf("%08X.history|%s", timeline, n.history), nil
+	}
 	askIdentity = func(connURL string) (string, error) {
 		app, byName := r.at(connURL)
 		if app == "" || byName && r.look(app).unnamed {
@@ -228,9 +258,9 @@ func (r *promoteRig) answersFollowers() {
 		case n.recovers:
 			return "", errors.New("FATAL:  the database system is starting up")
 		case n.recovery:
-			return fmt.Sprintf("id%s|1|%X/%X|\non\n", n.system, n.replay>>32, uint32(n.replay)), nil
+			return fmt.Sprintf("id%s|%d|%X/%X|\non\n", n.system, n.on(), n.replay>>32, uint32(n.replay)), nil
 		default:
-			return fmt.Sprintf("id%s|1|%X/%X|\noff\n", n.system, n.wal>>32, uint32(n.wal)), nil
+			return fmt.Sprintf("id%s|%d|%X/%X|\noff\n", n.system, n.on(), n.wal>>32, uint32(n.wal)), nil
 		}
 	}
 }
@@ -340,7 +370,7 @@ func (c *promoteCtl) addApp(name string, env map[string]string) {
 	defer c.mu.Unlock()
 	c.n++
 	app := &ct.App{ID: "id-" + name, Name: name, Meta: metaOf(name)}
-	rel := &ct.Release{ID: "rel-" + name + "-" + strconv.Itoa(c.n), AppID: name, Env: env, Processes: map[string]ct.ProcessType{postgres.ProcessName: {Service: name}}}
+	rel := &ct.Release{ID: "rel-" + name + "-" + strconv.Itoa(c.n), AppID: name, Env: env, Processes: map[string]ct.ProcessType{postgres.ProcessName: {Service: name}}, CreatedAt: c.rig.made()}
 	c.apps[name] = app
 	c.releases[rel.ID] = rel
 	c.current[name] = rel.ID
@@ -490,6 +520,7 @@ func (c *promoteCtl) CreateRelease(app string, rel *ct.Release) error {
 		rel.ID = "rel-" + app + "-" + strconv.Itoa(c.n)
 	}
 	rel.AppID = app
+	rel.CreatedAt = c.rig.made()
 	cp := *rel
 	c.releases[rel.ID] = &cp
 	c.mu.Unlock()

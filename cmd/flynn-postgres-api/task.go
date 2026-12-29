@@ -171,6 +171,9 @@ func runInfoTask(resource string) error {
 	for _, lost := range info.Failovers {
 		fmt.Printf("failover\t%s\n", lost)
 	}
+	for _, old := range info.OldPrimaries {
+		fmt.Printf("old_primary\t%s\n", old)
+	}
 	if len(info.Attachments) == 0 {
 		fmt.Printf("attached\t-\n")
 		return nil

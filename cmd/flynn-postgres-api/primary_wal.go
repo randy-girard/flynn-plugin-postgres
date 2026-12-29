@@ -23,6 +23,8 @@ import (
 type walIdentity struct {
 	system   string
 	recovery bool
+	// timeline is the one that it writes, or replays.
+	timeline uint32
 	// flushed is how far the WAL on its disk is. A follower gets no more than that.
 	flushed int64
 }
@@ -70,7 +72,23 @@ func readIdentity(connURL string) (id walIdentity, err error) {
 	if err := errors.Join(errHigh, errLow); err != nil {
 		return id, fmt.Errorf("unreadable answer %q: %w", out, err)
 	}
-	return walIdentity{system: part[0], recovery: lines[1] == "on", flushed: int64(h<<32 | l)}, nil
+	// A server that does not say its timeline is still read: only DATA-144 asks for it.
+	timeline, _ := strconv.ParseUint(part[1], 10, 32)
+	return walIdentity{system: part[0], recovery: lines[1] == "on", timeline: uint32(timeline), flushed: int64(h<<32 | l)}, nil
+}
+
+// askHistory is what the server at connURL answers to TIMELINE_HISTORY for a timeline: where it
+// left each one before that (postgres.TimelineHas). The first timeline has no history. Tests
+// replace it.
+var askHistory = func(connURL string, timeline uint32) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(connURL))
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("replication", "true")
+	u.RawQuery = q.Encode()
+	return psqlAnswer(u.String(), "-c", fmt.Sprintf("TIMELINE_HISTORY %d", timeline))
 }
 
 // primaryWAL is the WAL position of the primary at connURL.

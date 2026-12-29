@@ -222,10 +222,11 @@ then after twice as long each time, up to once a day. `pg:promote <primary>` tri
 once. When a follower is
 replaced, only the apps attached to that follower move to the replacement,
 never apps on a name its primary serves. The retired old
-primary stays stopped with its volume (role `deposed`). It goes with its own
-resource (the one that first had `DATABASE_URL`) or with the primary that
-replaced it, whichever is destroyed first; see
-[Destroy](#destroy-after-a-promote-or-an-upgrade).
+primary stays stopped with its volume (role `deposed`). The plugin removes it
+7 days later when the new primary was shown to have all its data; see
+[The old primary](#the-old-primary-after-a-promote-or-a-failover). Before that it
+goes with the add-on that names it or with the primary that replaced it, whichever
+is destroyed first; see [Destroy](#destroy-after-a-promote-or-an-upgrade).
 
 `--force` goes on without the proof of steps 1 and 2: writes the follower has
 not received are lost, and the plugin logs that. It is for a primary that is
@@ -582,12 +583,14 @@ then (409), and nothing is deleted, no backup either. The answer has the app and
 variables, or says that it is an app of another account. Take the variables away,
 then destroy the resource again. An app that is being deleted does not count.
 
-A failover never deletes the old primary: its volume can have writes that the
+A failover does not delete the old primary: its volume can have writes that the
 follower did not get. The new primary serves both names, so the resource that it
 had as a follower can be destroyed first, and the URLs of the old one keep
-working. The old primary goes with its own resource or with the new primary,
-whichever is first. Until then every failover leaves one stopped instance with
-its volume.
+working. The old primary goes with the add-on that names it or with the new primary,
+whichever is first. Until then a failover leaves one stopped instance with
+its volume, for 7 days when the new primary was shown to have all its data, and
+else until somebody removes it; see
+[The old primary](#the-old-primary-after-a-promote-or-a-failover).
 
 An add-on stays while an app would lose the database with it. After a promote or
 a failover the add-ons of the old primary and of the new one lead to one
@@ -650,6 +653,78 @@ promote one, or a failover goes to one, the upgrade stops there: the task fails
 and says to run `pg:upgrade` for that instance, which can still be on the image
 from before. Until a new follower has its place the old one stays what a failover
 promotes.
+
+### The old primary after a promote or a failover
+
+A promote and a failover leave the old primary stopped, with its volume. 7 days later the
+plugin removes its app and its volume, when all of this is true. Every doubt keeps it.
+
+- The switch showed that the new primary had every write: the old primary had shut down, and
+  the follower had replayed past the last thing that it wrote. That is so after `pg:promote`
+  without `--force`, and after a failover from a primary that had shut down, for example on a
+  host that was drained.
+- Its server has not started since, and its app has had no job since.
+- Nothing names it: no follower and no older primary (the release of each names the one that it
+  follows, or that took its place), no add-on, and no app in a variable. The name that the new
+  primary serves after a failover does not count. The add-on that the old primary first had
+  names the new primary after the switch, so it keeps nothing.
+- The primary that serves now runs, has the same data (the system identifier), and its own
+  history says that it went on from the end of the old primary. A primary that came back with
+  an empty or an older volume does not say that, and the old one stays while that is so.
+
+It stays until somebody removes it when the switch could not show that the new primary had
+every write. Its volume can then have writes that nobody else has:
+
+- after a failover from a primary that was killed, or lost with its host. That is so with
+  [synchronous replication](#synchronous-replication) too: a write that waited for its
+  follower got no OK, and can still be on that volume;
+- after `pg:promote --force` that went on without the proof;
+- after a promote or a failover by a version of the plugin from before this;
+- when the follower gave no connection for replication in the moment of the switch, so that
+  nobody could record which data it had. The log of the plugin says that.
+
+`pg:info` of the database has a line `old_primary` for each one, also for those of earlier
+failovers, and so has `pg:info` of the old primary itself:
+
+| The line says | What it means |
+| --- | --- |
+| `<old> is removed with its volume after 2027-01-04 10:00 UTC` | Nothing keeps it. The first pass after that time removes it, within about a minute |
+| `<old> stays: it can have writes that <new> lacks, ...` | Nothing showed that the new primary had every write. It stays until you remove it |
+| `<old> stays: the plugin did not record whether <new> had all its data ...` | An older version of the plugin replaced it, or you took the variable away. It stays until you remove it |
+| `<old> stays: <instance> names it ...` | A follower still follows it, or it took the place of an older primary that is still there. Destroy that follower; the older primary goes first |
+| `<old> stays: the add-on <id> names it ...` | After a second failover the add-on that the middle primary had as a follower finds its database only through it. It goes with that add-on |
+| `<old> stays: its add-on <id> does not name <new> ...` | The promote did not get to its end. `pg:promote <new>` again finishes it |
+| `<old> stays: the app <app> names it in its env` | A variable that you made, or a copied URL. Take it away |
+| `<old> stays: it has a job ...`, `it had the job <id> after it was replaced`, `its server started again ...` | Somebody started it, or its host came back with a job. The plugin stops such a job within a minute, but the volume can have changed, so it stays until you remove it |
+| `<old> is due for removal since <time>, and waits: <why>` | The primary that serves does not run or does not answer, a promote or an upgrade of it is not finished, or it does not have the data of the old one. The next pass, a minute later, looks again |
+
+The 7 days count from the switch, by the clock of the host on which the API process of the plugin
+ran then, and end by the clock of the host of the process that removes it. Keep the clocks of the
+hosts in step (NTP): a clock that is a day ahead takes a day away. A restored backup of the
+controller does not shorten them: the time is in the release of the old primary, and the primary
+that serves is asked for its data, not the controller.
+
+To keep an old primary for longer, take the variable away. It then stays until you remove it:
+
+```text
+flynn -a <old primary> env:unset FLYNN_POSTGRES_DEPOSED
+```
+
+To remove one by hand, also one that stays, mark it. The plugin deletes it within about a minute,
+with its volume, with what an upgrade put aside for it, and with older primaries that only it
+replaced and no add-on names. The controller still refuses while a follower or an app names it:
+
+```text
+flynn -a <old primary> meta:set flynn-postgres-deleting=now
+```
+
+The mark also deletes one that can have writes that the new primary lacks, and they are gone then.
+After a failover the line `failover` of `pg:info` says which volume keeps them.
+
+Two API processes do not get in each other's way: only the one that has the lease of the failover
+watch looks, it decides again under the lock of the instance, which a promote and a destroy take
+too, and the app is marked before it is deleted. When a deletion fails in the middle, the watch
+asks the controller again after 10 minutes.
 
 ### A primary that lost its data
 

@@ -476,6 +476,10 @@ func (h *handler) info(w http.ResponseWriter, _ *http.Request, p httprouter.Para
 		writeAPIError(w, err)
 		return
 	}
+	if info.OldPrimaries, err = h.oldPrimaries(inst); err != nil {
+		writeAPIError(w, err)
+		return
+	}
 	httphelper.JSON(w, 200, info)
 }
 

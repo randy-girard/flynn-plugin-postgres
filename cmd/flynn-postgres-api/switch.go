@@ -114,8 +114,12 @@ type dbSwitch struct {
 	target     int64
 	haveTarget bool
 	readAt     time.Time
-	// lostAfter is EnvLostAfter for leader.
-	lostAfter string
+	// lostAfter is EnvLostAfter for leader, and deposed EnvDeposed.
+	lostAfter, deposed string
+	// complete is whether leader shut down and fol has replayed past the last thing that it
+	// wrote, which ended before proven.
+	complete bool
+	proven   int64
 	// applied is how far fol is when the primary is stopped and fol has replayed all.
 	applied followerWAL
 	// note is that of the stored switch.
@@ -676,6 +680,10 @@ func (h *handler) switchAdoption(sw *dbSwitch) (pluginkit.Adoption, error) {
 				sw.lostAfter = postgres.LostAfter(sw.target, sw.readAt, volumeOfLast(slices.Concat(sw.down, sw.crashing)))
 			}
 			deposed.LostAfter = sw.lostAfter
+			if sw.kind != switchUpgrade { // The reaper of pluginkit removes what that puts aside.
+				sw.deposed = h.deposedNow(sw)
+			}
+			deposed.Deposed = sw.deposed
 			if err := h.stampIsolatedRole(&deposed); err != nil {
 				return fmt.Errorf("stamp %s deposed: %w", sw.leader.App, err)
 			}
@@ -735,6 +743,10 @@ func (h *handler) proveComplete(sw *dbSwitch) error {
 	var err error
 	sw.applied, err = h.waitApplied(sw.fol, sw.target, sw.haveTarget)
 	if err == nil {
+		// A position that the watch read is not the end of the primary, and a forced promote
+		// has none that counts.
+		sw.proven = sw.target
+		sw.complete = sw.haveTarget && sw.readAt.IsZero() && !sw.unproved && sw.ahead == nil && sw.applied.replayed >= sw.target
 		// The primary can have been seen inside a record that fol has only a part of. As a
 		// primary fol writes from before that record.
 		sw.target = min(sw.target, sw.applied.replayed)

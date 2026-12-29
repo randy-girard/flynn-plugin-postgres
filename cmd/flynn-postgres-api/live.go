@@ -601,6 +601,12 @@ func isolatedRoleEnv(inst *postgres.Instance, relEnv map[string]string, leader *
 	} else if inst.LostAfter != "" {
 		env[postgres.EnvLostAfter] = inst.LostAfter
 	}
+	// A primary that serves again has writes that the value does not know.
+	if inst.Role != postgres.RoleDeposed {
+		delete(env, postgres.EnvDeposed)
+	} else if inst.Deposed != "" {
+		env[postgres.EnvDeposed] = inst.Deposed
+	}
 	return env
 }
 
@@ -866,7 +872,9 @@ func (h *handler) reapOrphanInstances(t *workTask) {
 	reaper.Serving = h.retiredReplaced
 	retired, rerr := reaper.Reap(c)
 	deleted = append(deleted, retired...)
-	err = errors.Join(err, rerr)
+	old, oerr := h.reapDeposed(t)
+	deleted = append(deleted, old...)
+	err = errors.Join(err, rerr, oerr)
 	if t.mayChange() == nil {
 		err = errors.Join(err, h.redeleteInstances())
 	}

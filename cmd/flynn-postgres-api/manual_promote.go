@@ -291,7 +291,7 @@ func (h *handler) promoteFollower(id string, opts promoteOptions) (*postgres.Pro
 	res, err := record(fol.ID)
 	if err == nil {
 		res.Warning = h.missing(sw)
-		res.PreviousLeader.LostAfter = sw.lostAfter
+		res.PreviousLeader.LostAfter, res.PreviousLeader.Deposed = sw.lostAfter, sw.deposed
 		h.emitPromoted(res, opts)
 		opts.Note = sw.note
 		err = h.recordPromotion(res, opts)
