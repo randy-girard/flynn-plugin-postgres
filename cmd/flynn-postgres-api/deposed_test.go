@@ -802,3 +802,88 @@ func TestTheReaperLeavesAnOldPrimaryAloneBeforeItsDate(t *testing.T) {
 		t.Fatalf("at the date: asked %v", asked)
 	}
 }
+
+func (r *oldRig) mark(app string) string {
+	a, err := r.ctl.GetApp(app)
+	if err != nil {
+		return "gone"
+	}
+	return a.Meta[deletingMeta]
+}
+
+// Between the last look at its jobs and the mark, a job of the old primary starts: its host came
+// back with one. The plugin asks once more after the mark, takes its mark away, and the old
+// primary stays.
+func TestAJobThatStartsWhileAnOldPrimaryIsMarkedKeepsIt(t *testing.T) {
+	for name, job := range map[string]*ct.Job{
+		"it runs":     {ID: "job-9", State: ct.JobStateUp, ReleaseID: "rel-before"},
+		"it has been": {ID: "job-9", State: ct.JobStateDown},
+	} {
+		r := replaced(t, true)
+		old, primary := r.leader.App, r.fol.App
+		started := false
+		for _, h := range []*handler{r.h, r.two} {
+			h.jobs = func(app string) ([]*ct.Job, error) {
+				if started = started || r.mark(old) != ""; app == old && started {
+					return []*ct.Job{job}, nil
+				}
+				return r.ctl.JobList(app)
+			}
+		}
+		r.after(8 * day)
+		r.h.reapOrphanInstances(nil)
+		if gone := r.deletes.worker(t, 0); len(gone) != 0 || len(r.deletes.asked) != 0 || r.mark(old) != "" {
+			t.Errorf("%s: deleted %v, asked for %v, mark %q", name, gone, r.deletes.asked, r.mark(old))
+		}
+		if got := r.says(r.h, primary); !strings.Contains(got, old+" stays: it ha") {
+			t.Errorf("%s: pg:info %q", name, got)
+		}
+	}
+}
+
+// Somebody marks the old primary by hand in that moment: before the plugin marks it, or after
+// it. That mark is theirs. It stays, and the old primary goes by it.
+func TestAMarkByHandIsNotTakenAway(t *testing.T) {
+	for _, when := range []string{"before the mark of the plugin", "after the mark of the plugin"} {
+		r := replaced(t, true)
+		old := r.leader.App
+		byHand := func() {
+			app, err := r.ctl.GetApp(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marked := *app
+			marked.Meta = cloneEnv(app.Meta)
+			marked.Meta[deletingMeta] = "now"
+			if err := r.ctl.UpdateAppMeta(&marked); err != nil {
+				t.Fatal(err)
+			}
+		}
+		looks := 0
+		for _, h := range []*handler{r.h, r.two} {
+			h.jobs = func(app string) ([]*ct.Job, error) {
+				if app != old {
+					return r.ctl.JobList(app)
+				}
+				// The reaper looks, and looks again under the lock. Then it marks.
+				if looks++; when == "before the mark of the plugin" && looks == 4 {
+					byHand()
+				}
+				if when == "after the mark of the plugin" && r.mark(old) != "" {
+					byHand()
+					return []*ct.Job{{ID: "job-9", State: ct.JobStateDown}}, nil
+				}
+				return r.ctl.JobList(app)
+			}
+		}
+		r.after(8 * day)
+		r.h.reapOrphanInstances(nil)
+		if got := r.mark(old); got == "" {
+			t.Fatalf("%s: the mark is gone after %d looks", when, looks)
+		}
+		r.h.reapOrphanInstances(nil)
+		if gone := r.deletes.worker(t, 1); !slices.Equal(gone, []string{old}) {
+			t.Fatalf("%s: deleted %v, asked for %v", when, gone, r.deletes.asked)
+		}
+	}
+}

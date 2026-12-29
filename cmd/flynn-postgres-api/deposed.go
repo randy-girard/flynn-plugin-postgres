@@ -433,6 +433,19 @@ func (h *handler) removeDeposed(t *workTask, old liveInstance) error {
 	if err := errors.Join(check(), t.mayChange()); err != nil {
 		return err
 	}
+	// A job can have started since the look at them, from an older release in which old is the
+	// primary. The mark is what the others see, so the last look comes after it.
+	d, _ := postgres.ParseDeposed(now.Deposed)
+	mark, err := h.markOwn(old.App)
+	if err != nil || mark == "" {
+		return err
+	}
+	if why := h.ranSince(*now, d); why != "" {
+		if h.log != nil {
+			h.log.Warn("an old primary is not removed: "+why, "app", old.App)
+		}
+		return h.unmark(old.App, mark)
+	}
 	if h.log != nil {
 		h.log.Info("remove an old primary with its volume: its grace is over, and the primary has all its data", "app", old.App, "replaced", old.Deposed)
 	}
@@ -441,4 +454,29 @@ func (h *handler) removeDeposed(t *workTask, old liveInstance) error {
 	}
 	h.forgetInstance(old.Instance)
 	return nil
+}
+
+// markOwn marks app as deleteInstanceApps does, and returns the mark. "": it has a mark
+// already, which stays.
+func (h *handler) markOwn(name string) (string, error) {
+	app, err := h.client.GetApp(name)
+	if err != nil || instanceDeleting(app) {
+		return "", err
+	}
+	next := *app
+	next.Meta = cloneEnv(app.Meta)
+	next.Meta[deletingMeta] = h.now().UTC().Format(time.RFC3339)
+	return next.Meta[deletingMeta], h.client.UpdateAppMeta(&next)
+}
+
+// unmark takes mark away, and no other: one that somebody set by hand since has another value.
+func (h *handler) unmark(name, mark string) error {
+	app, err := h.client.GetApp(name)
+	if err != nil || app.Meta[deletingMeta] != mark {
+		return err
+	}
+	next := *app
+	next.Meta = cloneEnv(app.Meta)
+	delete(next.Meta, deletingMeta)
+	return h.client.UpdateAppMeta(&next)
 }

@@ -730,8 +730,10 @@ After a failover the line `failover` of `pg:info` says which volume keeps them.
 
 Two API processes do not get in each other's way: only the one that has the lease of the failover
 watch looks, it decides again under the lock of the instance, which a promote and a destroy take
-too, and the app is marked before it is deleted. When a deletion fails in the middle, the watch
-asks the controller again after 10 minutes.
+too, and the app is marked before it is deleted. After the mark the plugin asks once more for its
+jobs: when one has started in that moment, it takes its mark away, and the old primary stays. A
+mark that you set is never taken away. When a deletion fails in the middle, the watch asks the
+controller again after 10 minutes.
 
 ### A primary that lost its data
 
