@@ -694,7 +694,7 @@ failovers, and so has `pg:info` of the old primary itself:
 
 | The line says | What it means |
 | --- | --- |
-| `<old> is removed with its volume after 2027-01-04 10:00 UTC` | Nothing keeps it. The first pass after that time removes it, within about a minute |
+| `<old> is removed with its volume after 2027-01-04 10:00 UTC` | Nothing keeps it now: `pg:info` has asked all that the removal asks, also the primary that serves. The first pass after that time asks again and removes it, within about a minute |
 | `<old> stays: it can have writes that <new> lacks, ...` | Nothing showed that the new primary had every write. It stays until you remove it |
 | `<old> stays: the plugin did not record whether <new> had all its data ...` | An older version of the plugin replaced it, or you took the variable away. It stays until you remove it |
 | `<old> stays: <instance> names it ...` | A follower still follows it, or it took the place of an older primary that is still there. Destroy that follower; the older primary goes first |
@@ -702,7 +702,8 @@ failovers, and so has `pg:info` of the old primary itself:
 | `<old> stays: its add-on <id> does not name <new> ...` | The promote did not get to its end. `pg:promote <new>` again finishes it |
 | `<old> stays: the app <app> names it in its env` | A variable that you made, or a copied URL. Take it away |
 | `<old> stays: it has a job ...`, `it had the job <id> after it was replaced`, `its server started again ...` | Somebody started it, or its host came back with a job. The plugin stops such a job within a minute, but the volume can have changed, so it stays until you remove it |
-| `<old> is due for removal since <time>, and waits: <why>` | The primary that serves does not run or does not answer, a promote or an upgrade of it is not finished, or it does not have the data of the old one. The next pass, a minute later, looks again |
+| `<old> stays: <new> has other data ...`, `<new> does not have all its data ...` | The primary that serves has another system identifier, or its history does not say that it went on from the end of the old one: it came back on an empty or an older volume, or its image begins no timeline. That answer does not change, so the line has no date, also before the 7 days are over. It stays until you remove it |
+| `<old> is due for removal since <time>, and waits: <why>` | The primary that serves does not run, does not answer or is in recovery, or a promote or an upgrade of it is not finished. The next pass, a minute later, looks again |
 
 The 7 days count from the switch, by the clock of the host on which the API process of the plugin
 ran then, and end by the clock of the host of the process that removes it. Keep the clocks of the

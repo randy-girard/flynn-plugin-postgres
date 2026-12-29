@@ -56,19 +56,23 @@ func (h *handler) deposedNow(sw *dbSwitch) string {
 // deposedFate is what becomes of a primary that was replaced.
 type deposedFate struct {
 	app string
-	// due is when its grace is over.
-	due time.Time
+	// due is when its grace is over, and isDue whether it is.
+	due   time.Time
+	isDue bool
 	// stays is why it does not go at all, as long as that is so. waits is why it does not go
-	// although it is due: the next pass looks again.
+	// now: a later pass can find another answer.
 	stays, waits string
 }
+
+// goes is whether it is removed now.
+func (o deposedFate) goes() bool { return o.stays == "" && o.waits == "" && o.isDue }
 
 func (o deposedFate) String() string {
 	const layout = "2006-01-02 15:04 MST"
 	switch {
 	case o.stays != "":
 		return o.app + " stays: " + o.stays
-	case o.waits != "":
+	case o.waits != "" && o.isDue:
 		return fmt.Sprintf("%s is due for removal since %s, and waits: %s", o.app, o.due.UTC().Format(layout), o.waits)
 	}
 	return fmt.Sprintf("%s is removed with its volume after %s", o.app, o.due.UTC().Format(layout))
@@ -193,9 +197,8 @@ func (h *handler) fate(v *deposedView, old liveInstance) deposedFate {
 		o.stays = fmt.Sprintf("the app %s names it in its env", who)
 		return o
 	}
-	if h.now().Before(o.due) {
-		return o
-	}
+	// The proof is asked for before the date too: pg:info then says what is to come.
+	o.isDue = !h.now().Before(o.due)
 	for _, name := range []string{old.App, primary.App} {
 		if app := v.app(name); app == nil || app.Meta[pluginkit.MetaSwitch] != "" {
 			o.waits = fmt.Sprintf("a promote, unfollow or upgrade of %s is not finished", name)
@@ -206,7 +209,9 @@ func (h *handler) fate(v *deposedView, old liveInstance) deposedFate {
 		o.waits = fmt.Sprintf("%s does not run", primary.App)
 		return o
 	}
-	if err := holds(primary.Instance, d); err != nil {
+	if forGood, err := holds(primary.Instance, d); err != nil && forGood {
+		o.stays = err.Error()
+	} else if err != nil {
 		o.waits = err.Error()
 	}
 	return o
@@ -312,28 +317,29 @@ func (h *handler) deposedSince(old liveInstance) (since time.Time, err error) {
 
 // holds is nil when the server of primary is a primary that has all that d names: it has the same
 // data, and it left the timeline of d at its end or later. It is asked as a follower asks, so
-// tenants that use every connection do not keep the answer away.
-func holds(primary *postgres.Instance, d postgres.Deposed) error {
+// tenants that use every connection do not keep the answer away. forGood is whether no later
+// answer of this server can be another one.
+func holds(primary *postgres.Instance, d postgres.Deposed) (forGood bool, err error) {
 	id, err := readIdentity(primary.MaintenanceURL())
 	switch {
 	case err != nil:
-		return fmt.Errorf("%s does not say which data it has: %w", primary.App, err)
+		return false, fmt.Errorf("%s does not say which data it has: %w", primary.App, err)
 	case id.recovery:
-		return fmt.Errorf("%s is no primary: it is in recovery", primary.App)
+		return false, fmt.Errorf("%s is no primary: it is in recovery", primary.App)
 	case id.system != d.System:
-		return fmt.Errorf("%s has other data: an identifier that is not that of the old primary", primary.App)
+		return true, fmt.Errorf("%s has other data: an identifier that is not that of the old primary", primary.App)
 	}
 	// One on the same timeline has not been promoted, or on an image that begins none.
 	history := ""
 	if id.timeline > d.Timeline {
 		if history, err = askHistory(primary.MaintenanceURL(), id.timeline); err != nil {
-			return fmt.Errorf("%s does not say which data it has: %w", primary.App, err)
+			return false, fmt.Errorf("%s does not say which data it has: %w", primary.App, err)
 		}
 	}
 	if !postgres.TimelineHas(history, d.Timeline, d.End) {
-		return fmt.Errorf("%s does not have all its data: its history does not say that it went on from the end of the old primary", primary.App)
+		return true, fmt.Errorf("%s does not have all its data: its history does not say that it went on from the end of the old primary", primary.App)
 	}
-	return nil
+	return false, nil
 }
 
 // replacedPrimary is whether l is the old primary of a promote or a failover. What an upgrade
@@ -375,10 +381,7 @@ func (h *handler) reapDeposed(t *workTask) (deleted []string, err error) {
 		return nil, err
 	}
 	for _, l := range v.all {
-		if !replacedPrimary(l) {
-			continue
-		}
-		if o := h.fate(v, l); o.stays != "" || o.waits != "" || h.now().Before(o.due) {
+		if !replacedPrimary(l) || !h.fate(v, l).goes() {
 			continue
 		}
 		if err := h.removeDeposed(t, l); err != nil {
@@ -406,7 +409,7 @@ func (h *handler) removeDeposed(t *workTask, old liveInstance) error {
 	if now == nil || now.deleting || now.Role != postgres.RoleDeposed || now.Deposed != old.Deposed {
 		return nil // Somebody else was faster, or it serves again.
 	}
-	if o := h.fate(v, *now); o.stays != "" || o.waits != "" || h.now().Before(o.due) {
+	if !h.fate(v, *now).goes() {
 		return nil
 	}
 	aside, err := h.putAside(old.App)

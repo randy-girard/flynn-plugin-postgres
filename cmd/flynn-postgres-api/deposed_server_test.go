@@ -100,7 +100,7 @@ func TestServerOnlyAPrimaryThatWentOnFromTheEndHasAllData(t *testing.T) {
 	}
 	has := func(name, want string) {
 		t.Helper()
-		err := holds(inst(name), d)
+		_, err := holds(inst(name), d)
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Errorf("%s: %v, want %q", name, err, want)
 		}

@@ -282,16 +282,16 @@ func TestAnOldPrimaryStays(t *testing.T) {
 		}, "waits: PRIMARY does not run", true},
 		"the new primary has other data": {true, true, func(r *oldRig, _, primary string) {
 			r.set(primary, func(n *pgNode) { n.system = "-of-an-empty-volume" })
-		}, "PRIMARY has other data", true},
+		}, "stays: PRIMARY has other data", true},
 		"the new primary left its timeline before its end": {true, true, func(r *oldRig, _, primary string) {
 			r.set(primary, func(n *pgNode) { n.history = "1\t0/1388\tno recovery target specified\n" })
-		}, "PRIMARY does not have all its data", true},
+		}, "stays: PRIMARY does not have all its data", true},
 		"the new primary began no timeline": {true, true, func(r *oldRig, _, primary string) {
 			r.set(primary, func(n *pgNode) { n.timeline, n.history = 1, "" })
-		}, "PRIMARY does not have all its data", true},
+		}, "stays: PRIMARY does not have all its data", true},
 		"the new primary is in recovery": {true, true, func(r *oldRig, _, primary string) {
 			r.set(primary, func(n *pgNode) { n.recovery = true })
-		}, "PRIMARY is no primary", true},
+		}, "waits: PRIMARY is no primary", true},
 		"a switch of the new primary is not finished": {true, true, func(r *oldRig, _, primary string) {
 			r.ctl.mu.Lock()
 			defer r.ctl.mu.Unlock()
@@ -743,6 +743,32 @@ func TestAVariableThatWasTakenAwayIsNotWrittenBack(t *testing.T) {
 			if r.goes(r.h, old) || r.goes(r.two, old) {
 				t.Errorf("auto %v, %s: removed although the user took the variable away", auto, h)
 			}
+		}
+	}
+}
+
+// pg:info asks the primary that serves also before the 7 days are over. An answer that cannot
+// change makes the line say that the old primary stays, without a date that never comes. One
+// that can change leaves the date.
+func TestInfoSaysBeforeTheDateThatAnOldPrimaryStays(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(n *pgNode)
+		says  string
+	}{
+		"other data":          {func(n *pgNode) { n.system = "-of-an-empty-volume" }, "stays: PRIMARY has other data"},
+		"no new timeline":     {func(n *pgNode) { n.timeline, n.history = 1, "" }, "stays: PRIMARY does not have all its data"},
+		"left before the end": {func(n *pgNode) { n.history = "1\t0/1388\tno recovery target specified\n" }, "stays: PRIMARY does not have all its data"},
+		"it does not answer":  {func(n *pgNode) { n.unreadable = true }, "is removed with its volume after 2027-01-04 10:00 UTC"},
+		"it is in recovery":   {func(n *pgNode) { n.recovery = true }, "is removed with its volume after 2027-01-04 10:00 UTC"},
+		"it has all the data": {func(n *pgNode) {}, "is removed with its volume after 2027-01-04 10:00 UTC"},
+	} {
+		r := replaced(t, true)
+		old, primary := r.leader.App, r.fol.App
+		r.after(day)
+		r.set(primary, tc.setup)
+		want := old + " " + strings.ReplaceAll(tc.says, "PRIMARY", primary)
+		if got := r.says(r.h, primary); !strings.HasPrefix(got, want) || strings.Contains(tc.says, "stays") && strings.Contains(got, "2027") {
+			t.Errorf("%s: pg:info %q, want %q", name, got, want)
 		}
 	}
 }
