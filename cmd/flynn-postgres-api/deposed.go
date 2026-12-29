@@ -21,6 +21,7 @@ import (
 //     shut down and said which data it had, and the follower had the same and had replayed the
 //     last thing that it wrote, and no more.
 //   - Its server has not started since, and its app has had no job since.
+//   - No upgrade put a copy aside for it that is still there: that one stays, and so does this.
 //   - No instance, add-on or app names it. The name that the new primary serves in its place
 //     does not count: the controller rules on that as it does when an add-on is destroyed.
 //   - The primary that serves now runs and has those data in its own history (holds). What the
@@ -186,6 +187,16 @@ func (h *handler) fate(v *deposedView, old liveInstance) deposedFate {
 		return o
 	}
 	if o.stays = h.ranSince(old, d); o.stays != "" {
+		return o
+	}
+	// Nothing here asks what such a copy has: it can be the last one of other data.
+	aside, err := h.putAside(old.App)
+	if err != nil {
+		o.stays = fmt.Sprintf("the controller does not say what upgrades put aside for it: %v", err)
+		return o
+	}
+	if len(aside) > 0 {
+		o.stays = fmt.Sprintf("an upgrade put %s aside for it, which can have data that nobody else has. When you do not need that copy, a cluster admin removes it with flynn -a %s apps:destroy, and %s goes by itself after that", strings.Join(aside, " and "), aside[0], old.App)
 		return o
 	}
 	who, err := datastoreguard.ReferencingApp(datastoreguard.NewControllerSource(markedController{h.client, old.App}), old.App)
@@ -410,8 +421,8 @@ func (h *handler) reapDeposed(t *workTask) (deleted []string, err error) {
 }
 
 // removeDeposed decides once more under the lock of old, on what the controller has then, and
-// deletes old with what upgrades of it put aside. The other API process, a promote and a destroy
-// take the same lock.
+// deletes old, and nothing else. The other API process, a promote and a destroy take the same
+// lock.
 func (h *handler) removeDeposed(t *workTask, old liveInstance) (removed bool, err error) {
 	check, release, err := h.claimRemoval(old.Instance)
 	if err != nil {
@@ -428,10 +439,6 @@ func (h *handler) removeDeposed(t *workTask, old liveInstance) (removed bool, er
 	}
 	if !h.fate(v, *now).goes() {
 		return false, nil
-	}
-	aside, err := h.putAside(old.App)
-	if err != nil {
-		return false, err
 	}
 	if err := errors.Join(check(), t.mayChange()); err != nil {
 		return false, err
@@ -452,7 +459,7 @@ func (h *handler) removeDeposed(t *workTask, old liveInstance) (removed bool, er
 	if h.log != nil {
 		h.log.Info("remove an old primary with its volume: its grace is over, and the primary has all its data", "app", old.App, "replaced", old.Deposed)
 	}
-	if err := h.deleteInstanceApps(append(aside, old.App)...); err != nil {
+	if err := h.deleteInstanceApps(old.App); err != nil {
 		return false, err
 	}
 	h.forgetInstance(old.Instance)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -884,6 +885,89 @@ func TestAMarkByHandIsNotTakenAway(t *testing.T) {
 		r.h.reapOrphanInstances(nil)
 		if gone := r.deletes.worker(t, 1); !slices.Equal(gone, []string{old}) {
 			t.Fatalf("%s: deleted %v, asked for %v", when, gone, r.deletes.asked)
+		}
+	}
+}
+
+// upgradedBeforeSwitch is a database whose primary was upgraded and then replaced: it returns the
+// old primary, the new one, and what the upgrade put aside for the old one, with the note about
+// its data changed by note.
+func upgradedBeforeSwitch(t *testing.T, auto bool, note func(meta map[string]string)) (r *oldRig, old, primary, aside string) {
+	t.Helper()
+	r = beforeSwitch(t, auto)
+	old, primary = r.leader.App, r.fol.App
+	aside = old + "-retired1"
+	r.store.SetLiveProgress(nil)
+	r.onRestart = func(app string, rel *ct.Release) {
+		if from := r.ctl.serving(rel.Env["FLYNN_POSTGRES_LEADER"]); from != "" && rel.Env["FLYNN_POSTGRES_ROLE"] == "follower" {
+			src, n := r.node(from), r.node(app)
+			r.mu.Lock()
+			n.system, n.replay, n.dataLocks, n.timeline, n.history = src.system, src.wal, src.dataLocks, src.timeline, src.history
+			r.mu.Unlock()
+		}
+	}
+	if _, err := r.upgrades(mustGet(t, r.store, old), r.h.upgradeOptions("logical", "")); err != nil {
+		t.Fatal(err)
+	}
+	app, err := r.ctl.GetApp(aside)
+	if err != nil {
+		t.Fatalf("the upgrade put nothing aside: %v; apps %v", err, r.left())
+	}
+	r.ctl.mu.Lock()
+	for _, a := range r.ctl.apps {
+		if a.ID == app.ID {
+			note(a.Meta)
+		}
+	}
+	r.ctl.mu.Unlock()
+	r.promote(t, r.h, mustGet(t, r.store, primary))
+	r.gone(primary + "-retired1") // It goes a week after the upgrade, before the old primary.
+	return r, old, primary, aside
+}
+
+// gone is what the controller does with an app that it was asked to delete.
+func (r *oldRig) gone(name string) {
+	r.ctl.mu.Lock()
+	defer r.ctl.mu.Unlock()
+	for id, a := range r.ctl.apps {
+		if a.Name == name {
+			delete(r.ctl.apps, id)
+		}
+	}
+}
+
+// What an upgrade put aside for the old primary can be the last copy of other data. The removal
+// proves nothing about it, so both stay until somebody removes that copy.
+func TestAnOldPrimaryStaysWithWhatAnUpgradePutAside(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		for name, note := range map[string]func(map[string]string){
+			"the same data":                func(map[string]string) {},
+			"put aside by an older plugin": func(meta map[string]string) { delete(meta, dataMeta) },
+			"other data than the primary":  func(meta map[string]string) { meta[dataMeta] = "another-system" },
+		} {
+			t.Run(fmt.Sprintf("%s, auto-failover %v", name, auto), func(t *testing.T) {
+				r, old, primary, aside := upgradedBeforeSwitch(t, auto, note)
+				says := func() string {
+					lines, err := r.h.oldPrimaries(mustGet(t, r.store, primary))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return strings.Join(lines, "\n")
+				}
+				for _, d := range []time.Duration{6, 8, 30} {
+					r.after(d * day)
+					if says := says(); !strings.HasPrefix(says, old+" stays: ") || !strings.Contains(says, "flynn -a "+aside+" apps:destroy") {
+						t.Errorf("day %d: info says %q", d, says)
+					}
+					if r.goes(r.h, old) || r.marked(t, aside) || slices.Contains(r.deletes.asked, aside) {
+						t.Fatalf("day %d: removed; asked %v", d, r.deletes.asked)
+					}
+				}
+				r.gone(aside)
+				if !r.goes(r.h, old) {
+					t.Errorf("the old primary stays without that copy: %s", says())
+				}
+			})
 		}
 	}
 }
