@@ -700,7 +700,7 @@ failovers, and so has `pg:info` of the old primary itself:
 | `<old> stays: <instance> names it ...` | A follower still follows it, or it took the place of an older primary that is still there. Destroy that follower; the older primary goes first |
 | `<old> stays: the add-on <id> names it ...` | After a second failover the add-on that the middle primary had as a follower finds its database only through it. It goes with that add-on |
 | `<old> stays: its add-on <id> does not name <new> ...` | The promote did not get to its end. `pg:promote <new>` again finishes it |
-| `<old> stays: the app <app> names it in its env` | A variable that you made, or a copied URL. Take it away |
+| `<old> stays: the app <app> names it in its env` | A variable that you made, or a copied URL, in an app of the accounts of the database: the operator, and those that it is attached to. Take it away. An app of another account with a copied URL does not keep the old primary, and after a failover, where the new primary serves the old name, no variable does. The old primary serves nobody in any case |
 | `<old> stays: it has a job ...`, `it had the job <id> after it was replaced`, `its server started again ...` | Somebody started it, or its host came back with a job. The plugin stops such a job within a minute, but the volume can have changed, so it stays until you remove it |
 | `<old> stays: <new> has other data ...`, `<new> does not have all its data ...` | The primary that serves has another system identifier, or its history does not say that it went on from the end of the old one: it came back on an empty or an older volume, or its image begins no timeline. That answer does not change, so the line has no date, also before the 7 days are over. It stays until you remove it |
 | `<old> is due for removal since <time>, and waits: <why>` | The primary that serves does not run, does not answer or is in recovery, or a promote or an upgrade of it is not finished. The next pass, a minute later, looks again |
@@ -727,6 +727,10 @@ flynn -a <old primary> meta:set flynn-postgres-deleting=now
 
 The mark also deletes one that can have writes that the new primary lacks, and they are gone then.
 After a failover the line `failover` of `pg:info` says which volume keeps them.
+
+What replication does not carry is only on the old volume after every switch, also after a clean
+one: the rows of unlogged tables. The plugin cannot see them. Copy them before the 7 days are
+over, or take the variable away.
 
 Two API processes do not get in each other's way: only the one that has the lease of the failover
 watch looks, it decides again under the lock of the instance, which a promote and a destroy take
